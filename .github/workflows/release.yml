@@ -42,7 +42,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\larp.exe" "target\release\larp.exe" -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path target\release -Force | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\larp.exe" "target\release\larp.exe" -Force
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           & $iscc "installer\larp.iss"
 

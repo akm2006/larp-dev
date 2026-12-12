@@ -3,7 +3,7 @@
 #define MyAppName "LARP"
 #define MyAppVersion "1.3.0"
 #define MyAppPublisher "LARP Contributors"
-#define MyAppURL "https://github.com/larp-panel/larp"
+#define MyAppURL "https://github.com/akm2006/larp"
 #define MyAppExeName "larp.exe"
 
 [Setup]

@@ -6,6 +6,13 @@
   <img src="assets/larp-logo.svg" width="160" alt="LARP Logo" />
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-11%20x64-0078D4?style=flat-square&logo=windows" alt="Windows 11 x64" />
+  <img src="https://img.shields.io/badge/Rust-Win32%20Native-DEA584?style=flat-square&logo=rust" alt="Rust Win32" />
+  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/Version-v1.3.0-blue?style=flat-square" alt="v1.3.0" />
+</p>
+
 **LARP** is a tiny (~500 KiB), zero-bloat native Win32 Rust system tray utility for Windows 11 with a sub-pixel anti-aliased **Fluent Design 2** interface for one-click switching between:
 
 - **Normal Internet** — Direct ISP connection with **zero** VPN engines or background daemons running (`~3.85 MB` RAM, `0.00 s` idle CPU).
@@ -16,7 +23,7 @@
 
 ## Quick Start (Recommended)
 
-1. Download and run **`LARP-Setup-x64.exe`** from Releases (or run the portable `larp.exe --wizard`).
+1. Download and run **`LARP-Setup-x64.exe`** from [Releases](https://github.com/akm2006/larp/releases/latest) (or run the portable `larp.exe --wizard`).
 2. The built-in **First-Run Setup Wizard** guides you through:
    - Detecting (or 1-click installing via `winget`) **Cloudflare WARP** and **WireGuard for Windows**.
    - Unlocking headless WARP (`~490 MB` RAM savings) and importing your `.conf` files via drag-and-drop in **one single UAC prompt**.
