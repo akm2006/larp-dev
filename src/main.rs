@@ -10,6 +10,7 @@ mod scm;
 mod setup;
 mod warp_cli;
 mod wifi;
+mod wizard;
 
 use config::{
     amneziawg_exe_path, is_autostart_enabled, is_system_apps_light_theme,
@@ -26,12 +27,14 @@ use scm::{
     stop_service_and_wait, SvcState,
 };
 use setup::{
-    current_user_sid, launch_elevated_self, pick_conf_files, quote_win_arg, try_handle_cli,
+    current_user_sid, has_flag, launch_elevated_self, pick_conf_files, quote_win_arg,
+    try_handle_cli,
 };
 use warp_cli::{
     connect_official_warp, disconnect_and_stop_official_warp, query_warp_status, WarpCliState,
 };
 use wifi::{current_wifi_ssid, evaluate_wifi_autoprotect, register_wifi_watcher, WifiDecision};
+use wizard::{should_auto_open_wizard, show_setup_wizard};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -115,6 +118,7 @@ const ID_WIFI_TARGET_VPN: usize = 1072;
 const ID_WIFI_TRUST_CURRENT: usize = 1073;
 const ID_HOTKEY_SETTING: usize = 1074;
 const ID_COPY_DIAGNOSTICS: usize = 1041;
+const ID_SETUP_WIZARD: usize = 1043;
 const ID_ADD_CONFIGS: usize = 1044;
 const ID_VPN_AUTO: usize = 1045;
 const ID_OPEN_LOG: usize = 1040;
@@ -180,6 +184,7 @@ struct AppContext {
 static APP: OnceLock<Arc<AppContext>> = OnceLock::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WM_RELOAD_POOL: AtomicU32 = AtomicU32::new(0);
+static WM_SHOW_WIZARD: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct UxThemeApi {
@@ -1877,6 +1882,7 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
                 },
             );
             let _ = AppendMenuW(prefs, MF_SEPARATOR, 0, PCWSTR::null());
+            add_item(prefs, ID_SETUP_WIZARD, "Setup Wizard...", MF_STRING);
             add_item(prefs, ID_ADD_CONFIGS, "Add VPN Config(s)...", mf);
             add_item(prefs, ID_COPY_DIAGNOSTICS, "Copy Diagnostics (Sanitized)", MF_STRING);
             add_item(prefs, ID_OPEN_LOG, "Open Log File", MF_STRING);
@@ -1924,14 +1930,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     if reload_msg != 0 && msg == reload_msg {
         if let Some(ctx) = APP.get() {
             let new_pool = load_vpn_pool();
+            let new_cfg = AppConfig::load();
             let count = new_pool.len();
             {
                 let mut st = ctx.state.lock().unwrap();
                 st.vpn_pool = new_pool.clone();
+                st.config = new_cfg;
             }
             ensure_watchers_for_pool(ctx, &new_pool);
-            log_line(&format!("Reloaded VPN pool: {count} server(s)"));
+            log_line(&format!("Reloaded VPN pool & config: {count} server(s)"));
             let _ = ctx.tx.send(WorkerCmd::Verify(1));
+        }
+        return LRESULT(0);
+    }
+
+    let wiz_msg = WM_SHOW_WIZARD.load(Ordering::Relaxed);
+    if wiz_msg != 0 && msg == wiz_msg {
+        if let Some(ctx) = APP.get() {
+            let cfg = ctx.state.lock().unwrap().config.clone();
+            show_setup_wizard(&cfg, ctx.hwnd_raw, WM_RELOAD_POOL.load(Ordering::Relaxed));
         }
         return LRESULT(0);
     }
@@ -2120,6 +2137,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     ID_ADD_CONFIGS => {
                         handle_add_configs(hwnd, ctx);
+                    }
+                    ID_SETUP_WIZARD => {
+                        let cfg = ctx.state.lock().unwrap().config.clone();
+                        show_setup_wizard(&cfg, ctx.hwnd_raw, WM_RELOAD_POOL.load(Ordering::Relaxed));
                     }
                     x if x >= ID_VPN_SERVER_BASE => {
                         let idx = x - ID_VPN_SERVER_BASE;
@@ -2364,6 +2385,11 @@ fn main() {
             RegisterWindowMessageW(PCWSTR(reload_msg_name.as_ptr())),
             Ordering::Relaxed,
         );
+        let wiz_msg_name = to_wide("LARP_ShowWizard");
+        WM_SHOW_WIZARD.store(
+            RegisterWindowMessageW(PCWSTR(wiz_msg_name.as_ptr())),
+            Ordering::Relaxed,
+        );
 
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = to_wide("LarpTrayWindowClass");
@@ -2460,6 +2486,10 @@ fn main() {
         ensure_watchers_for_pool(&ctx, &vpn_pool);
         let _net_watcher = register_network_watcher(hwnd.0 as isize, WM_NET_CHANGED);
         let _wifi_watcher = register_wifi_watcher(hwnd.0 as isize, WM_WIFI_CHANGED);
+
+        if should_auto_open_wizard(&cfg, vpn_pool.len(), has_flag("--wizard")) {
+            show_setup_wizard(&cfg, hwnd.0 as isize, WM_RELOAD_POOL.load(Ordering::Relaxed));
+        }
 
         if live == Mode::Normal && startup_target != Mode::Normal {
             let _ = tx.send(WorkerCmd::Switch(startup_target));

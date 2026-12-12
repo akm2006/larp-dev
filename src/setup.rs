@@ -18,6 +18,14 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, LPARAM, WPARAM};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+    SERVICE_START, SERVICE_STOP,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
@@ -25,11 +33,12 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, RegisterWindowMessageW, SW_HIDE,
+    FindWindowW, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WARP_SDDL_BACKUP: &str = "cloudflarewarp-sddl.bak";
+const WARP_GUI_RUN_BACKUP: &str = "warp-gui-run.bak";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTunnelConfig {
@@ -426,6 +435,61 @@ pub fn quote_win_arg(arg: &str) -> String {
     out
 }
 
+pub fn open_url(hwnd: HWND, url: &str) {
+    let op = to_wide("open");
+    let target = to_wide(url);
+    unsafe {
+        let _ = ShellExecuteW(
+            hwnd,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn launch_winget_install(package_id: &str) -> Result<(), String> {
+    if !matches!(package_id, "Cloudflare.Warp" | "WireGuard.WireGuard") {
+        return Err(format!("Disallowed package id: {package_id}"));
+    }
+    let cmd_str = format!(
+        "winget install -e --id {package_id} --accept-package-agreements --accept-source-agreements & echo. & echo Close this window and click Refresh in LARP Setup. & pause"
+    );
+    Command::new("cmd.exe")
+        .args(["/c", &cmd_str])
+        .spawn()
+        .map_err(|e| format!("Failed launching winget installer: {e}"))?;
+    Ok(())
+}
+
+pub fn can_control_warp_without_admin() -> bool {
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let wide = to_wide(SVC_CF_WARP);
+        let ok = match OpenServiceW(
+            scm,
+            PCWSTR(wide.as_ptr()),
+            SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+        ) {
+            Ok(svc) => {
+                let _ = CloseServiceHandle(svc);
+                true
+            }
+            Err(_) => false,
+        };
+        let _ = CloseServiceHandle(scm);
+        ok
+    }
+}
+
+pub fn has_flag(flag: &str) -> bool {
+    std::env::args().skip(1).any(|a| a == flag)
+}
+
 pub fn launch_elevated_self(hwnd: HWND, args: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let op = to_wide("runas");
@@ -666,6 +730,117 @@ pub fn run_remove(id: &str, pool_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn find_run_entries_for_warp(root: HKEY) -> Vec<(String, String)> {
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let mut matches = Vec::new();
+    unsafe {
+        let mut hkey = HKEY::default();
+        let sub = to_wide(RUN_SUBKEY);
+        if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return matches;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut kind = 0u32;
+            let mut data_buf = [0u8; 1024];
+            let mut data_len = data_buf.len() as u32;
+            let res = RegEnumValueW(
+                hkey,
+                idx,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                Some(&mut kind),
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            );
+            if res.is_err() {
+                break;
+            }
+            idx += 1;
+            if kind == REG_SZ.0 && data_len >= 2 {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let wslice = std::slice::from_raw_parts(
+                    data_buf.as_ptr() as *const u16,
+                    (data_len as usize) / 2,
+                );
+                let val = String::from_utf16_lossy(wslice)
+                    .trim_end_matches('\0')
+                    .to_string();
+                let low_n = name.to_ascii_lowercase();
+                let low_v = val.to_ascii_lowercase();
+                if low_n.contains("cloudflare warp") || low_v.contains("cloudflare warp.exe") {
+                    matches.push((name, val));
+                }
+            }
+        }
+        let _ = RegCloseKey(hkey);
+    }
+    matches
+}
+
+fn disable_warp_gui_autostart_if_present(pd_dir: &Path) {
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let bak_path = pd_dir.join(WARP_GUI_RUN_BACKUP);
+    let mut lines = Vec::new();
+
+    for (tag, root) in [("HKLM", HKEY_LOCAL_MACHINE), ("HKCU", HKEY_CURRENT_USER)] {
+        for (name, val) in find_run_entries_for_warp(root) {
+            lines.push(format!("{tag}\t{name}\t{val}"));
+            unsafe {
+                let mut hkey = HKEY::default();
+                let sub = to_wide(RUN_SUBKEY);
+                if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_ok() {
+                    let wname = to_wide(&name);
+                    let _ = RegDeleteValueW(hkey, PCWSTR(wname.as_ptr()));
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+            append_setup_log(&format!("Disabled WARP GUI autostart ({tag}\\{name})"));
+        }
+    }
+
+    if !lines.is_empty() && !bak_path.exists() {
+        let _ = fs::write(&bak_path, lines.join("\n"));
+    }
+}
+
+fn restore_warp_gui_autostart_if_backed_up() {
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let bak_path = PathBuf::from(PROGRAMDATA_DIR).join(WARP_GUI_RUN_BACKUP);
+    let Ok(raw) = fs::read_to_string(&bak_path) else {
+        return;
+    };
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.splitn(3, '\t').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let root = if parts[0] == "HKLM" {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        unsafe {
+            let mut hkey = HKEY::default();
+            let sub = to_wide(RUN_SUBKEY);
+            if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_ok() {
+                let wname = to_wide(parts[1]);
+                let wval = to_wide(parts[2]);
+                let bytes = std::slice::from_raw_parts(
+                    wval.as_ptr() as *const u8,
+                    wval.len() * std::mem::size_of::<u16>(),
+                );
+                let _ = RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), 0, REG_SZ, Some(bytes));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+    let _ = fs::remove_file(&bak_path);
+}
+
 pub fn run_enable_warp(user_sid: &str) -> Result<(), String> {
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
@@ -683,6 +858,7 @@ pub fn run_enable_warp(user_sid: &str) -> Result<(), String> {
     let _ = run_hidden(Path::new("sc.exe"), &["config", SVC_CF_WARP, "start=", "demand"]);
     let new_sddl = grant_user_service_control_sddl(&current_sddl, user_sid)?;
     set_service_sddl(SVC_CF_WARP, &new_sddl)?;
+    disable_warp_gui_autostart_if_present(&pd_dir);
     append_setup_log(&format!("Enabled headless CloudflareWARP DACL for {user_sid}"));
     notify_running_tray_reload();
     Ok(())
@@ -694,6 +870,7 @@ pub fn run_disable_warp() -> Result<(), String> {
         .map_err(|e| format!("Original CloudflareWARP SDDL backup not found: {e}"))?;
     set_service_sddl(SVC_CF_WARP, orig.trim())?;
     let _ = fs::remove_file(&bak_path);
+    restore_warp_gui_autostart_if_backed_up();
     append_setup_log("Restored original CloudflareWARP SDDL");
     notify_running_tray_reload();
     Ok(())
@@ -732,6 +909,7 @@ pub fn try_handle_cli() -> Option<i32> {
     let mut disable_warp = false;
     let mut uninstall = false;
     let mut force_mtu = false;
+    let mut show_wizard = false;
     let mut user_sid: Option<String> = None;
     let mut pool_path: Option<PathBuf> = None;
 
@@ -746,6 +924,7 @@ pub fn try_handle_cli() -> Option<i32> {
                 println!(
                     "LARP {APP_VERSION} — Lightweight Adaptive Routing Panel\n\
                      Usage:\n  larp.exe                          Start tray app\n  \
+                     larp.exe --wizard                 Open First-Run Setup Wizard\n  \
                      larp.exe --import <path>...       Import WireGuard/AmneziaWG .conf file(s)\n  \
                      larp.exe --remove <id>            Remove an imported tunnel\n  \
                      larp.exe --enable-warp            Grant non-admin control of CloudflareWARP\n  \
@@ -755,6 +934,7 @@ pub fn try_handle_cli() -> Option<i32> {
                 );
                 return Some(0);
             }
+            "--wizard" => show_wizard = true,
             "--import" => {
                 i += 1;
                 while i < args.len() && !args[i].starts_with("--") {
@@ -793,24 +973,44 @@ pub fn try_handle_cli() -> Option<i32> {
         i += 1;
     }
 
+    if show_wizard && import_paths.is_empty() && !enable_warp && !disable_warp && !uninstall && remove_id.is_none() {
+        unsafe {
+            let class_name = to_wide("LarpTrayWindowClass");
+            if let Ok(existing) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
+                if !existing.0.is_null() {
+                    let msg_name = to_wide("LARP_ShowWizard");
+                    let msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
+                    if msg != 0 {
+                        let _ = PostMessageW(existing, msg, WPARAM(0), LPARAM(0));
+                    }
+                    return Some(0);
+                }
+            }
+        }
+        return None;
+    }
+
     let resolved_pool = pool_path.unwrap_or_else(|| {
         let _ = app_data_dir();
         vpn_pool_path()
     });
     let resolved_sid = user_sid.or_else(|| current_user_sid().ok());
 
-    let res = if !import_paths.is_empty() {
-        match resolved_sid {
-            Some(ref sid) => run_import(&import_paths, sid, &resolved_pool, force_mtu),
-            None => Err("Missing --user-sid and could not detect caller SID".to_string()),
+    let res: Result<(), String> = if !import_paths.is_empty() || enable_warp {
+        let Some(ref sid) = resolved_sid else {
+            append_setup_log("CLI setup error: Missing --user-sid and could not detect caller SID");
+            return Some(1);
+        };
+        let mut combined = Ok(());
+        if enable_warp {
+            combined = run_enable_warp(sid);
         }
+        if combined.is_ok() && !import_paths.is_empty() {
+            combined = run_import(&import_paths, sid, &resolved_pool, force_mtu);
+        }
+        combined
     } else if let Some(ref id) = remove_id {
         run_remove(id, &resolved_pool)
-    } else if enable_warp {
-        match resolved_sid {
-            Some(ref sid) => run_enable_warp(sid),
-            None => Err("Missing --user-sid and could not detect caller SID".to_string()),
-        }
     } else if disable_warp {
         run_disable_warp()
     } else if uninstall {

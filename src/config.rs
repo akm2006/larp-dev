@@ -152,6 +152,7 @@ pub struct AppConfig {
     pub wifi_protect_mode: Mode,
     pub trusted_ssids: Vec<String>,
     pub hotkey_enabled: bool,
+    pub setup_completed: bool,
 }
 
 impl Default for AppConfig {
@@ -167,6 +168,7 @@ impl Default for AppConfig {
             wifi_protect_mode: Mode::Warp,
             trusted_ssids: Vec::new(),
             hotkey_enabled: false,
+            setup_completed: false,
         }
     }
 }
@@ -238,6 +240,7 @@ pub fn warp_cli_path() -> Option<PathBuf> {
 impl AppConfig {
     pub fn parse(content: &str) -> Self {
         let mut cfg = Self::default();
+        let mut saw_setup_completed = false;
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
@@ -272,9 +275,17 @@ impl AppConfig {
                             .collect();
                     }
                     "hotkey_enabled" => cfg.hotkey_enabled = v.trim() == "1",
+                    "setup_completed" => {
+                        saw_setup_completed = true;
+                        cfg.setup_completed = v.trim() == "1";
+                    }
                     _ => {}
                 }
             }
+        }
+        // Existing pre-v1.2 configs without setup_completed are treated as already set up
+        if !saw_setup_completed && !content.trim().is_empty() {
+            cfg.setup_completed = true;
         }
         cfg
     }
@@ -287,7 +298,7 @@ impl AppConfig {
             .map(|s| escape_ssid(s))
             .collect();
         format!(
-            "startup_mode={}\nlast_mode={}\nwarp_engine={}\nvpn_selection={}\ntheme={}\nnotifications={}\nwifi_autoprotect={}\nwifi_protect_mode={}\ntrusted_ssids={}\nhotkey_enabled={}\n",
+            "startup_mode={}\nlast_mode={}\nwarp_engine={}\nvpn_selection={}\ntheme={}\nnotifications={}\nwifi_autoprotect={}\nwifi_protect_mode={}\ntrusted_ssids={}\nhotkey_enabled={}\nsetup_completed={}\n",
             self.startup_mode.as_str(),
             self.last_mode.as_str(),
             self.warp_engine.as_str(),
@@ -300,7 +311,8 @@ impl AppConfig {
                 _ => "warp",
             },
             ssids.join(","),
-            if self.hotkey_enabled { 1 } else { 0 }
+            if self.hotkey_enabled { 1 } else { 0 },
+            if self.setup_completed { 1 } else { 0 }
         )
     }
 
@@ -552,6 +564,8 @@ mod tests {
         assert_eq!(cfg.wifi_protect_mode, Mode::Warp);
         assert!(cfg.trusted_ssids.is_empty());
         assert!(!cfg.hotkey_enabled);
+        assert!(cfg.setup_completed);
+        assert!(!AppConfig::default().setup_completed);
 
         let mut cfg2 = cfg.clone();
         cfg2.warp_engine = WarpEngine::WireGuard;

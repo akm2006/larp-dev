@@ -18,8 +18,10 @@ jobs:
         include:
           - arch: x86_64
             target: x86_64-pc-windows-msvc
+            build_installer: true
           - arch: arm64
             target: aarch64-pc-windows-msvc
+            build_installer: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,15 +37,29 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Stage artifact
+      - name: Build Inno Setup installer (x64)
+        if: matrix.build_installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\larp.exe" "target\release\larp.exe" -Force -ErrorAction SilentlyContinue
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc "installer\larp.iss"
+
+      - name: Stage portable binary & checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $exe = "target/${{ matrix.target }}/release/larp.exe"
           $out = "dist/larp-${{ matrix.arch }}-windows.exe"
           Copy-Item $exe $out -Force
-          $hash = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
-          "$hash  larp-${{ matrix.arch }}-windows.exe" | Out-File -FilePath "dist/SHA256SUMS-${{ matrix.arch }}.txt" -Encoding ascii
+          $sums = @()
+          foreach ($f in Get-ChildItem dist -File) {
+            if ($f.Name -like "SHA256SUMS*") { continue }
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $sums += "$h  $($f.Name)"
+          }
+          $sums | Out-File -FilePath "dist/SHA256SUMS-${{ matrix.arch }}.txt" -Encoding ascii
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
