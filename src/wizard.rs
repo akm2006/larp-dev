@@ -2,31 +2,23 @@ use crate::config::{
     amneziawg_exe_path, is_autostart_enabled, is_system_apps_light_theme, log_line, set_autostart,
     to_wide, warp_cli_path, wireguard_exe_path, AppConfig, ThemeMode, APP_VERSION, SVC_CF_WARP,
 };
-use crate::icons::{render_icon_rgba, IconState};
+use crate::fluent::{
+    apply_fluent_dwm_chrome, draw_brand_chameleon, draw_chameleon_mark, draw_fluent_button,
+    draw_glyph, draw_nav_indicator, draw_status_dot, draw_toggle_switch, fluent_palette, make_font,
+    pt, pt_in_rect, s, ButtonKind, DibCanvas, GlyphKind,
+};
+use crate::icons::IconState;
 use crate::pool::{load_vpn_pool, vpn_pool_path};
 use crate::scm::{query_state, SvcState};
 use crate::setup::{
-    can_control_warp_without_admin, current_user_sid, launch_elevated_self,
-    launch_winget_install, open_url, pick_conf_files, quote_win_arg,
+    can_control_warp_without_admin, current_user_sid, launch_elevated_self, launch_winget_install,
+    open_url, pick_conf_files, quote_win_arg,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GdiAlphaBlend, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, FF_SWISS, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_DASH,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, DeleteObject, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,16 +31,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HWND_TOP, ICON_BIG, ICON_SMALL,
     IDC_ARROW, IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_SHOWWINDOW, SW_SHOWNORMAL,
-    WM_ACTIVATE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETICON, WM_TIMER,
-    WINDOW_EX_STYLE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU,
+    WM_ACTIVATE, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_SETICON, WM_TIMER, WINDOW_EX_STYLE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const WM_WIZ_REFRESH: u32 = WM_APP + 52;
 
-const WIZ_W_DIP: i32 = 680;
-const WIZ_H_DIP: i32 = 540;
+const WIZ_W_DIP: i32 = 704;
+const WIZ_H_DIP: i32 = 496;
+const RAIL_W_DIP: i32 = 186;
 const ID_TIMER_WIZ_REFRESH: usize = 101;
 const ID_TIMER_STEP_HINT: usize = 102;
 
@@ -99,7 +93,7 @@ pub struct WizardState {
     pub opt_autostart: bool,
     pub opt_wifi_autoprotect: bool,
     pub staged_confs: Vec<PathBuf>,
-    pub status_banner: Option<(String, bool)>, // (text, is_error)
+    pub status_banner: Option<(String, bool)>,
 }
 
 impl WizardState {
@@ -206,266 +200,23 @@ struct WizardWindowData {
     dpi: u32,
     hits: Vec<(RECT, HitId)>,
     hovered: Option<HitId>,
+    pressed: Option<HitId>,
     tracking_mouse: bool,
     notify_hwnd_raw: isize,
     notify_msg: u32,
 }
 
-const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
-}
-
-#[derive(Clone, Copy)]
-struct Palette {
-    bg: u32,
-    surface: u32,
-    surface_alt: u32,
-    border: u32,
-    border_hover: u32,
-    text: u32,
-    text_muted: u32,
-    emerald: u32,
-    emerald_hover: u32,
-    orange: u32,
-    amber: u32,
-    pill_green_bg: u32,
-    pill_green_fg: u32,
-    pill_amber_bg: u32,
-    pill_amber_fg: u32,
-    pill_muted_bg: u32,
-    pill_muted_fg: u32,
-    btn_sec_bg: u32,
-    btn_sec_hover: u32,
-    btn_sec_fg: u32,
-    link: u32,
-}
-
-fn palette(dark: bool) -> Palette {
-    if dark {
-        Palette {
-            bg: rgb(14, 19, 28),          // #0E131C
-            surface: rgb(22, 29, 43),     // #161D2B
-            surface_alt: rgb(28, 37, 54), // #1C2536
-            border: rgb(42, 54, 76),      // #2A364C
-            border_hover: rgb(71, 95, 133),
-            text: rgb(241, 245, 249),     // #F1F5F9
-            text_muted: rgb(148, 163, 184),
-            emerald: rgb(16, 185, 129),   // #10B981
-            emerald_hover: rgb(5, 150, 105),
-            orange: rgb(246, 130, 31),
-            amber: rgb(245, 158, 11),
-            pill_green_bg: rgb(14, 58, 46),
-            pill_green_fg: rgb(110, 231, 183),
-            pill_amber_bg: rgb(66, 42, 14),
-            pill_amber_fg: rgb(252, 211, 77),
-            pill_muted_bg: rgb(33, 42, 58),
-            pill_muted_fg: rgb(148, 163, 184),
-            btn_sec_bg: rgb(32, 41, 58),
-            btn_sec_hover: rgb(46, 58, 82),
-            btn_sec_fg: rgb(226, 232, 240),
-            link: rgb(56, 189, 248),
+pub fn refresh_theme_if_open() {
+    let raw = WIZARD_HWND.load(Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut core::ffi::c_void),
+                WM_WIZ_REFRESH,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
-    } else {
-        Palette {
-            bg: rgb(248, 250, 252),       // #F8FAFC
-            surface: rgb(255, 255, 255),  // #FFFFFF
-            surface_alt: rgb(241, 245, 249),
-            border: rgb(203, 213, 225),   // #CBD5E1
-            border_hover: rgb(100, 116, 139),
-            text: rgb(15, 23, 42),        // #0F172A
-            text_muted: rgb(71, 85, 105),
-            emerald: rgb(16, 185, 129),
-            emerald_hover: rgb(5, 150, 105),
-            orange: rgb(234, 88, 12),
-            amber: rgb(217, 119, 6),
-            pill_green_bg: rgb(209, 250, 229),
-            pill_green_fg: rgb(6, 95, 70),
-            pill_amber_bg: rgb(254, 243, 199),
-            pill_amber_fg: rgb(146, 64, 14),
-            pill_muted_bg: rgb(226, 232, 240),
-            pill_muted_fg: rgb(71, 85, 105),
-            btn_sec_bg: rgb(226, 232, 240),
-            btn_sec_hover: rgb(203, 213, 225),
-            btn_sec_fg: rgb(15, 23, 42),
-            link: rgb(2, 132, 199),
-        }
-    }
-}
-
-fn s(dip: i32, dpi: u32) -> i32 {
-    (dip * (dpi as i32) + 48) / 96
-}
-
-fn pt(x: i32, y: i32, w: i32, h: i32) -> RECT {
-    RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    }
-}
-
-unsafe fn make_font(px_height: i32, weight: i32, face: &str) -> HFONT {
-    let wface = to_wide(face);
-    CreateFontW(
-        -px_height,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET.0 as u32,
-        OUT_DEFAULT_PRECIS.0 as u32,
-        CLIP_DEFAULT_PRECIS.0 as u32,
-        CLEARTYPE_QUALITY.0 as u32,
-        DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
-        PCWSTR(wface.as_ptr()),
-    )
-}
-
-unsafe fn draw_round_box(
-    hdc: HDC,
-    rc: RECT,
-    radius: i32,
-    fill: u32,
-    stroke: u32,
-    stroke_w: i32,
-    dashed: bool,
-) {
-    let pen_style = if dashed { PS_DASH } else { PS_SOLID };
-    let pen = CreatePen(pen_style, stroke_w, COLORREF(stroke));
-    let brush = CreateSolidBrush(COLORREF(fill));
-    let old_pen = SelectObject(hdc, pen);
-    let old_brush = SelectObject(hdc, brush);
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-    let _ = DeleteObject(pen);
-    let _ = DeleteObject(brush);
-}
-
-unsafe fn draw_text_line(
-    hdc: HDC,
-    mut rc: RECT,
-    text: &str,
-    color: u32,
-    font: HFONT,
-    align: u32,
-) {
-    let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, COLORREF(color));
-    let mut w: Vec<u16> = text.encode_utf16().collect();
-    if w.is_empty() {
-        SelectObject(hdc, old_f);
-        return;
-    }
-    let flags = DRAW_TEXT_FORMAT(align) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
-    let _ = DrawTextW(hdc, &mut w, &mut rc, flags);
-    SelectObject(hdc, old_f);
-}
-
-unsafe fn draw_text_wrap(hdc: HDC, mut rc: RECT, text: &str, color: u32, font: HFONT) {
-    let old_f = SelectObject(hdc, font);
-    SetTextColor(hdc, COLORREF(color));
-    let mut w: Vec<u16> = text.encode_utf16().collect();
-    if !w.is_empty() {
-        let _ = DrawTextW(hdc, &mut w, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
-    }
-    SelectObject(hdc, old_f);
-}
-
-unsafe fn draw_chameleon_badge(hdc: HDC, x: i32, y: i32, size: i32, state: IconState) {
-    let squircle = pt(x, y, size, size);
-    draw_round_box(
-        hdc,
-        squircle,
-        size / 3,
-        rgb(20, 26, 38),
-        rgb(48, 62, 88),
-        1,
-        false,
-    );
-
-    let icon_sz = (size * 3 / 4).clamp(16, 48);
-    let pixels = render_icon_rgba(state, icon_sz, false);
-
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: icon_sz,
-        biHeight: -icon_sz,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        ..Default::default()
-    };
-    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let Ok(dib) = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-        return;
-    };
-    if !dib.is_invalid() && !bits.is_null() {
-        let dst = std::slice::from_raw_parts_mut(bits as *mut u32, (icon_sz * icon_sz) as usize);
-        dst.copy_from_slice(&pixels);
-        let src_dc = CreateCompatibleDC(hdc);
-        let old = SelectObject(src_dc, dib);
-        let off = (size - icon_sz) / 2;
-        let bf = BLENDFUNCTION {
-            BlendOp: 0, // AC_SRC_OVER
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1, // AC_SRC_ALPHA
-        };
-        let _ = GdiAlphaBlend(
-            hdc,
-            x + off,
-            y + off,
-            icon_sz,
-            icon_sz,
-            src_dc,
-            0,
-            0,
-            icon_sz,
-            icon_sz,
-            bf,
-        );
-        SelectObject(src_dc, old);
-        let _ = DeleteDC(src_dc);
-    }
-    if !dib.is_invalid() {
-        let _ = DeleteObject(dib);
-    }
-}
-
-unsafe fn draw_checkbox(
-    hdc: HDC,
-    rc: RECT,
-    checked: bool,
-    disabled: bool,
-    hovered: bool,
-    pal: Palette,
-) {
-    let (fill, stroke) = if disabled {
-        (pal.surface_alt, pal.border)
-    } else if checked {
-        (pal.emerald, pal.emerald)
-    } else if hovered {
-        (pal.surface_alt, pal.border_hover)
-    } else {
-        (pal.surface_alt, pal.border)
-    };
-    draw_round_box(hdc, rc, 6, fill, stroke, 1, false);
-    if checked {
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
-        let pen = CreatePen(PS_SOLID, 2, COLORREF(rgb(255, 255, 255)));
-        let old_pen = SelectObject(hdc, pen);
-        let _ = MoveToEx(hdc, rc.left + w * 24 / 100, rc.top + h * 52 / 100, None);
-        let _ = LineTo(hdc, rc.left + w * 43 / 100, rc.top + h * 72 / 100);
-        let _ = LineTo(hdc, rc.left + w * 78 / 100, rc.top + h * 30 / 100);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(pen);
     }
 }
 
@@ -477,335 +228,372 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
     let cw = (client.right - client.left).max(1);
     let ch = (client.bottom - client.top).max(1);
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
-    let old_bmp = SelectObject(mem_dc, mem_bmp);
-    SetBkMode(mem_dc, TRANSPARENT);
+    let Some(mut cv) = DibCanvas::new(hdc, cw, ch) else {
+        let _ = EndPaint(hwnd, &ps);
+        return;
+    };
 
     let dpi = data.dpi;
-    let pal = palette(data.state.dark);
+    let pal = fluent_palette(data.state.dark);
+    let card_sheen = if pal.dark { 0.07 } else { 0.0 };
     data.hits.clear();
 
-    let bg_brush = CreateSolidBrush(COLORREF(pal.bg));
-    FillRect(mem_dc, &client, bg_brush);
-    let _ = DeleteObject(bg_brush);
+    cv.fill_rect(client, pal.canvas);
 
-    let f_title = make_font(s(20, dpi), 600, "Segoe UI Variable Display");
-    let f_h2 = make_font(s(17, dpi), 700, "Segoe UI");
-    let f_card = make_font(s(14, dpi), 600, "Segoe UI");
-    let f_body = make_font(s(13, dpi), 400, "Segoe UI");
-    let f_small = make_font(s(11, dpi), 600, "Segoe UI");
+    let f_brand = make_font(s(15, dpi), 600, "Segoe UI Variable Text");
+    let f_page_title = make_font(s(22, dpi), 600, "Segoe UI Variable Display");
+    let f_card = make_font(s(13, dpi), 600, "Segoe UI Variable Text");
+    let f_nav = make_font(s(13, dpi), 400, "Segoe UI Variable Text");
+    let f_body = make_font(s(12, dpi), 400, "Segoe UI Variable Text");
+    let f_small = make_font(s(11, dpi), 400, "Segoe UI Variable Small");
 
-    let pad = s(28, dpi);
-    let inner_w = cw - pad * 2;
+    // --- Left Navigation Rail (Windows 11 Settings NavigationView) ---
+    let rail_w = s(RAIL_W_DIP, dpi);
+    cv.fill_rect(pt(rail_w, 0, 1, ch), pal.divider);
 
-    // --- Header: Chameleon Mark + LARP Setup + Stepper Pills ---
-    draw_chameleon_badge(mem_dc, pad, s(18, dpi), s(38, dpi), IconState::Vpn);
-    draw_text_line(
-        mem_dc,
-        pt(pad + s(48, dpi), s(17, dpi), s(210, dpi), s(22, dpi)),
-        "LARP Setup",
+    draw_brand_chameleon(&mut cv, s(18, dpi), s(18, dpi), s(28, dpi));
+    cv.text_line(
+        pt(s(54, dpi), s(16, dpi), rail_w - s(62, dpi), s(20, dpi)),
+        "LARP",
         pal.text,
-        f_title,
-        DT_LEFT.0,
+        f_brand,
+        0,
     );
-    draw_text_line(
-        mem_dc,
-        pt(pad + s(48, dpi), s(40, dpi), s(240, dpi), s(16, dpi)),
-        &format!("v{APP_VERSION} · Lightweight Adaptive Routing"),
+    cv.text_line(
+        pt(s(54, dpi), s(35, dpi), rail_w - s(62, dpi), s(16, dpi)),
+        "Setup",
         pal.text_muted,
         f_small,
-        DT_LEFT.0,
+        0,
     );
 
-    let steps = [
-        (WizardStep::Engines, "1  Engines", HitId::Step1),
-        (WizardStep::Configure, "2  Configure", HitId::Step2),
-        (WizardStep::Ready, "3  Ready", HitId::Step3),
+    let nav_items = [
+        (WizardStep::Engines, "Engines", HitId::Step1),
+        (WizardStep::Configure, "Configure", HitId::Step2),
+        (WizardStep::Ready, "Summary", HitId::Step3),
     ];
-    let pill_w = s(88, dpi);
-    let pill_h = s(26, dpi);
-    let pill_gap = s(8, dpi);
-    let pills_x0 = cw - pad - (pill_w * 3 + pill_gap * 2);
-    for (idx, (st_kind, st_lbl, hid)) in steps.iter().enumerate() {
-        let px = pills_x0 + (idx as i32) * (pill_w + pill_gap);
-        let prc = pt(px, s(24, dpi), pill_w, pill_h);
-        let active = data.state.step == *st_kind;
-        let hov = data.hovered == Some(*hid);
-        let (pfill, pstroke, pfg) = if active {
-            (pal.emerald, pal.emerald, rgb(255, 255, 255))
+    let nav_x = s(10, dpi);
+    let nav_w = rail_w - s(20, dpi);
+    let nav_h = s(36, dpi);
+    let nav_y0 = s(72, dpi);
+    let nav_gap = s(4, dpi);
+
+    for (idx, (step_kind, lbl, hit_id)) in nav_items.iter().enumerate() {
+        let ny = nav_y0 + (idx as i32) * (nav_h + nav_gap);
+        let nrc = pt(nav_x, ny, nav_w, nav_h);
+        let active = data.state.step == *step_kind;
+        let hov = data.hovered == Some(*hit_id);
+        let press = data.pressed == Some(*hit_id);
+
+        if active {
+            cv.round_box(nrc, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, card_sheen);
+            draw_nav_indicator(
+                &mut cv,
+                nrc.left + s(3, dpi),
+                ny + nav_h / 2,
+                s(3, dpi),
+                s(16, dpi),
+                pal.accent,
+            );
+        } else if press {
+            cv.round_box(nrc, s(4, dpi) as f32, pal.card_pressed, pal.card_pressed, 0.0, 0.0);
         } else if hov {
-            (pal.btn_sec_hover, pal.border_hover, pal.text)
-        } else {
-            (pal.surface, pal.border, pal.text_muted)
-        };
-        draw_round_box(mem_dc, prc, s(13, dpi), pfill, pstroke, 1, false);
-        draw_text_line(mem_dc, prc, st_lbl, pfg, f_small, DT_CENTER.0);
-        data.hits.push((prc, *hid));
+            cv.round_box(nrc, s(4, dpi) as f32, pal.card_hover, pal.card_hover, 0.0, 0.0);
+        }
+        cv.text_line(
+            pt(nrc.left + s(16, dpi), ny, nav_w - s(22, dpi), nav_h),
+            lbl,
+            if active { pal.text } else { pal.text_sec },
+            if active { f_card } else { f_nav },
+            0,
+        );
+        data.hits.push((nrc, *hit_id));
     }
 
-    // Subtle divider under header
-    let div_rc = pt(pad, s(70, dpi), inner_w, 1);
-    let div_brush = CreateSolidBrush(COLORREF(pal.border));
-    FillRect(mem_dc, &div_rc, div_brush);
-    let _ = DeleteObject(div_brush);
+    cv.text_line(
+        pt(s(18, dpi), ch - s(32, dpi), rail_w - s(28, dpi), s(18, dpi)),
+        &format!("Version {APP_VERSION}"),
+        pal.text_muted,
+        f_small,
+        0,
+    );
 
-    // --- Main Body per Step ---
-    let body_y = s(86, dpi);
+    // --- Right Content Pane ---
+    let pad_x = s(28, dpi);
+    let pane_x = rail_w + 1 + pad_x;
+    let pane_w = cw - pane_x - pad_x;
+    let top_y = s(22, dpi);
+    let foot_h = s(56, dpi);
+    let r_card = s(6, dpi) as f32;
+
     match data.state.step {
         WizardStep::Engines => {
-            draw_text_line(
-                mem_dc,
-                pt(pad, body_y, inner_w, s(24, dpi)),
-                "Check your network engines",
+            cv.text_line(
+                pt(pane_x, top_y, pane_w, s(28, dpi)),
+                "Network engines",
                 pal.text,
-                f_h2,
-                DT_LEFT.0,
+                f_page_title,
+                0,
             );
-            draw_text_line(
-                mem_dc,
-                pt(pad, body_y + s(26, dpi), inner_w, s(18, dpi)),
-                "LARP manages Windows' native VPN & WARP engines directly — zero heavy GUIs running idle.",
-                pal.text_muted,
+            cv.text_line(
+                pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
+                "Install the system tunnel backends LARP controls. No background GUIs stay resident.",
+                pal.text_sec,
                 f_body,
-                DT_LEFT.0,
+                0,
             );
 
-            let card_h = s(86, dpi);
-            let card_gap = s(12, dpi);
+            let card_h = s(68, dpi);
+            let card_gap = s(8, dpi);
             let cards = [
                 (
                     "Cloudflare WARP",
-                    "Fast everyday privacy using official headless MASQUE (replaces ~490 MB GUI).",
+                    "Official headless MASQUE service for everyday encrypted routing.",
                     data.state.warp_installed || data.state.warp_service_present,
                     HitId::InstallWarp,
-                    "Install (winget)",
-                    false,
+                    "Install",
                 ),
                 (
                     "WireGuard for Windows",
-                    "Kernel-mode WireGuardNT tunnel driver for Proton, Mullvad, or custom .conf.",
+                    "Kernel-mode WireGuardNT driver for Proton, Mullvad, or custom .conf files.",
                     data.state.wg_installed,
                     HitId::InstallWg,
-                    "Install (winget)",
-                    false,
+                    "Install",
                 ),
                 (
                     "AmneziaWG",
-                    "Optional obfuscated WireGuard engine for networks that block standard UDP.",
+                    "Optional obfuscated WireGuard backend for restrictive networks.",
                     data.state.awg_installed,
                     HitId::DownloadAwg,
                     "Download",
-                    true,
                 ),
             ];
 
-            for (i, (title, desc, installed, action_hit, btn_txt, optional)) in
-                cards.iter().enumerate()
-            {
-                let cy = body_y + s(58, dpi) + (i as i32) * (card_h + card_gap);
-                let crc = pt(pad, cy, inner_w, card_h);
-                draw_round_box(mem_dc, crc, s(10, dpi), pal.surface, pal.border, 1, false);
+            for (i, (title, desc, installed, hit_id, btn_lbl)) in cards.iter().enumerate() {
+                let cy = top_y + s(66, dpi) + (i as i32) * (card_h + card_gap);
+                let crc = pt(pane_x, cy, pane_w, card_h);
+                cv.round_box(crc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
 
-                // Accent dot
-                let dot_col = if *installed {
-                    pal.emerald
-                } else if *optional {
-                    pal.text_muted
-                } else {
-                    pal.amber
-                };
-                draw_round_box(
-                    mem_dc,
-                    pt(pad + s(16, dpi), cy + s(19, dpi), s(10, dpi), s(10, dpi)),
-                    s(5, dpi),
-                    dot_col,
-                    dot_col,
-                    1,
-                    false,
-                );
-
-                draw_text_line(
-                    mem_dc,
-                    pt(pad + s(34, dpi), cy + s(12, dpi), s(320, dpi), s(22, dpi)),
+                cv.text_line(
+                    pt(crc.left + s(16, dpi), cy + s(11, dpi), pane_w - s(130, dpi), s(20, dpi)),
                     title,
                     pal.text,
                     f_card,
-                    DT_LEFT.0,
+                    0,
                 );
-                draw_text_wrap(
-                    mem_dc,
-                    pt(pad + s(34, dpi), cy + s(38, dpi), inner_w - s(170, dpi), s(38, dpi)),
+                cv.text_wrap(
+                    pt(crc.left + s(16, dpi), cy + s(33, dpi), pane_w - s(130, dpi), s(30, dpi)),
                     desc,
-                    pal.text_muted,
-                    f_body,
+                    pal.text_sec,
+                    f_small,
                 );
 
-                let pill_rect = pt(
-                    crc.right - s(124, dpi),
-                    cy + s(27, dpi),
-                    s(108, dpi),
-                    s(30, dpi),
-                );
                 if *installed {
-                    draw_round_box(
-                        mem_dc,
-                        pill_rect,
-                        s(15, dpi),
-                        pal.pill_green_bg,
-                        pal.pill_green_bg,
-                        1,
-                        false,
+                    let st_x = crc.right - s(92, dpi);
+                    draw_status_dot(
+                        &mut cv,
+                        st_x,
+                        cy + card_h / 2,
+                        s(7, dpi),
+                        pal.status_ok,
                     );
-                    draw_text_line(
-                        mem_dc,
-                        pill_rect,
-                        "Installed  ✓",
-                        pal.pill_green_fg,
-                        f_small,
-                        DT_CENTER.0,
+                    cv.text_line(
+                        pt(st_x + s(10, dpi), cy, s(72, dpi), card_h),
+                        "Installed",
+                        pal.text_sec,
+                        f_body,
+                        0,
                     );
                 } else {
-                    let hov = data.hovered == Some(*action_hit);
-                    let (bfill, bstroke, bfg) = if *optional {
-                        (
-                            if hov { pal.btn_sec_hover } else { pal.btn_sec_bg },
-                            pal.border,
-                            pal.btn_sec_fg,
-                        )
-                    } else {
-                        (
-                            if hov { pal.emerald_hover } else { pal.emerald },
-                            pal.emerald,
-                            rgb(255, 255, 255),
-                        )
-                    };
-                    draw_round_box(mem_dc, pill_rect, s(15, dpi), bfill, bstroke, 1, false);
-                    draw_text_line(mem_dc, pill_rect, btn_txt, bfg, f_small, DT_CENTER.0);
-                    data.hits.push((pill_rect, *action_hit));
+                    let brc = pt(crc.right - s(100, dpi), cy + s(19, dpi), s(84, dpi), s(30, dpi));
+                    draw_fluent_button(
+                        &mut cv,
+                        brc,
+                        btn_lbl,
+                        ButtonKind::Standard,
+                        data.hovered == Some(*hit_id),
+                        data.pressed == Some(*hit_id),
+                        false,
+                        dpi,
+                        f_body,
+                        pal,
+                    );
+                    data.hits.push((brc, *hit_id));
                 }
+            }
+
+            if let Some((ref msg, is_err)) = data.state.status_banner {
+                cv.text_line(
+                    pt(pane_x, top_y + s(302, dpi), pane_w, s(20, dpi)),
+                    msg,
+                    if is_err { pal.status_warn } else { pal.status_ok },
+                    f_small,
+                    0,
+                );
             }
         }
         WizardStep::Configure => {
-            draw_text_line(
-                mem_dc,
-                pt(pad, body_y, inner_w, s(24, dpi)),
-                "Configure headless WARP & VPN profiles",
+            cv.text_line(
+                pt(pane_x, top_y, pane_w, s(28, dpi)),
+                "Configuration",
                 pal.text,
-                f_h2,
-                DT_LEFT.0,
+                f_page_title,
+                0,
             );
-            draw_text_line(
-                mem_dc,
-                pt(pad, body_y + s(26, dpi), inner_w, s(18, dpi)),
-                "Everything applies in one single UAC prompt — daily switching afterwards needs zero prompts.",
-                pal.text_muted,
+            cv.text_line(
+                pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
+                "Elevated actions apply together in a single UAC prompt.",
+                pal.text_sec,
                 f_body,
-                DT_LEFT.0,
+                0,
             );
 
-            // Card A: Headless WARP Unlock
-            let card_a = pt(pad, body_y + s(54, dpi), inner_w, s(66, dpi));
-            draw_round_box(mem_dc, card_a, s(10, dpi), pal.surface, pal.border, 1, false);
-            let cb_warp = pt(card_a.left + s(16, dpi), card_a.top + s(23, dpi), s(20, dpi), s(20, dpi));
+            // Card A: Headless WARP SettingsCard
+            let card_a_y = top_y + s(62, dpi);
+            let card_a = pt(pane_x, card_a_y, pane_w, s(58, dpi));
+            cv.round_box(card_a, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+
             let warp_disabled = !data.state.warp_service_present || data.state.warp_unlocked;
-            draw_checkbox(
-                mem_dc,
-                cb_warp,
-                data.state.warp_unlocked || data.state.opt_enable_headless_warp,
-                warp_disabled,
-                data.hovered == Some(HitId::ToggleWarpHeadless),
-                pal,
-            );
-            if !warp_disabled {
-                data.hits.push((
-                    pt(card_a.left, card_a.top, inner_w - s(130, dpi), s(66, dpi)),
-                    HitId::ToggleWarpHeadless,
-                ));
-            }
-            draw_text_line(
-                mem_dc,
-                pt(card_a.left + s(48, dpi), card_a.top + s(12, dpi), inner_w - s(176, dpi), s(20, dpi)),
-                "Enable Headless WARP & disable GUI autostart",
-                if data.state.warp_service_present { pal.text } else { pal.text_muted },
-                f_card,
-                DT_LEFT.0,
-            );
-            draw_text_line(
-                mem_dc,
-                pt(card_a.left + s(48, dpi), card_a.top + s(34, dpi), inner_w - s(176, dpi), s(18, dpi)),
-                if !data.state.warp_service_present {
-                    "Install Cloudflare WARP in Step 1 to unlock headless MASQUE."
+            cv.text_line(
+                pt(card_a.left + s(16, dpi), card_a_y + s(9, dpi), pane_w - s(136, dpi), s(20, dpi)),
+                "Headless Cloudflare WARP",
+                if data.state.warp_service_present {
+                    pal.text
                 } else {
-                    "Scoped start/stop permissions for your user (saves ~490 MB RAM)."
+                    pal.text_muted
                 },
-                pal.text_muted,
-                f_body,
-                DT_LEFT.0,
+                f_card,
+                0,
             );
-            let w_pill = pt(card_a.right - s(118, dpi), card_a.top + s(20, dpi), s(102, dpi), s(26, dpi));
+            cv.text_line(
+                pt(card_a.left + s(16, dpi), card_a_y + s(31, dpi), pane_w - s(136, dpi), s(16, dpi)),
+                if !data.state.warp_service_present {
+                    "Install Cloudflare WARP in Engines to configure."
+                } else {
+                    "Allow standard user control and disable GUI autostart."
+                },
+                pal.text_sec,
+                f_small,
+                0,
+            );
+
             if data.state.warp_unlocked {
-                draw_round_box(mem_dc, w_pill, s(13, dpi), pal.pill_green_bg, pal.pill_green_bg, 1, false);
-                draw_text_line(mem_dc, w_pill, "Unlocked  ✓", pal.pill_green_fg, f_small, DT_CENTER.0);
+                let cx = card_a.right - s(100, dpi);
+                draw_status_dot(&mut cv, cx, card_a_y + s(29, dpi), s(7, dpi), pal.status_ok);
+                cv.text_line(
+                    pt(cx + s(10, dpi), card_a_y, s(78, dpi), s(58, dpi)),
+                    "Configured",
+                    pal.text_sec,
+                    f_body,
+                    0,
+                );
             } else if data.state.warp_service_present {
-                draw_round_box(mem_dc, w_pill, s(13, dpi), pal.pill_amber_bg, pal.pill_amber_bg, 1, false);
-                draw_text_line(mem_dc, w_pill, "1-Click Setup", pal.pill_amber_fg, f_small, DT_CENTER.0);
+                let sw_rc = pt(card_a.right - s(56, dpi), card_a_y + s(19, dpi), s(40, dpi), s(20, dpi));
+                draw_toggle_switch(
+                    &mut cv,
+                    sw_rc,
+                    data.state.opt_enable_headless_warp,
+                    false,
+                    data.hovered == Some(HitId::ToggleWarpHeadless),
+                    data.pressed == Some(HitId::ToggleWarpHeadless),
+                    dpi,
+                    pal,
+                );
+                if !warp_disabled {
+                    data.hits.push((card_a, HitId::ToggleWarpHeadless));
+                }
             } else {
-                draw_round_box(mem_dc, w_pill, s(13, dpi), pal.pill_muted_bg, pal.pill_muted_bg, 1, false);
-                draw_text_line(mem_dc, w_pill, "Not Installed", pal.pill_muted_fg, f_small, DT_CENTER.0);
+                cv.text_line(
+                    pt(card_a.right - s(108, dpi), card_a_y, s(92, dpi), s(58, dpi)),
+                    "Not installed",
+                    pal.text_muted,
+                    f_small,
+                    2,
+                );
             }
 
-            // Card B: VPN Profiles Dropzone & Provider Quick Links
-            let card_b = pt(pad, card_a.bottom + s(10, dpi), inner_w, s(164, dpi));
-            draw_round_box(mem_dc, card_b, s(10, dpi), pal.surface, pal.border, 1, false);
-            draw_text_line(
-                mem_dc,
-                pt(card_b.left + s(16, dpi), card_b.top + s(10, dpi), s(360, dpi), s(20, dpi)),
-                "VPN Profiles (WireGuard / AmneziaWG .conf)",
+            // Card B: VPN Profiles SettingsCard
+            let card_b_y = card_a.bottom + s(8, dpi);
+            let card_b = pt(pane_x, card_b_y, pane_w, s(144, dpi));
+            cv.round_box(card_b, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+
+            cv.text_line(
+                pt(card_b.left + s(16, dpi), card_b_y + s(10, dpi), s(250, dpi), s(20, dpi)),
+                "WireGuard & AmneziaWG profiles",
                 pal.text,
                 f_card,
-                DT_LEFT.0,
+                0,
             );
 
-            // Quick config download links top-right of Card B
             let link_specs = [
-                ("Proton Free", HitId::LinkProton, s(74, dpi)),
-                ("Mullvad", HitId::LinkMullvad, s(54, dpi)),
-                ("IVPN", HitId::LinkIvpn, s(38, dpi)),
+                ("Proton", HitId::LinkProton, s(46, dpi)),
+                ("Mullvad", HitId::LinkMullvad, s(52, dpi)),
+                ("IVPN", HitId::LinkIvpn, s(36, dpi)),
             ];
-            let mut lx = card_b.right - s(16, dpi);
+            let mut lx = card_b.right - s(14, dpi);
             for (lbl, lhit, lw) in link_specs.iter().rev() {
                 lx -= *lw;
-                let lrc = pt(lx, card_b.top + s(10, dpi), *lw, s(20, dpi));
-                let lcol = if data.hovered == Some(*lhit) { pal.emerald } else { pal.link };
-                draw_text_line(mem_dc, lrc, lbl, lcol, f_small, DT_CENTER.0);
+                let lrc = pt(lx, card_b_y + s(10, dpi), *lw, s(20, dpi));
+                let lcol = if data.hovered == Some(*lhit) {
+                    pal.accent_hover
+                } else {
+                    pal.accent
+                };
+                cv.text_line(lrc, lbl, lcol, f_small, 1);
                 data.hits.push((lrc, *lhit));
-                lx -= s(8, dpi);
+                lx -= s(6, dpi);
             }
 
-            // Dashed drop zone
             let drop_rc = pt(
-                card_b.left + s(16, dpi),
-                card_b.top + s(36, dpi),
-                inner_w - s(32, dpi),
-                s(82, dpi),
+                card_b.left + s(14, dpi),
+                card_b_y + s(36, dpi),
+                pane_w - s(28, dpi),
+                s(62, dpi),
             );
             let drop_hov = data.hovered == Some(HitId::DropBrowseConfs);
-            draw_round_box(
-                mem_dc,
+            let drop_press = data.pressed == Some(HitId::DropBrowseConfs);
+            cv.round_box(
                 drop_rc,
-                s(8, dpi),
-                if drop_hov { pal.surface_alt } else { pal.bg },
-                if drop_hov { pal.emerald } else { pal.border_hover },
-                1,
-                true,
+                s(4, dpi) as f32,
+                if drop_press {
+                    pal.card_pressed
+                } else if drop_hov {
+                    pal.card_hover
+                } else {
+                    pal.layer
+                },
+                if drop_hov { pal.accent } else { pal.stroke_strong },
+                1.0,
+                0.0,
             );
+
+            let icon_col = if !data.state.staged_confs.is_empty() {
+                pal.status_ok
+            } else if drop_hov {
+                pal.accent
+            } else {
+                pal.text_sec
+            };
+            draw_glyph(
+                &mut cv,
+                drop_rc.left + s(26, dpi),
+                drop_rc.top + s(31, dpi),
+                s(18, dpi),
+                if data.state.staged_confs.is_empty() {
+                    GlyphKind::Upload
+                } else {
+                    GlyphKind::Check
+                },
+                icon_col,
+                dpi,
+            );
+
             let drop_main = if !data.state.staged_confs.is_empty() {
                 let names: Vec<String> = data
                     .state
                     .staged_confs
                     .iter()
-                    .take(4)
+                    .take(3)
                     .map(|p| {
                         p.file_name()
                             .unwrap_or_default()
@@ -813,341 +601,399 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                             .into_owned()
                     })
                     .collect();
-                let extra = if data.state.staged_confs.len() > 4 {
-                    format!(" (+{} more)", data.state.staged_confs.len() - 4)
+                let extra = if data.state.staged_confs.len() > 3 {
+                    format!(" +{} more", data.state.staged_confs.len() - 3)
                 } else {
                     String::new()
                 };
                 format!(
-                    "{} config(s) staged: {}{}",
+                    "{} staged: {}{}",
                     data.state.staged_confs.len(),
                     names.join(", "),
                     extra
                 )
             } else if data.state.existing_pool_count > 0 {
                 format!(
-                    "{} VPN node(s) already active in pool — drop or click to add more",
+                    "{} server(s) in pool — drop or click to add more",
                     data.state.existing_pool_count
                 )
             } else {
-                "Drag & drop .conf files here, or click to browse".to_string()
+                "Drop .conf files here, or click to browse".to_string()
             };
-            draw_text_line(
-                mem_dc,
-                pt(drop_rc.left + s(12, dpi), drop_rc.top + s(18, dpi), (drop_rc.right - drop_rc.left) - s(24, dpi), s(22, dpi)),
+            let drop_tx = drop_rc.left + s(48, dpi);
+            let drop_tw = (drop_rc.right - drop_tx) - s(14, dpi);
+            cv.text_line(
+                pt(drop_tx, drop_rc.top + s(11, dpi), drop_tw, s(20, dpi)),
                 &drop_main,
-                if data.state.staged_confs.is_empty() { pal.text } else { pal.emerald },
-                f_card,
-                DT_CENTER.0,
+                if data.state.staged_confs.is_empty() {
+                    pal.text
+                } else {
+                    pal.status_ok
+                },
+                f_body,
+                0,
             );
-            draw_text_line(
-                mem_dc,
-                pt(drop_rc.left + s(12, dpi), drop_rc.top + s(44, dpi), (drop_rc.right - drop_rc.left) - s(24, dpi), s(18, dpi)),
-                "Sanitized automatically (PreUp/PostUp blocked) & locked in C:\\ProgramData\\LARP",
+            cv.text_line(
+                pt(drop_tx, drop_rc.top + s(32, dpi), drop_tw, s(16, dpi)),
+                "PreUp/PostUp hooks stripped · Locked in C:\\ProgramData\\LARP",
                 pal.text_muted,
                 f_small,
-                DT_CENTER.0,
+                0,
             );
             data.hits.push((drop_rc, HitId::DropBrowseConfs));
 
-            if !data.state.staged_confs.is_empty() {
-                let clr_rc = pt(card_b.right - s(76, dpi), card_b.bottom - s(36, dpi), s(60, dpi), s(24, dpi));
-                draw_round_box(
-                    mem_dc,
-                    clr_rc,
-                    s(6, dpi),
-                    if data.hovered == Some(HitId::ClearConfs) { pal.btn_sec_hover } else { pal.btn_sec_bg },
-                    pal.border,
-                    1,
-                    false,
-                );
-                draw_text_line(mem_dc, clr_rc, "Clear", pal.btn_sec_fg, f_small, DT_CENTER.0);
-                data.hits.push((clr_rc, HitId::ClearConfs));
-            }
-
-            // MTU 1280 checkbox inside bottom of Card B
-            let cb_mtu = pt(card_b.left + s(16, dpi), card_b.bottom - s(34, dpi), s(18, dpi), s(18, dpi));
-            draw_checkbox(
-                mem_dc,
-                cb_mtu,
+            let mtu_y = drop_rc.bottom + s(12, dpi);
+            let mtu_sw = pt(card_b.right - s(56, dpi), mtu_y, s(40, dpi), s(20, dpi));
+            draw_toggle_switch(
+                &mut cv,
+                mtu_sw,
                 data.state.opt_mtu_1280,
                 false,
                 data.hovered == Some(HitId::ToggleMtu1280),
+                data.pressed == Some(HitId::ToggleMtu1280),
+                dpi,
                 pal,
             );
-            draw_text_line(
-                mem_dc,
-                pt(cb_mtu.right + s(10, dpi), cb_mtu.top - 1, s(380, dpi), s(20, dpi)),
-                "Set MTU = 1280 when omitted (prevents ISP TLS blackholes)",
-                pal.text_muted,
+            let text_limit = if data.state.staged_confs.is_empty() {
+                pane_w - s(84, dpi)
+            } else {
+                let clr_rc = pt(mtu_sw.left - s(64, dpi), mtu_y - s(3, dpi), s(54, dpi), s(26, dpi));
+                draw_fluent_button(
+                    &mut cv,
+                    clr_rc,
+                    "Clear",
+                    ButtonKind::Subtle,
+                    data.hovered == Some(HitId::ClearConfs),
+                    data.pressed == Some(HitId::ClearConfs),
+                    false,
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                data.hits.push((clr_rc, HitId::ClearConfs));
+                pane_w - s(152, dpi)
+            };
+            cv.text_line(
+                pt(card_b.left + s(16, dpi), mtu_y, text_limit, s(20, dpi)),
+                "Set MTU = 1280 when omitted",
+                pal.text_sec,
                 f_body,
-                DT_LEFT.0,
+                0,
             );
             data.hits.push((
-                pt(cb_mtu.left, cb_mtu.top - s(4, dpi), s(410, dpi), s(26, dpi)),
+                pt(
+                    card_b.left + s(16, dpi),
+                    mtu_y - s(4, dpi),
+                    text_limit + s(56, dpi),
+                    s(28, dpi),
+                ),
                 HitId::ToggleMtu1280,
             ));
 
-            // Card C: Everyday Toggles (Autostart + Wi-Fi Auto-Protect)
-            let card_c = pt(pad, card_b.bottom + s(10, dpi), inner_w, s(56, dpi));
-            draw_round_box(mem_dc, card_c, s(10, dpi), pal.surface, pal.border, 1, false);
-            let half_w = inner_w / 2;
+            // Card C: Everyday Preferences (2 Settings rows)
+            let card_c_y = card_b.bottom + s(8, dpi);
+            let card_c = pt(pane_x, card_c_y, pane_w, s(84, dpi));
+            cv.round_box(card_c, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+            cv.fill_rect(
+                pt(card_c.left + 1, card_c_y + s(42, dpi), pane_w - 2, 1),
+                pal.divider,
+            );
 
-            let cb_auto = pt(card_c.left + s(16, dpi), card_c.top + s(18, dpi), s(18, dpi), s(18, dpi));
-            draw_checkbox(
-                mem_dc,
-                cb_auto,
+            let row1 = pt(card_c.left, card_c_y, pane_w, s(42, dpi));
+            cv.text_line(
+                pt(card_c.left + s(16, dpi), card_c_y, pane_w - s(84, dpi), s(42, dpi)),
+                "Start LARP when Windows signs in",
+                pal.text,
+                f_body,
+                0,
+            );
+            draw_toggle_switch(
+                &mut cv,
+                pt(card_c.right - s(56, dpi), card_c_y + s(11, dpi), s(40, dpi), s(20, dpi)),
                 data.state.opt_autostart,
                 false,
                 data.hovered == Some(HitId::ToggleAutostart),
+                data.pressed == Some(HitId::ToggleAutostart),
+                dpi,
                 pal,
             );
-            draw_text_line(
-                mem_dc,
-                pt(cb_auto.right + s(10, dpi), card_c.top + s(17, dpi), half_w - s(54, dpi), s(20, dpi)),
-                "Start LARP with Windows",
+            data.hits.push((row1, HitId::ToggleAutostart));
+
+            let row2_y = card_c_y + s(42, dpi);
+            let row2 = pt(card_c.left, row2_y, pane_w, s(42, dpi));
+            cv.text_line(
+                pt(card_c.left + s(16, dpi), row2_y, pane_w - s(84, dpi), s(42, dpi)),
+                "Auto-protect untrusted Wi-Fi networks",
                 pal.text,
                 f_body,
-                DT_LEFT.0,
+                0,
             );
-            data.hits.push((pt(card_c.left, card_c.top, half_w, s(56, dpi)), HitId::ToggleAutostart));
-
-            let cb_wifi = pt(card_c.left + half_w + s(8, dpi), card_c.top + s(18, dpi), s(18, dpi), s(18, dpi));
-            draw_checkbox(
-                mem_dc,
-                cb_wifi,
+            draw_toggle_switch(
+                &mut cv,
+                pt(card_c.right - s(56, dpi), row2_y + s(11, dpi), s(40, dpi), s(20, dpi)),
                 data.state.opt_wifi_autoprotect,
                 false,
                 data.hovered == Some(HitId::ToggleWifiProtect),
+                data.pressed == Some(HitId::ToggleWifiProtect),
+                dpi,
                 pal,
             );
-            draw_text_line(
-                mem_dc,
-                pt(cb_wifi.right + s(10, dpi), card_c.top + s(17, dpi), half_w - s(36, dpi), s(20, dpi)),
-                "Auto-Protect Untrusted Wi-Fi",
-                pal.text,
-                f_body,
-                DT_LEFT.0,
-            );
-            data.hits.push((pt(card_c.left + half_w, card_c.top, half_w, s(56, dpi)), HitId::ToggleWifiProtect));
+            data.hits.push((row2, HitId::ToggleWifiProtect));
 
             if let Some((ref msg, is_err)) = data.state.status_banner {
-                draw_text_line(
-                    mem_dc,
-                    pt(pad, card_c.bottom + s(8, dpi), inner_w, s(20, dpi)),
+                cv.text_line(
+                    pt(pane_x, card_c.bottom + s(8, dpi), pane_w, s(18, dpi)),
                     msg,
-                    if is_err { pal.amber } else { pal.emerald },
+                    if is_err { pal.status_warn } else { pal.status_ok },
                     f_small,
-                    DT_LEFT.0,
+                    0,
                 );
             }
         }
         WizardStep::Ready => {
-            let hero_sz = s(68, dpi);
-            draw_chameleon_badge(
-                mem_dc,
-                (cw - hero_sz) / 2,
-                body_y + s(18, dpi),
-                hero_sz,
-                IconState::Vpn,
-            );
-            draw_text_line(
-                mem_dc,
-                pt(pad, body_y + s(102, dpi), inner_w, s(28, dpi)),
-                "LARP is ready in your system tray",
+            draw_brand_chameleon(&mut cv, pane_x, top_y + s(3, dpi), s(42, dpi));
+            cv.text_line(
+                pt(pane_x + s(56, dpi), top_y, pane_w - s(56, dpi), s(28, dpi)),
+                "Setup complete",
                 pal.text,
-                f_title,
-                DT_CENTER.0,
+                f_page_title,
+                0,
             );
-            draw_text_line(
-                mem_dc,
-                pt(pad, body_y + s(134, dpi), inner_w, s(20, dpi)),
-                "Click the Chameleon icon in your taskbar anytime to switch modes in one click.",
-                pal.text_muted,
+            cv.text_line(
+                pt(
+                    pane_x + s(56, dpi),
+                    top_y + s(30, dpi),
+                    pane_w - s(56, dpi),
+                    s(18, dpi),
+                ),
+                "Ready in your system tray. Left-click the tray icon to switch modes.",
+                pal.text_sec,
                 f_body,
-                DT_CENTER.0,
+                0,
             );
 
-            let sum_rc = pt(pad + s(40, dpi), body_y + s(174, dpi), inner_w - s(80, dpi), s(164, dpi));
-            draw_round_box(mem_dc, sum_rc, s(12, dpi), pal.surface, pal.border, 1, false);
+            let table_y = top_y + s(66, dpi);
+            let row_h = s(40, dpi);
+            let sum_rc = pt(pane_x, table_y, pane_w, row_h * 4);
+            cv.round_box(sum_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
 
             let warp_summary = if data.state.warp_unlocked {
-                "Headless MASQUE Ready (0 UAC, no 500 MB GUI)"
+                ("Headless MASQUE ready", pal.status_ok)
             } else if data.state.warp_service_present {
-                "Installed (unlock anytime in Preferences)"
+                ("Installed (unlock anytime in Preferences)", pal.status_warn)
             } else {
-                "Not installed (optional)"
+                ("Not installed", pal.text_muted)
             };
             let vpn_summary = if data.state.existing_pool_count > 0 {
-                format!("{} server(s) ready in Smart Pool", data.state.existing_pool_count)
+                (
+                    format!(
+                        "{} server(s) ready in Smart Pool",
+                        data.state.existing_pool_count
+                    ),
+                    pal.status_ok,
+                )
             } else if !data.state.staged_confs.is_empty() {
-                "Importing selected configs...".to_string()
+                ("Importing staged profiles...".to_string(), pal.accent)
             } else {
-                "None yet (add anytime via Preferences)".to_string()
+                ("No profiles added yet".to_string(), pal.text_muted)
             };
+
             let rows = [
-                ("Cloudflare WARP:", warp_summary.to_string(), if data.state.warp_unlocked { pal.emerald } else { pal.text_muted }),
-                ("VPN Pool:", vpn_summary, if data.state.existing_pool_count > 0 { pal.emerald } else { pal.text_muted }),
-                ("Start with Windows:", if data.state.opt_autostart { "Enabled".into() } else { "Disabled".into() }, pal.text),
-                ("Footprint:", "~3.9 MB idle RAM · 0.00 s idle CPU · 0 daily UAC".into(), pal.orange),
+                (
+                    "Cloudflare WARP",
+                    warp_summary.0.to_string(),
+                    Some(warp_summary.1),
+                ),
+                ("VPN Smart Pool", vpn_summary.0, Some(vpn_summary.1)),
+                (
+                    "Start with Windows",
+                    if data.state.opt_autostart {
+                        "Enabled".to_string()
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    None,
+                ),
+                (
+                    "Wi-Fi Auto-Protect",
+                    if data.state.opt_wifi_autoprotect {
+                        "Enabled".to_string()
+                    } else {
+                        "Disabled".to_string()
+                    },
+                    None,
+                ),
             ];
-            for (i, (k, v, vc)) in rows.iter().enumerate() {
-                let ry = sum_rc.top + s(18, dpi) + (i as i32) * s(34, dpi);
-                draw_text_line(
-                    mem_dc,
-                    pt(sum_rc.left + s(22, dpi), ry, s(150, dpi), s(22, dpi)),
+
+            for (i, (k, v, dot_opt)) in rows.iter().enumerate() {
+                let ry = table_y + (i as i32) * row_h;
+                if i > 0 {
+                    cv.fill_rect(pt(sum_rc.left + 1, ry, pane_w - 2, 1), pal.divider);
+                }
+                cv.text_line(
+                    pt(sum_rc.left + s(16, dpi), ry, s(150, dpi), row_h),
                     k,
-                    pal.text_muted,
-                    f_card,
-                    DT_LEFT.0,
-                );
-                draw_text_line(
-                    mem_dc,
-                    pt(sum_rc.left + s(178, dpi), ry, (sum_rc.right - sum_rc.left) - s(198, dpi), s(22, dpi)),
-                    v,
-                    *vc,
+                    pal.text_sec,
                     f_body,
-                    DT_LEFT.0,
+                    0,
+                );
+                let val_x = sum_rc.left + s(174, dpi);
+                let text_off = if let Some(dc) = dot_opt {
+                    draw_status_dot(&mut cv, val_x + s(4, dpi), ry + row_h / 2, s(7, dpi), *dc);
+                    s(16, dpi)
+                } else {
+                    0
+                };
+                cv.text_line(
+                    pt(
+                        val_x + text_off,
+                        ry,
+                        pane_w - s(190, dpi) - text_off,
+                        row_h,
+                    ),
+                    v,
+                    pal.text,
+                    f_body,
+                    0,
                 );
             }
+
+            // Live Taskbar Icon Legend Strip (teaches first-time users what each tray state means)
+            let leg_y = sum_rc.bottom + s(12, dpi);
+            let leg_h = s(52, dpi);
+            let leg_rc = pt(pane_x, leg_y, pane_w, leg_h);
+            cv.round_box(leg_rc, r_card, pal.layer, pal.stroke, 1.0, 0.0);
+
+            let legend = [
+                (IconState::Normal, "Direct ISP"),
+                (IconState::Warp, "WARP"),
+                (IconState::Vpn, "VPN Pool"),
+                (IconState::Error, "Alert"),
+            ];
+            let col_w = (pane_w - s(24, dpi)) / 4;
+            for (idx, (ic_st, lbl)) in legend.iter().enumerate() {
+                let lx = leg_rc.left + s(14, dpi) + (idx as i32) * col_w;
+                draw_chameleon_mark(
+                    &mut cv,
+                    lx,
+                    leg_y + s(15, dpi),
+                    s(22, dpi),
+                    *ic_st,
+                    !data.state.dark,
+                );
+                cv.text_line(
+                    pt(lx + s(28, dpi), leg_y, col_w - s(30, dpi), leg_h),
+                    lbl,
+                    pal.text_sec,
+                    f_small,
+                    0,
+                );
+            }
+
+            cv.text_line(
+                pt(pane_x, leg_rc.bottom + s(10, dpi), pane_w, s(16, dpi)),
+                "Reopen Setup anytime from the LARP tray panel.",
+                pal.text_muted,
+                f_small,
+                0,
+            );
         }
     }
 
-    // --- Footer Action Bar ---
-    let foot_y = ch - s(62, dpi);
-    let div_foot = pt(pad, foot_y - s(12, dpi), inner_w, 1);
-    let div_brush2 = CreateSolidBrush(COLORREF(pal.border));
-    FillRect(mem_dc, &div_foot, div_brush2);
-    let _ = DeleteObject(div_brush2);
+    // --- Bottom Action Bar ---
+    let foot_y = ch - foot_h;
+    cv.fill_rect(pt(rail_w + 1, foot_y, cw - rail_w - 1, foot_h), pal.layer);
+    cv.fill_rect(pt(rail_w + 1, foot_y, cw - rail_w - 1, 1), pal.divider);
 
-    let btn_w = s(136, dpi);
-    let btn_h = s(36, dpi);
-    let sec_w = s(96, dpi);
+    let btn_h = s(32, dpi);
+    let btn_y = foot_y + (foot_h - btn_h) / 2;
+    let prim_w = s(116, dpi);
+    let sec_w = s(86, dpi);
 
-    // Primary CTA on right
-    let primary_rc = pt(cw - pad - btn_w, foot_y, btn_w, btn_h);
-    let primary_hov = data.hovered == Some(HitId::BtnPrimary);
-    draw_round_box(
-        mem_dc,
-        primary_rc,
-        s(18, dpi),
-        if primary_hov { pal.emerald_hover } else { pal.emerald },
-        pal.emerald,
-        1,
-        false,
-    );
-    let primary_lbl = match data.state.step {
-        WizardStep::Engines => "Continue  →",
+    let prim_rc = pt(cw - pad_x - prim_w, btn_y, prim_w, btn_h);
+    let prim_lbl = match data.state.step {
+        WizardStep::Engines => "Next",
         WizardStep::Configure => {
             if data.state.needs_uac_elevation() {
                 "Apply (1 UAC)"
             } else {
-                "Apply & Finish"
+                "Apply"
             }
         }
-        WizardStep::Ready => "Done",
+        WizardStep::Ready => "Finish",
     };
-    draw_text_line(mem_dc, primary_rc, primary_lbl, rgb(255, 255, 255), f_card, DT_CENTER.0);
-    data.hits.push((primary_rc, HitId::BtnPrimary));
+    draw_fluent_button(
+        &mut cv,
+        prim_rc,
+        prim_lbl,
+        ButtonKind::Accent,
+        data.hovered == Some(HitId::BtnPrimary),
+        data.pressed == Some(HitId::BtnPrimary),
+        false,
+        dpi,
+        f_card,
+        pal,
+    );
+    data.hits.push((prim_rc, HitId::BtnPrimary));
 
     match data.state.step {
         WizardStep::Engines => {
-            let skip_rc = pt(pad, foot_y, sec_w, btn_h);
-            draw_round_box(
-                mem_dc,
+            let skip_rc = pt(pane_x, btn_y, s(72, dpi), btn_h);
+            draw_fluent_button(
+                &mut cv,
                 skip_rc,
-                s(18, dpi),
-                if data.hovered == Some(HitId::BtnSkip) { pal.btn_sec_hover } else { pal.btn_sec_bg },
-                pal.border,
-                1,
+                "Skip",
+                ButtonKind::Subtle,
+                data.hovered == Some(HitId::BtnSkip),
+                data.pressed == Some(HitId::BtnSkip),
                 false,
+                dpi,
+                f_body,
+                pal,
             );
-            draw_text_line(mem_dc, skip_rc, "Skip Setup", pal.btn_sec_fg, f_small, DT_CENTER.0);
             data.hits.push((skip_rc, HitId::BtnSkip));
 
-            let ref_rc = pt(primary_rc.left - s(12, dpi) - sec_w, foot_y, sec_w, btn_h);
-            draw_round_box(
-                mem_dc,
+            let ref_rc = pt(prim_rc.left - s(8, dpi) - sec_w, btn_y, sec_w, btn_h);
+            draw_fluent_button(
+                &mut cv,
                 ref_rc,
-                s(18, dpi),
-                if data.hovered == Some(HitId::BtnRefresh) { pal.btn_sec_hover } else { pal.btn_sec_bg },
-                pal.border,
-                1,
+                "Refresh",
+                ButtonKind::Standard,
+                data.hovered == Some(HitId::BtnRefresh),
+                data.pressed == Some(HitId::BtnRefresh),
                 false,
+                dpi,
+                f_body,
+                pal,
             );
-            draw_text_line(mem_dc, ref_rc, "Refresh", pal.btn_sec_fg, f_small, DT_CENTER.0);
             data.hits.push((ref_rc, HitId::BtnRefresh));
         }
-        WizardStep::Configure => {
-            let back_rc = pt(pad, foot_y, sec_w, btn_h);
-            draw_round_box(
-                mem_dc,
+        WizardStep::Configure | WizardStep::Ready => {
+            let back_rc = pt(pane_x, btn_y, sec_w, btn_h);
+            draw_fluent_button(
+                &mut cv,
                 back_rc,
-                s(18, dpi),
-                if data.hovered == Some(HitId::BtnBack) { pal.btn_sec_hover } else { pal.btn_sec_bg },
-                pal.border,
-                1,
+                "Back",
+                ButtonKind::Standard,
+                data.hovered == Some(HitId::BtnBack),
+                data.pressed == Some(HitId::BtnBack),
                 false,
+                dpi,
+                f_body,
+                pal,
             );
-            draw_text_line(mem_dc, back_rc, "←  Back", pal.btn_sec_fg, f_small, DT_CENTER.0);
-            data.hits.push((back_rc, HitId::BtnBack));
-        }
-        WizardStep::Ready => {
-            let back_rc = pt(pad, foot_y, sec_w, btn_h);
-            draw_round_box(
-                mem_dc,
-                back_rc,
-                s(18, dpi),
-                if data.hovered == Some(HitId::BtnBack) { pal.btn_sec_hover } else { pal.btn_sec_bg },
-                pal.border,
-                1,
-                false,
-            );
-            draw_text_line(mem_dc, back_rc, "←  Back", pal.btn_sec_fg, f_small, DT_CENTER.0);
             data.hits.push((back_rc, HitId::BtnBack));
         }
     }
 
-    let _ = BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(mem_bmp);
-    let _ = DeleteDC(mem_dc);
-    let _ = DeleteObject(f_title);
-    let _ = DeleteObject(f_h2);
+    cv.present_and_drop(hdc);
+    let _ = DeleteObject(f_brand);
+    let _ = DeleteObject(f_page_title);
     let _ = DeleteObject(f_card);
+    let _ = DeleteObject(f_nav);
     let _ = DeleteObject(f_body);
     let _ = DeleteObject(f_small);
     let _ = EndPaint(hwnd, &ps);
-}
-
-unsafe fn apply_dwm_chrome(hwnd: HWND, dark: bool) {
-    let pal = palette(dark);
-    let dark_val: i32 = if dark { 1 } else { 0 };
-    let corner: i32 = DWMWCP_ROUND.0;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        &dark_val as *const i32 as *const _,
-        std::mem::size_of::<i32>() as u32,
-    );
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_WINDOW_CORNER_PREFERENCE,
-        &corner as *const i32 as *const _,
-        std::mem::size_of::<i32>() as u32,
-    );
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_CAPTION_COLOR,
-        &pal.bg as *const u32 as *const _,
-        std::mem::size_of::<u32>() as u32,
-    );
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_BORDER_COLOR,
-        &pal.border as *const u32 as *const _,
-        std::mem::size_of::<u32>() as u32,
-    );
 }
 
 fn finish_wizard_and_notify(hwnd: HWND, data: &WizardWindowData) {
@@ -1188,6 +1034,8 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             if let Err(e) = launch_winget_install("Cloudflare.Warp") {
                 data.state.status_banner = Some((e, true));
             } else {
+                data.state.status_banner =
+                    Some(("Installing Cloudflare WARP via winget...".to_string(), false));
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 3000, None);
             }
         }
@@ -1195,6 +1043,8 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             if let Err(e) = launch_winget_install("WireGuard.WireGuard") {
                 data.state.status_banner = Some((e, true));
             } else {
+                data.state.status_banner =
+                    Some(("Installing WireGuard via winget...".to_string(), false));
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 3000, None);
             }
         }
@@ -1230,6 +1080,7 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
         HitId::BtnRefresh => {
             let theme = AppConfig::load().theme;
             data.state.refresh_live(theme);
+            apply_fluent_dwm_chrome(hwnd, data.state.dark, false);
         }
         HitId::BtnSkip => {
             finish_wizard_and_notify(hwnd, data);
@@ -1308,7 +1159,7 @@ unsafe extern "system" fn wizard_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed as isize);
             DragAcceptFiles(hwnd, true);
             if !boxed.is_null() {
-                apply_dwm_chrome(hwnd, (*boxed).state.dark);
+                apply_fluent_dwm_chrome(hwnd, (*boxed).state.dark, false);
             }
             LRESULT(0)
         }
@@ -1319,6 +1170,16 @@ unsafe extern "system" fn wizard_wnd_proc(
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_WIZ_REFRESH => {
+            if !ptr.is_null() {
+                let d = &mut *ptr;
+                let theme = AppConfig::load().theme;
+                d.state.refresh_live(theme);
+                apply_fluent_dwm_chrome(hwnd, d.state.dark, false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
         }
         WM_MOUSEMOVE => {
             if !ptr.is_null() {
@@ -1339,7 +1200,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                     .hits
                     .iter()
                     .rev()
-                    .find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+                    .find(|(r, _)| pt_in_rect(r, x, y))
                     .map(|(_, id)| *id);
                 if new_hov != d.hovered {
                     d.hovered = new_hov;
@@ -1352,8 +1213,9 @@ unsafe extern "system" fn wizard_wnd_proc(
             if !ptr.is_null() {
                 let d = &mut *ptr;
                 d.tracking_mouse = false;
-                if d.hovered.is_some() {
+                if d.hovered.is_some() || d.pressed.is_some() {
                     d.hovered = None;
+                    d.pressed = None;
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1373,6 +1235,23 @@ unsafe extern "system" fn wizard_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_LBUTTONDOWN => {
+            if !ptr.is_null() {
+                let x = (lparam.0 & 0xffff) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                let down = (*ptr)
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| pt_in_rect(r, x, y))
+                    .map(|(_, id)| *id);
+                if down != (*ptr).pressed {
+                    (*ptr).pressed = down;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             if !ptr.is_null() {
                 let x = (lparam.0 & 0xffff) as i16 as i32;
@@ -1381,10 +1260,14 @@ unsafe extern "system" fn wizard_wnd_proc(
                     .hits
                     .iter()
                     .rev()
-                    .find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+                    .find(|(r, _)| pt_in_rect(r, x, y))
                     .map(|(_, id)| *id);
+                let prev_pressed = (*ptr).pressed.take();
+                let _ = InvalidateRect(hwnd, None, false);
                 if let Some(hit) = clicked {
-                    handle_hit(hwnd, &mut *ptr, hit);
+                    if prev_pressed.is_none() || prev_pressed == Some(hit) {
+                        handle_hit(hwnd, &mut *ptr, hit);
+                    }
                 }
             }
             LRESULT(0)
@@ -1436,6 +1319,12 @@ unsafe extern "system" fn wizard_wnd_proc(
                         );
                     }
                     let _ = DestroyWindow(hwnd);
+                } else if vk == 0x31 {
+                    handle_hit(hwnd, &mut *ptr, HitId::Step1);
+                } else if vk == 0x32 {
+                    handle_hit(hwnd, &mut *ptr, HitId::Step2);
+                } else if vk == 0x33 {
+                    handle_hit(hwnd, &mut *ptr, HitId::Step3);
                 }
             }
             LRESULT(0)
@@ -1444,6 +1333,7 @@ unsafe extern "system" fn wizard_wnd_proc(
             if (wparam.0 & 0xffff) != 0 && !ptr.is_null() {
                 let theme = AppConfig::load().theme;
                 (*ptr).state.refresh_live(theme);
+                apply_fluent_dwm_chrome(hwnd, (*ptr).state.dark, false);
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1567,12 +1457,13 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
             dpi,
             hits: Vec::new(),
             hovered: None,
+            pressed: None,
             tracking_mouse: false,
             notify_hwnd_raw,
             notify_msg,
         }));
 
-        let title = to_wide("LARP Setup Wizard");
+        let title = to_wide("LARP Setup");
         if let Ok(hwnd) = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
@@ -1589,8 +1480,18 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
         ) {
             WIZARD_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             if !app_icon.is_invalid() {
-                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(app_icon.0 as isize));
-                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app_icon.0 as isize));
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_BIG as usize),
+                    LPARAM(app_icon.0 as isize),
+                );
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(app_icon.0 as isize),
+                );
             }
             let actual_dpi = GetDpiForWindow(hwnd);
             if actual_dpi >= 96 && actual_dpi != dpi {
@@ -1685,13 +1586,5 @@ mod tests {
         cfg.setup_completed = true;
         assert!(!should_auto_open_wizard(&cfg, 0, false));
         assert!(should_auto_open_wizard(&cfg, 4, true));
-    }
-
-    #[test]
-    fn computes_colorref_and_dpi_scaling_cleanly() {
-        assert_eq!(rgb(16, 185, 129), (129 << 16) | (185 << 8) | 16);
-        assert_eq!(s(100, 96), 100);
-        assert_eq!(s(100, 120), 125);
-        assert_eq!(s(100, 144), 150);
     }
 }

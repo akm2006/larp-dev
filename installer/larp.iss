@@ -1,7 +1,7 @@
 ; LARP — Lightweight Adaptive Routing Panel (Inno Setup 6 Script)
 
 #define MyAppName "LARP"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "LARP Contributors"
 #define MyAppURL "https://github.com/larp-panel/larp"
 #define MyAppExeName "larp.exe"

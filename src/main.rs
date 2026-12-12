@@ -2,6 +2,8 @@
 
 mod config;
 mod diag;
+mod fluent;
+mod flyout;
 mod icons;
 mod icons_data;
 mod pool;
@@ -67,10 +69,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON, MF_BYCOMMAND,
+    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON, HMENU, MF_BYCOMMAND,
     MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
@@ -93,12 +95,12 @@ const ID_TIMER_SELF_HEAL: usize = 2;
 const ID_TIMER_PORTAL_CHECK: usize = 3;
 const ID_HOTKEY_TOGGLE: i32 = 1;
 
-const ID_MODE_NORMAL: usize = 1001;
-const ID_MODE_WARP: usize = 1002;
-const ID_MODE_VPN: usize = 1003;
-const ID_NEXT_VPN_SERVER: usize = 1008;
-const ID_COPY_IP: usize = 1009;
-const ID_VERIFY_NOW: usize = 1010;
+pub(crate) const ID_MODE_NORMAL: usize = 1001;
+pub(crate) const ID_MODE_WARP: usize = 1002;
+pub(crate) const ID_MODE_VPN: usize = 1003;
+pub(crate) const ID_NEXT_VPN_SERVER: usize = 1008;
+pub(crate) const ID_COPY_IP: usize = 1009;
+pub(crate) const ID_VERIFY_NOW: usize = 1010;
 const ID_PROBE_POOL_NOW: usize = 1011;
 const ID_AUTOSTART: usize = 1020;
 const ID_NOTIFICATIONS: usize = 1021;
@@ -118,12 +120,12 @@ const ID_WIFI_TARGET_VPN: usize = 1072;
 const ID_WIFI_TRUST_CURRENT: usize = 1073;
 const ID_HOTKEY_SETTING: usize = 1074;
 const ID_COPY_DIAGNOSTICS: usize = 1041;
-const ID_SETUP_WIZARD: usize = 1043;
+pub(crate) const ID_SETUP_WIZARD: usize = 1043;
 const ID_ADD_CONFIGS: usize = 1044;
 const ID_VPN_AUTO: usize = 1045;
 const ID_OPEN_LOG: usize = 1040;
-const ID_DISCONNECT_EXIT: usize = 1049;
-const ID_EXIT: usize = 1050;
+pub(crate) const ID_DISCONNECT_EXIT: usize = 1049;
+pub(crate) const ID_EXIT: usize = 1050;
 const ID_VPN_SERVER_BASE: usize = 2000;
 
 const TAG_CF_WARP: usize = 1;
@@ -185,6 +187,7 @@ static APP: OnceLock<Arc<AppContext>> = OnceLock::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WM_RELOAD_POOL: AtomicU32 = AtomicU32::new(0);
 static WM_SHOW_WIZARD: AtomicU32 = AtomicU32::new(0);
+static WM_SHOW_FLYOUT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct UxThemeApi {
@@ -1569,8 +1572,383 @@ fn handle_enable_warp_admin(hwnd: HWND) {
     }
 }
 
-fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
+fn is_dark_for_cfg(cfg: &AppConfig) -> bool {
+    match cfg.theme {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => !is_system_apps_light_theme(),
+    }
+}
+
+pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
+    let Some(ctx) = APP.get() else {
+        return flyout::FlyoutSnapshot {
+            dark: !is_system_apps_light_theme(),
+            active_mode: Mode::Normal,
+            desired_mode: Mode::Normal,
+            icon_state: IconState::Normal,
+            switching: false,
+            status_line: "Starting...".to_string(),
+            verified_ip: None,
+            uptime: None,
+            current_ssid: None,
+            warp_installed: has_any_warp_backend(),
+            warp_engine: WarpEngine::Masque,
+            installed_vpn_count: 0,
+            vpn_selection: "auto".to_string(),
+            active_vpn_label: None,
+            active_vpn_rtt: None,
+            active_vpn_is_awg: false,
+        };
+    };
+
     let live_ssid = current_wifi_ssid();
+    let st = ctx.state.lock().unwrap();
+    let dark = is_dark_for_cfg(&st.config);
+    let installed_vpn_count = installed_vpn_servers(&st.vpn_pool).len();
+    let uptime = st.connected_since.map(|t| format_uptime(t.elapsed()));
+    let active_srv = st
+        .active_vpn_id
+        .as_ref()
+        .and_then(|id| st.vpn_pool.iter().find(|s| &s.id == id));
+    let active_vpn_label = active_srv.map(|s| s.label.clone());
+    let active_vpn_is_awg = active_srv.is_some_and(|s| s.engine == TunnelEngine::AmneziaWg);
+    let active_vpn_rtt = st
+        .active_vpn_id
+        .as_ref()
+        .and_then(|id| st.last_rtts.get(id).copied().flatten());
+    let current_ssid = live_ssid.or_else(|| st.current_ssid.clone());
+
+    flyout::FlyoutSnapshot {
+        dark,
+        active_mode: st.active_mode,
+        desired_mode: st.desired_mode,
+        icon_state: st.icon_state,
+        switching: st.switching,
+        status_line: st.status_line.clone(),
+        verified_ip: st.last_verified_ip.clone(),
+        uptime,
+        current_ssid,
+        warp_installed: has_any_warp_backend(),
+        warp_engine: st.config.warp_engine,
+        installed_vpn_count,
+        vpn_selection: st.config.vpn_selection.clone(),
+        active_vpn_label,
+        active_vpn_rtt,
+        active_vpn_is_awg,
+    }
+}
+
+unsafe fn add_menu_item(m: HMENU, id: usize, text: &str, flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS) {
+    let w = to_wide(text);
+    let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
+}
+
+unsafe fn build_vpn_server_submenu(ctx: &AppContext) -> Option<HMENU> {
+    let (switching, cfg, pool, last_rtts) = {
+        let st = ctx.state.lock().unwrap();
+        (
+            st.switching,
+            st.config.clone(),
+            st.vpn_pool.clone(),
+            st.last_rtts.clone(),
+        )
+    };
+    let installed_count = installed_vpn_servers(&pool).len();
+    let mf = if switching { MF_STRING | MF_GRAYED } else { MF_STRING };
+
+    let Ok(srv_menu) = CreatePopupMenu() else {
+        return None;
+    };
+    add_menu_item(srv_menu, ID_VPN_AUTO, "Auto (Fastest Healthy)", mf);
+    if !pool.is_empty() {
+        let _ = AppendMenuW(srv_menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+    for (i, s) in pool.iter().enumerate() {
+        let installed = query_state(&s.service_name) != SvcState::Missing;
+        let rtt_txt = match last_rtts.get(&s.id).copied().flatten() {
+            Some(ms) => format!(" · {ms} ms"),
+            None => String::new(),
+        };
+        let eng_tag = if s.engine == TunnelEngine::AmneziaWg {
+            " [AWG]"
+        } else {
+            ""
+        };
+        let text = if installed {
+            format!("{}{eng_tag}{rtt_txt}", s.label)
+        } else {
+            format!("{}{eng_tag} (not provisioned)", s.label)
+        };
+        let flags = if installed && !switching {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        add_menu_item(srv_menu, ID_VPN_SERVER_BASE + i, &text, flags);
+    }
+    let _ = AppendMenuW(srv_menu, MF_SEPARATOR, 0, PCWSTR::null());
+    if installed_count > 0 {
+        add_menu_item(srv_menu, ID_PROBE_POOL_NOW, "Probe Servers Now", mf);
+    }
+    add_menu_item(srv_menu, ID_ADD_CONFIGS, "Add VPN Config(s)...", mf);
+
+    let sel_id = if cfg.vpn_selection == "auto" {
+        ID_VPN_AUTO
+    } else {
+        pool.iter()
+            .position(|s| s.id == cfg.vpn_selection)
+            .map(|i| ID_VPN_SERVER_BASE + i)
+            .unwrap_or(ID_VPN_AUTO)
+    };
+    let max_id = ID_VPN_SERVER_BASE + pool.len().saturating_sub(1);
+    let _ = CheckMenuRadioItem(
+        srv_menu,
+        ID_VPN_AUTO as u32,
+        max_id.max(ID_VPN_AUTO) as u32,
+        sel_id as u32,
+        MF_BYCOMMAND.0,
+    );
+    Some(srv_menu)
+}
+
+unsafe fn build_preferences_submenu(
+    ctx: &AppContext,
+    include_disconnect_exit: bool,
+) -> Option<HMENU> {
+    let live_ssid = current_wifi_ssid();
+    let (active, switching, cfg, ssid_opt) = {
+        let mut st = ctx.state.lock().unwrap();
+        if live_ssid.is_some() {
+            st.current_ssid = live_ssid;
+        }
+        (
+            st.active_mode,
+            st.switching,
+            st.config.clone(),
+            st.current_ssid.clone(),
+        )
+    };
+    let autostart = is_autostart_enabled();
+    let cf_service_present = query_state(SVC_CF_WARP) != SvcState::Missing;
+    let mf = if switching { MF_STRING | MF_GRAYED } else { MF_STRING };
+
+    let Ok(prefs) = CreatePopupMenu() else {
+        return None;
+    };
+    add_menu_item(
+        prefs,
+        ID_AUTOSTART,
+        "Start with Windows",
+        if autostart {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+    );
+
+    if let Ok(sub) = CreatePopupMenu() {
+        add_menu_item(sub, ID_STARTUP_NORMAL, "Normal Internet (Default)", MF_STRING);
+        add_menu_item(sub, ID_STARTUP_WARP, "Cloudflare WARP", MF_STRING);
+        add_menu_item(sub, ID_STARTUP_VPN, "VPN Pool (Auto Best)", MF_STRING);
+        add_menu_item(sub, ID_STARTUP_LAST, "Last Used Mode", MF_STRING);
+        let sub_id = match cfg.startup_mode {
+            StartupMode::Normal => ID_STARTUP_NORMAL,
+            StartupMode::Warp => ID_STARTUP_WARP,
+            StartupMode::Vpn => ID_STARTUP_VPN,
+            StartupMode::Last => ID_STARTUP_LAST,
+        };
+        let _ = CheckMenuRadioItem(
+            sub,
+            ID_STARTUP_NORMAL as u32,
+            ID_STARTUP_LAST as u32,
+            sub_id as u32,
+            MF_BYCOMMAND.0,
+        );
+        let w = to_wide("Startup Mode");
+        let _ = AppendMenuW(prefs, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
+    }
+
+    if let Ok(eng) = CreatePopupMenu() {
+        add_menu_item(eng, ID_ENGINE_MASQUE, "Official MASQUE (Headless)", MF_STRING);
+        add_menu_item(eng, ID_ENGINE_WIREGUARD, "WireGuard Fallback", MF_STRING);
+        let eng_id = match cfg.warp_engine {
+            WarpEngine::Masque => ID_ENGINE_MASQUE,
+            WarpEngine::WireGuard => ID_ENGINE_WIREGUARD,
+        };
+        let _ = CheckMenuRadioItem(
+            eng,
+            ID_ENGINE_MASQUE as u32,
+            ID_ENGINE_WIREGUARD as u32,
+            eng_id as u32,
+            MF_BYCOMMAND.0,
+        );
+        if cf_service_present {
+            let _ = AppendMenuW(eng, MF_SEPARATOR, 0, PCWSTR::null());
+            add_menu_item(
+                eng,
+                ID_ENABLE_WARP_ADMIN,
+                "Enable Headless WARP (Admin)...",
+                MF_STRING,
+            );
+        }
+        let w = to_wide("WARP Engine");
+        let _ = AppendMenuW(prefs, MF_POPUP, eng.0 as usize, PCWSTR(w.as_ptr()));
+    }
+
+    if let Ok(wmenu) = CreatePopupMenu() {
+        add_menu_item(
+            wmenu,
+            ID_WIFI_AUTOPROTECT,
+            "Auto-Protect Untrusted Wi-Fi",
+            if cfg.wifi_autoprotect {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+        );
+        add_menu_item(
+            wmenu,
+            ID_WIFI_TARGET_WARP,
+            "Protect Using: Cloudflare WARP",
+            MF_STRING,
+        );
+        add_menu_item(
+            wmenu,
+            ID_WIFI_TARGET_VPN,
+            "Protect Using: VPN Pool",
+            MF_STRING,
+        );
+        let tgt_id = if cfg.wifi_protect_mode == Mode::Vpn {
+            ID_WIFI_TARGET_VPN
+        } else {
+            ID_WIFI_TARGET_WARP
+        };
+        let _ = CheckMenuRadioItem(
+            wmenu,
+            ID_WIFI_TARGET_WARP as u32,
+            ID_WIFI_TARGET_VPN as u32,
+            tgt_id as u32,
+            MF_BYCOMMAND.0,
+        );
+        let _ = AppendMenuW(wmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        if let Some(ref ssid) = ssid_opt {
+            let trusted = cfg.trusted_ssids.iter().any(|t| t == ssid);
+            let lbl = if trusted {
+                format!("Untrust Current Wi-Fi (\"{ssid}\")")
+            } else {
+                format!("Trust Current Wi-Fi (\"{ssid}\")")
+            };
+            add_menu_item(wmenu, ID_WIFI_TRUST_CURRENT, &lbl, MF_STRING);
+        } else {
+            add_menu_item(wmenu, 0, "No Wi-Fi Connected", MF_STRING | MF_GRAYED);
+        }
+        let w = to_wide("Wi-Fi Auto-Protect");
+        let _ = AppendMenuW(prefs, MF_POPUP, wmenu.0 as usize, PCWSTR(w.as_ptr()));
+    }
+
+    if let Ok(thm) = CreatePopupMenu() {
+        add_menu_item(thm, ID_THEME_SYSTEM, "Follow Windows", MF_STRING);
+        add_menu_item(thm, ID_THEME_DARK, "Dark", MF_STRING);
+        add_menu_item(thm, ID_THEME_LIGHT, "Light", MF_STRING);
+        let thm_id = match cfg.theme {
+            ThemeMode::System => ID_THEME_SYSTEM,
+            ThemeMode::Dark => ID_THEME_DARK,
+            ThemeMode::Light => ID_THEME_LIGHT,
+        };
+        let _ = CheckMenuRadioItem(
+            thm,
+            ID_THEME_SYSTEM as u32,
+            ID_THEME_LIGHT as u32,
+            thm_id as u32,
+            MF_BYCOMMAND.0,
+        );
+        let w = to_wide("Theme");
+        let _ = AppendMenuW(prefs, MF_POPUP, thm.0 as usize, PCWSTR(w.as_ptr()));
+    }
+
+    add_menu_item(
+        prefs,
+        ID_HOTKEY_SETTING,
+        "Global Hotkey (Ctrl+Alt+Shift+V)",
+        if cfg.hotkey_enabled {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+    );
+    add_menu_item(
+        prefs,
+        ID_NOTIFICATIONS,
+        "Failure Notifications",
+        if cfg.notifications {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+    );
+    let _ = AppendMenuW(prefs, MF_SEPARATOR, 0, PCWSTR::null());
+    add_menu_item(prefs, ID_SETUP_WIZARD, "Setup Wizard...", MF_STRING);
+    add_menu_item(prefs, ID_ADD_CONFIGS, "Add VPN Config(s)...", mf);
+    add_menu_item(
+        prefs,
+        ID_COPY_DIAGNOSTICS,
+        "Copy Diagnostics (Sanitized)",
+        MF_STRING,
+    );
+    add_menu_item(prefs, ID_OPEN_LOG, "Open Log File", MF_STRING);
+
+    if include_disconnect_exit && active != Mode::Normal {
+        let _ = AppendMenuW(prefs, MF_SEPARATOR, 0, PCWSTR::null());
+        add_menu_item(prefs, ID_DISCONNECT_EXIT, "Disconnect && Exit", mf);
+    }
+
+    Some(prefs)
+}
+
+pub(crate) fn show_vpn_submenu_at(owner: HWND, x: i32, y: i32) -> usize {
+    let Some(ctx) = APP.get() else { return 0 };
+    unsafe {
+        let Some(menu) = build_vpn_server_submenu(ctx) else {
+            return 0;
+        };
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            x,
+            y,
+            0,
+            owner,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    }
+}
+
+pub(crate) fn show_prefs_submenu_at(owner: HWND, x: i32, y: i32) -> usize {
+    let Some(ctx) = APP.get() else { return 0 };
+    unsafe {
+        let Some(menu) = build_preferences_submenu(ctx, true) else {
+            return 0;
+        };
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            x,
+            y,
+            0,
+            owner,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    }
+}
+
+fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
     let (
         active,
         status_line,
@@ -1579,14 +1957,9 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
         ip_opt,
         pool,
         active_vpn_id,
-        last_rtts,
         uptime_opt,
-        ssid_opt,
     ) = {
-        let mut st = ctx.state.lock().unwrap();
-        if live_ssid.is_some() {
-            st.current_ssid = live_ssid.clone();
-        }
+        let st = ctx.state.lock().unwrap();
         let up = st.connected_since.map(|t| format_uptime(t.elapsed()));
         (
             st.active_mode,
@@ -1596,15 +1969,11 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
             st.last_verified_ip.clone(),
             st.vpn_pool.clone(),
             st.active_vpn_id.clone(),
-            st.last_rtts.clone(),
             up,
-            st.current_ssid.clone(),
         )
     };
-    let autostart = is_autostart_enabled();
     let installed_count = installed_vpn_servers(&pool).len();
     let warp_installed = has_any_warp_backend();
-    let cf_service_present = query_state(SVC_CF_WARP) != SvcState::Missing;
 
     let display_status = if let Some(up) = uptime_opt {
         format!("{status_line} · up {up}")
@@ -1615,12 +1984,7 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
 
-        let add_item = |m, id: usize, text: &str, flags| {
-            let w = to_wide(text);
-            let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
-        };
-
-        add_item(
+        add_menu_item(
             menu,
             0,
             &format!("LARP v{APP_VERSION}"),
@@ -1655,14 +2019,14 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
             "VPN Pool (Auto Best)".to_string()
         };
 
-        add_item(menu, ID_MODE_NORMAL, Mode::Normal.label(), mf);
-        add_item(
+        add_menu_item(menu, ID_MODE_NORMAL, Mode::Normal.label(), mf);
+        add_menu_item(
             menu,
             ID_MODE_WARP,
             warp_label,
             if warp_installed { mf } else { MF_STRING | MF_GRAYED },
         );
-        add_item(menu, ID_MODE_VPN, &vpn_label, mf);
+        add_menu_item(menu, ID_MODE_VPN, &vpn_label, mf);
 
         let active_id = match active {
             Mode::Normal => ID_MODE_NORMAL,
@@ -1678,14 +2042,14 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add_item(menu, 0, &display_status, MF_STRING | MF_GRAYED);
+        add_menu_item(menu, 0, &display_status, MF_STRING | MF_GRAYED);
         if active == Mode::Vpn && installed_count > 1 {
-            add_item(menu, ID_NEXT_VPN_SERVER, "Switch to Next VPN Server", mf);
+            add_menu_item(menu, ID_NEXT_VPN_SERVER, "Switch to Next VPN Server", mf);
         }
         if let Some(ref ip) = ip_opt {
-            add_item(menu, ID_COPY_IP, &format!("Copy IP: {ip}"), MF_STRING);
+            add_menu_item(menu, ID_COPY_IP, &format!("Copy IP: {ip}"), MF_STRING);
         }
-        add_item(
+        add_menu_item(
             menu,
             ID_VERIFY_NOW,
             "Verify Connection",
@@ -1694,208 +2058,21 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        if let Ok(srv_menu) = CreatePopupMenu() {
-            add_item(srv_menu, ID_VPN_AUTO, "Auto (Fastest Healthy)", mf);
-            if !pool.is_empty() {
-                let _ = AppendMenuW(srv_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            for (i, s) in pool.iter().enumerate() {
-                let installed = query_state(&s.service_name) != SvcState::Missing;
-                let rtt_txt = match last_rtts.get(&s.id).copied().flatten() {
-                    Some(ms) => format!(" · {ms} ms"),
-                    None => String::new(),
-                };
-                let eng_tag = if s.engine == TunnelEngine::AmneziaWg {
-                    " [AWG]"
-                } else {
-                    ""
-                };
-                let text = if installed {
-                    format!("{}{eng_tag}{rtt_txt}", s.label)
-                } else {
-                    format!("{}{eng_tag} (not provisioned)", s.label)
-                };
-                let flags = if installed && !switching {
-                    MF_STRING
-                } else {
-                    MF_STRING | MF_GRAYED
-                };
-                add_item(srv_menu, ID_VPN_SERVER_BASE + i, &text, flags);
-            }
-            let _ = AppendMenuW(srv_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            if installed_count > 0 {
-                add_item(srv_menu, ID_PROBE_POOL_NOW, "Probe Servers Now", mf);
-            }
-            add_item(srv_menu, ID_ADD_CONFIGS, "Add VPN Config(s)...", mf);
-
-            let sel_id = if cfg.vpn_selection == "auto" {
-                ID_VPN_AUTO
-            } else {
-                pool.iter()
-                    .position(|s| s.id == cfg.vpn_selection)
-                    .map(|i| ID_VPN_SERVER_BASE + i)
-                    .unwrap_or(ID_VPN_AUTO)
-            };
-            let max_id = ID_VPN_SERVER_BASE + pool.len().saturating_sub(1);
-            let _ = CheckMenuRadioItem(
-                srv_menu,
-                ID_VPN_AUTO as u32,
-                max_id.max(ID_VPN_AUTO) as u32,
-                sel_id as u32,
-                MF_BYCOMMAND.0,
-            );
+        if let Some(srv_menu) = build_vpn_server_submenu(ctx) {
             let w = to_wide("VPN Server");
             let _ = AppendMenuW(menu, MF_POPUP, srv_menu.0 as usize, PCWSTR(w.as_ptr()));
         }
 
-        if let Ok(prefs) = CreatePopupMenu() {
-            add_item(
-                prefs,
-                ID_AUTOSTART,
-                "Start with Windows",
-                if autostart { MF_STRING | MF_CHECKED } else { MF_STRING },
-            );
-
-            if let Ok(sub) = CreatePopupMenu() {
-                add_item(sub, ID_STARTUP_NORMAL, "Normal Internet (Default)", MF_STRING);
-                add_item(sub, ID_STARTUP_WARP, "Cloudflare WARP", MF_STRING);
-                add_item(sub, ID_STARTUP_VPN, "VPN Pool (Auto Best)", MF_STRING);
-                add_item(sub, ID_STARTUP_LAST, "Last Used Mode", MF_STRING);
-                let sub_id = match cfg.startup_mode {
-                    StartupMode::Normal => ID_STARTUP_NORMAL,
-                    StartupMode::Warp => ID_STARTUP_WARP,
-                    StartupMode::Vpn => ID_STARTUP_VPN,
-                    StartupMode::Last => ID_STARTUP_LAST,
-                };
-                let _ = CheckMenuRadioItem(
-                    sub,
-                    ID_STARTUP_NORMAL as u32,
-                    ID_STARTUP_LAST as u32,
-                    sub_id as u32,
-                    MF_BYCOMMAND.0,
-                );
-                let w = to_wide("Startup Mode");
-                let _ = AppendMenuW(prefs, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
-            }
-
-            if let Ok(eng) = CreatePopupMenu() {
-                add_item(eng, ID_ENGINE_MASQUE, "Official MASQUE (Headless)", MF_STRING);
-                add_item(eng, ID_ENGINE_WIREGUARD, "WireGuard Fallback", MF_STRING);
-                let eng_id = match cfg.warp_engine {
-                    WarpEngine::Masque => ID_ENGINE_MASQUE,
-                    WarpEngine::WireGuard => ID_ENGINE_WIREGUARD,
-                };
-                let _ = CheckMenuRadioItem(
-                    eng,
-                    ID_ENGINE_MASQUE as u32,
-                    ID_ENGINE_WIREGUARD as u32,
-                    eng_id as u32,
-                    MF_BYCOMMAND.0,
-                );
-                if cf_service_present {
-                    let _ = AppendMenuW(eng, MF_SEPARATOR, 0, PCWSTR::null());
-                    add_item(eng, ID_ENABLE_WARP_ADMIN, "Enable Headless WARP (Admin)...", MF_STRING);
-                }
-                let w = to_wide("WARP Engine");
-                let _ = AppendMenuW(prefs, MF_POPUP, eng.0 as usize, PCWSTR(w.as_ptr()));
-            }
-
-            if let Ok(wmenu) = CreatePopupMenu() {
-                add_item(
-                    wmenu,
-                    ID_WIFI_AUTOPROTECT,
-                    "Auto-Protect Untrusted Wi-Fi",
-                    if cfg.wifi_autoprotect {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    },
-                );
-                add_item(wmenu, ID_WIFI_TARGET_WARP, "Protect Using: Cloudflare WARP", MF_STRING);
-                add_item(wmenu, ID_WIFI_TARGET_VPN, "Protect Using: VPN Pool", MF_STRING);
-                let tgt_id = if cfg.wifi_protect_mode == Mode::Vpn {
-                    ID_WIFI_TARGET_VPN
-                } else {
-                    ID_WIFI_TARGET_WARP
-                };
-                let _ = CheckMenuRadioItem(
-                    wmenu,
-                    ID_WIFI_TARGET_WARP as u32,
-                    ID_WIFI_TARGET_VPN as u32,
-                    tgt_id as u32,
-                    MF_BYCOMMAND.0,
-                );
-                let _ = AppendMenuW(wmenu, MF_SEPARATOR, 0, PCWSTR::null());
-                if let Some(ref ssid) = ssid_opt {
-                    let trusted = cfg.trusted_ssids.iter().any(|t| t == ssid);
-                    let lbl = if trusted {
-                        format!("Untrust Current Wi-Fi (\"{ssid}\")")
-                    } else {
-                        format!("Trust Current Wi-Fi (\"{ssid}\")")
-                    };
-                    add_item(wmenu, ID_WIFI_TRUST_CURRENT, &lbl, MF_STRING);
-                } else {
-                    add_item(wmenu, 0, "No Wi-Fi Connected", MF_STRING | MF_GRAYED);
-                }
-                let w = to_wide("Wi-Fi Auto-Protect");
-                let _ = AppendMenuW(prefs, MF_POPUP, wmenu.0 as usize, PCWSTR(w.as_ptr()));
-            }
-
-            if let Ok(thm) = CreatePopupMenu() {
-                add_item(thm, ID_THEME_SYSTEM, "Follow Windows", MF_STRING);
-                add_item(thm, ID_THEME_DARK, "Dark", MF_STRING);
-                add_item(thm, ID_THEME_LIGHT, "Light", MF_STRING);
-                let thm_id = match cfg.theme {
-                    ThemeMode::System => ID_THEME_SYSTEM,
-                    ThemeMode::Dark => ID_THEME_DARK,
-                    ThemeMode::Light => ID_THEME_LIGHT,
-                };
-                let _ = CheckMenuRadioItem(
-                    thm,
-                    ID_THEME_SYSTEM as u32,
-                    ID_THEME_LIGHT as u32,
-                    thm_id as u32,
-                    MF_BYCOMMAND.0,
-                );
-                let w = to_wide("Theme");
-                let _ = AppendMenuW(prefs, MF_POPUP, thm.0 as usize, PCWSTR(w.as_ptr()));
-            }
-
-            add_item(
-                prefs,
-                ID_HOTKEY_SETTING,
-                "Global Hotkey (Ctrl+Alt+Shift+V)",
-                if cfg.hotkey_enabled {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-            );
-            add_item(
-                prefs,
-                ID_NOTIFICATIONS,
-                "Failure Notifications",
-                if cfg.notifications {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-            );
-            let _ = AppendMenuW(prefs, MF_SEPARATOR, 0, PCWSTR::null());
-            add_item(prefs, ID_SETUP_WIZARD, "Setup Wizard...", MF_STRING);
-            add_item(prefs, ID_ADD_CONFIGS, "Add VPN Config(s)...", mf);
-            add_item(prefs, ID_COPY_DIAGNOSTICS, "Copy Diagnostics (Sanitized)", MF_STRING);
-            add_item(prefs, ID_OPEN_LOG, "Open Log File", MF_STRING);
-
+        if let Some(prefs) = build_preferences_submenu(ctx, false) {
             let w = to_wide("Preferences");
             let _ = AppendMenuW(menu, MF_POPUP, prefs.0 as usize, PCWSTR(w.as_ptr()));
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         if active != Mode::Normal {
-            add_item(menu, ID_DISCONNECT_EXIT, "Disconnect && Exit", mf);
+            add_menu_item(menu, ID_DISCONNECT_EXIT, "Disconnect && Exit", mf);
         }
-        add_item(menu, ID_EXIT, "Exit", MF_STRING);
+        add_menu_item(menu, ID_EXIT, "Exit", MF_STRING);
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -1939,6 +2116,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             ensure_watchers_for_pool(ctx, &new_pool);
             log_line(&format!("Reloaded VPN pool & config: {count} server(s)"));
+            flyout::refresh_if_open();
+            wizard::refresh_theme_if_open();
             let _ = ctx.tx.send(WorkerCmd::Verify(1));
         }
         return LRESULT(0);
@@ -1953,10 +2132,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return LRESULT(0);
     }
 
+    let fly_msg = WM_SHOW_FLYOUT.load(Ordering::Relaxed);
+    if fly_msg != 0 && msg == fly_msg {
+        if let Some(ctx) = APP.get() {
+            if !ctx.tray_added.load(Ordering::SeqCst) {
+                ensure_tray_icon(ctx, true);
+            }
+            flyout::open_flyout_force(hwnd);
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xffff) as u32;
-            if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP {
+            if ev == WM_LBUTTONUP {
+                flyout::toggle_flyout(hwnd);
+            } else if ev == WM_RBUTTONUP {
                 if let Some(ctx) = APP.get() {
                     show_context_menu(hwnd, ctx);
                 }
@@ -1968,7 +2160,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if !ctx.tray_added.load(Ordering::SeqCst) {
                     ensure_tray_icon(ctx, true);
                 }
-                show_context_menu(hwnd, ctx);
+                flyout::open_flyout_force(hwnd);
             }
             LRESULT(0)
         }
@@ -2009,6 +2201,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = apply_theme(theme);
                         rebuild_icons(ctx, 0);
                         ensure_tray_icon(ctx, false);
+                        flyout::refresh_if_open();
+                        wizard::refresh_theme_if_open();
                     }
                 }
             }
@@ -2049,6 +2243,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_STATE_UPDATED => {
             if let Some(ctx) = APP.get() {
                 ensure_tray_icon(ctx, false);
+                flyout::refresh_if_open();
             }
             LRESULT(0)
         }
@@ -2094,30 +2289,56 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         {
                             let mut st = ctx.state.lock().unwrap();
                             st.manual_override_ssid = st.current_ssid.clone();
+                            st.desired_mode = Mode::Normal;
+                            st.switching = true;
+                            st.icon_state = IconState::Switching;
+                            st.status_line = "Switching to Normal Internet...".to_string();
+                            st.tooltip = "LARP — Switching to Normal Internet...".to_string();
                         }
+                        ensure_tray_icon(ctx, false);
+                        flyout::refresh_if_open();
                         ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                         let _ = ctx.tx.send(WorkerCmd::Switch(Mode::Normal));
                     }
                     ID_MODE_WARP => {
                         let _ = KillTimer(hwnd, ID_TIMER_PORTAL_CHECK);
-                        {
-                            let mut st = ctx.state.lock().unwrap();
-                            st.manual_override_ssid = None;
+                        if !has_any_warp_backend() {
+                            let cfg = ctx.state.lock().unwrap().config.clone();
+                            show_setup_wizard(&cfg, ctx.hwnd_raw, WM_RELOAD_POOL.load(Ordering::Relaxed));
+                        } else {
+                            {
+                                let mut st = ctx.state.lock().unwrap();
+                                st.manual_override_ssid = None;
+                                st.desired_mode = Mode::Warp;
+                                st.switching = true;
+                                st.icon_state = IconState::Switching;
+                                st.status_line = "Switching to Cloudflare WARP...".to_string();
+                                st.tooltip = "LARP — Switching to Cloudflare WARP...".to_string();
+                            }
+                            ensure_tray_icon(ctx, false);
+                            flyout::refresh_if_open();
+                            ctx.self_heal_attempts.store(0, Ordering::SeqCst);
+                            let _ = ctx.tx.send(WorkerCmd::Switch(Mode::Warp));
                         }
-                        ctx.self_heal_attempts.store(0, Ordering::SeqCst);
-                        let _ = ctx.tx.send(WorkerCmd::Switch(Mode::Warp));
                     }
                     ID_MODE_VPN => {
                         let _ = KillTimer(hwnd, ID_TIMER_PORTAL_CHECK);
-                        {
-                            let mut st = ctx.state.lock().unwrap();
-                            st.manual_override_ssid = None;
-                        }
                         let has_servers = {
                             let pool = ctx.state.lock().unwrap().vpn_pool.clone();
                             !installed_vpn_servers(&pool).is_empty()
                         };
                         if has_servers {
+                            {
+                                let mut st = ctx.state.lock().unwrap();
+                                st.manual_override_ssid = None;
+                                st.desired_mode = Mode::Vpn;
+                                st.switching = true;
+                                st.icon_state = IconState::Switching;
+                                st.status_line = "Probing VPN servers...".to_string();
+                                st.tooltip = "LARP — Probing VPN servers...".to_string();
+                            }
+                            ensure_tray_icon(ctx, false);
+                            flyout::refresh_if_open();
                             ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                             let _ = ctx.tx.send(WorkerCmd::Switch(Mode::Vpn));
                         } else {
@@ -2125,6 +2346,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                     }
                     ID_NEXT_VPN_SERVER => {
+                        {
+                            let mut st = ctx.state.lock().unwrap();
+                            st.desired_mode = Mode::Vpn;
+                            st.switching = true;
+                            st.icon_state = IconState::Switching;
+                            st.status_line = "Rotating to next VPN server...".to_string();
+                            st.tooltip = "LARP — Rotating VPN server...".to_string();
+                        }
+                        ensure_tray_icon(ctx, false);
+                        flyout::refresh_if_open();
                         ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                         let _ = ctx.tx.send(WorkerCmd::NextVpnServer);
                     }
@@ -2132,6 +2363,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = ctx.tx.send(WorkerCmd::ProbePoolNow);
                     }
                     ID_VPN_AUTO => {
+                        {
+                            let mut st = ctx.state.lock().unwrap();
+                            st.desired_mode = Mode::Vpn;
+                            st.switching = true;
+                            st.icon_state = IconState::Switching;
+                            st.status_line = "Selecting fastest VPN server...".to_string();
+                            st.tooltip = "LARP — Selecting fastest VPN server...".to_string();
+                        }
+                        ensure_tray_icon(ctx, false);
+                        flyout::refresh_if_open();
                         ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                         let _ = ctx.tx.send(WorkerCmd::SelectVpnServer("auto".to_string()));
                     }
@@ -2144,14 +2385,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     x if x >= ID_VPN_SERVER_BASE => {
                         let idx = x - ID_VPN_SERVER_BASE;
-                        let sel_id = ctx
+                        let sel = ctx
                             .state
                             .lock()
                             .unwrap()
                             .vpn_pool
                             .get(idx)
-                            .map(|s| s.id.clone());
-                        if let Some(sid) = sel_id {
+                            .map(|s| (s.id.clone(), s.label.clone()));
+                        if let Some((sid, lbl)) = sel {
+                            {
+                                let mut st = ctx.state.lock().unwrap();
+                                st.desired_mode = Mode::Vpn;
+                                st.switching = true;
+                                st.icon_state = IconState::Switching;
+                                st.status_line = format!("Connecting to {lbl}...");
+                                st.tooltip = format!("LARP — Connecting to {lbl}...");
+                            }
+                            ensure_tray_icon(ctx, false);
+                            flyout::refresh_if_open();
                             ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                             let _ = ctx.tx.send(WorkerCmd::SelectVpnServer(sid));
                         }
@@ -2164,6 +2415,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                     }
                     ID_VERIFY_NOW => {
+                        {
+                            let mut st = ctx.state.lock().unwrap();
+                            st.switching = true;
+                            st.status_line = "Verifying connection...".to_string();
+                        }
+                        flyout::refresh_if_open();
                         ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                         let _ = ctx.tx.send(WorkerCmd::Verify(1));
                     }
@@ -2294,6 +2551,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = apply_theme(mode);
                         rebuild_icons(ctx, 0);
                         ensure_tray_icon(ctx, false);
+                        flyout::refresh_if_open();
+                        wizard::refresh_theme_if_open();
                     }
                     ID_OPEN_LOG => {
                         let p = to_wide(&log_path().to_string_lossy());
@@ -2388,6 +2647,11 @@ fn main() {
         let wiz_msg_name = to_wide("LARP_ShowWizard");
         WM_SHOW_WIZARD.store(
             RegisterWindowMessageW(PCWSTR(wiz_msg_name.as_ptr())),
+            Ordering::Relaxed,
+        );
+        let fly_msg_name = to_wide("LARP_ShowFlyout");
+        WM_SHOW_FLYOUT.store(
+            RegisterWindowMessageW(PCWSTR(fly_msg_name.as_ptr())),
             Ordering::Relaxed,
         );
 
@@ -2498,6 +2762,10 @@ fn main() {
             if cfg.wifi_autoprotect && live == Mode::Normal {
                 let _ = tx.send(WorkerCmd::WifiChanged);
             }
+        }
+
+        if has_flag("--flyout") {
+            flyout::open_flyout_force(hwnd);
         }
 
         let mut msg = MSG::default();

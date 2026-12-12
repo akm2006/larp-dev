@@ -1,5 +1,6 @@
 use crate::icons_data::{
-    OUTLINE_16, OUTLINE_20, OUTLINE_24, OUTLINE_32, SOLID_16, SOLID_20, SOLID_24, SOLID_32,
+    OUTLINE_16, OUTLINE_20, OUTLINE_24, OUTLINE_32, OUTLINE_48, SOLID_16, SOLID_20, SOLID_24,
+    SOLID_32, SOLID_48,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -34,18 +35,22 @@ fn select_mask(outline: bool, size: i32) -> (i32, &'static [u8]) {
         20
     } else if size <= 27 {
         24
-    } else {
+    } else if size <= 36 {
         32
+    } else {
+        48
     };
     match (outline, bucket) {
         (true, 16) => (16, &OUTLINE_16),
         (true, 20) => (20, &OUTLINE_20),
         (true, 24) => (24, &OUTLINE_24),
-        (true, _) => (32, &OUTLINE_32),
+        (true, 32) => (32, &OUTLINE_32),
+        (true, _) => (48, &OUTLINE_48),
         (false, 16) => (16, &SOLID_16),
         (false, 20) => (20, &SOLID_20),
         (false, 24) => (24, &SOLID_24),
-        (false, _) => (32, &SOLID_32),
+        (false, 32) => (32, &SOLID_32),
+        (false, _) => (48, &SOLID_48),
     }
 }
 
@@ -159,15 +164,17 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
                                 ov_a += 1.0;
                             }
                         } else {
-                            let d = ((sx - 51.0).powi(2) + (sy - 14.0).powi(2)).sqrt();
-                            if d <= 13.0 {
+                            // Bottom-right (52, 50) alert badge keeps chameleon head & eye clear
+                            let d = ((sx - 52.0).powi(2) + (sy - 50.0).powi(2)).sqrt();
+                            if d <= 11.4 {
                                 cut_sum += 1.0;
                             }
-                            if d <= 11.2 {
-                                let in_rim = d > 9.4;
-                                let in_bar = (sx - 51.0).abs() <= 1.7 && sy >= 7.0 && sy <= 14.8;
+                            if d <= 9.4 {
+                                let in_rim = d > 7.8;
+                                let in_bar =
+                                    (sx - 52.0).abs() <= 1.45 && sy >= 44.4 && sy <= 50.6;
                                 let in_dot =
-                                    ((sx - 51.0).powi(2) + (sy - 18.7).powi(2)).sqrt() <= 1.9;
+                                    ((sx - 52.0).powi(2) + (sy - 53.6).powi(2)).sqrt() <= 1.65;
                                 if in_rim || in_bar || in_dot {
                                     ov_r += 239.0;
                                     ov_g += 68.0;
@@ -204,6 +211,68 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
             let g_u = pg.clamp(0.0, 255.0).round() as u32;
             let b_u = pb.clamp(0.0, 255.0).round() as u32;
 
+            out[(y * size + x) as usize] = (a << 24) | (r_u << 16) | (g_u << 8) | b_u;
+        }
+    }
+    out
+}
+
+/// Renders the full-color diagonal gradient brand Chameleon (Orange -> Gold -> Emerald + white eye)
+/// matching `assets/larp-logo.svg`, as premultiplied BGRA u32 pixels.
+pub fn render_brand_rgba(size: i32) -> Vec<u32> {
+    let size = size.clamp(16, 48);
+    let (mask_size, mask) = select_mask(false, size);
+    let mut out = vec![0u32; (size * size) as usize];
+    let sub_offsets = [0.25_f32, 0.75];
+
+    for y in 0..size {
+        for x in 0..size {
+            let body_a = sample_mask_alpha(mask, mask_size, size, x, y);
+            // Diagonal gradient from (56, 8) -> (8, 56) in 64x64 space
+            let gx = ((x as f32 + 0.5) / (size as f32)) * 64.0;
+            let gy = ((y as f32 + 0.5) / (size as f32)) * 64.0;
+            let t = (((56.0 - gx) + (gy - 8.0)) / 96.0).clamp(0.0, 1.0);
+            let (br, bg, bb) = if t < 0.48 {
+                let u = t / 0.48;
+                (
+                    246.0 + (234.0 - 246.0) * u,
+                    130.0 + (179.0 - 130.0) * u,
+                    31.0 + (8.0 - 31.0) * u,
+                )
+            } else {
+                let u = (t - 0.48) / 0.52;
+                (
+                    234.0 + (16.0 - 234.0) * u,
+                    179.0 + (185.0 - 179.0) * u,
+                    8.0 + (129.0 - 8.0) * u,
+                )
+            };
+
+            let mut pr = br * body_a;
+            let mut pg = bg * body_a;
+            let mut pb = bb * body_a;
+            let mut pa = body_a;
+
+            // Crisp anti-aliased white circular eye at (48.80, 17.00, r=2.85)
+            let mut eye_cov = 0.0_f32;
+            let eye_r = if size <= 24 { 3.1 } else { 2.80 };
+            for oy in sub_offsets {
+                for ox in sub_offsets {
+                    let sx = ((x as f32 + ox) / (size as f32)) * 64.0;
+                    let sy = ((y as f32 + oy) / (size as f32)) * 64.0;
+                    if ((sx - 48.80).powi(2) + (sy - 17.00).powi(2)).sqrt() <= eye_r {
+                        eye_cov += 0.25;
+                    }
+                }
+            }
+            if eye_cov > 0.0 {
+                (pr, pg, pb, pa) = blend_premul(pr, pg, pb, pa, 255.0, 255.0, 255.0, eye_cov);
+            }
+
+            let a = (pa.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let r_u = pr.clamp(0.0, 255.0).round() as u32;
+            let g_u = pg.clamp(0.0, 255.0).round() as u32;
+            let b_u = pb.clamp(0.0, 255.0).round() as u32;
             out[(y * size + x) as usize] = (a << 24) | (r_u << 16) | (g_u << 8) | b_u;
         }
     }

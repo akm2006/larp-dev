@@ -910,6 +910,7 @@ pub fn try_handle_cli() -> Option<i32> {
     let mut uninstall = false;
     let mut force_mtu = false;
     let mut show_wizard = false;
+    let mut show_flyout = false;
     let mut user_sid: Option<String> = None;
     let mut pool_path: Option<PathBuf> = None;
 
@@ -935,6 +936,7 @@ pub fn try_handle_cli() -> Option<i32> {
                 return Some(0);
             }
             "--wizard" => show_wizard = true,
+            "--flyout" => show_flyout = true,
             "--import" => {
                 i += 1;
                 while i < args.len() && !args[i].starts_with("--") {
@@ -973,12 +975,22 @@ pub fn try_handle_cli() -> Option<i32> {
         i += 1;
     }
 
-    if show_wizard && import_paths.is_empty() && !enable_warp && !disable_warp && !uninstall && remove_id.is_none() {
+    if (show_wizard || show_flyout)
+        && import_paths.is_empty()
+        && !enable_warp
+        && !disable_warp
+        && !uninstall
+        && remove_id.is_none()
+    {
         unsafe {
             let class_name = to_wide("LarpTrayWindowClass");
             if let Ok(existing) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
                 if !existing.0.is_null() {
-                    let msg_name = to_wide("LARP_ShowWizard");
+                    let msg_name = to_wide(if show_flyout {
+                        "LARP_ShowFlyout"
+                    } else {
+                        "LARP_ShowWizard"
+                    });
                     let msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
                     if msg != 0 {
                         let _ = PostMessageW(existing, msg, WPARAM(0), LPARAM(0));
