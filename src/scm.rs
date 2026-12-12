@@ -145,24 +145,33 @@ pub fn stop_service_and_wait(service_name: &str, timeout: Duration) -> Result<()
         );
 
         let mut status = SERVICE_STATUS::default();
-        if QueryServiceStatus(svc.0, &mut status).is_ok() && status.dwCurrentState == SERVICE_STOPPED
-        {
-            return Ok(());
-        }
-
-        if let Err(e) = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) {
-            if e.code().0 as u32 != 0x80070426 {
-                return Err(format_win32_err("StopService", service_name, &e));
-            }
-            return Ok(());
-        }
-
         let start = Instant::now();
+        let mut stop_sent = false;
         loop {
-            if QueryServiceStatus(svc.0, &mut status).is_ok()
-                && status.dwCurrentState == SERVICE_STOPPED
-            {
-                return Ok(());
+            if QueryServiceStatus(svc.0, &mut status).is_ok() {
+                if status.dwCurrentState == SERVICE_STOPPED {
+                    return Ok(());
+                }
+                let pending = status.dwCurrentState == SERVICE_START_PENDING
+                    || status.dwCurrentState == SERVICE_STOP_PENDING;
+                if !pending && !stop_sent {
+                    match ControlService(svc.0, SERVICE_CONTROL_STOP, &mut status) {
+                        Ok(()) => {
+                            stop_sent = true;
+                            if status.dwCurrentState == SERVICE_STOPPED {
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => {
+                            let code = e.code().0 as u32;
+                            if code == 0x80070426 {
+                                return Ok(());
+                            } else if code != 0x80070425 && code != 0x8007041D {
+                                return Err(format_win32_err("StopService", service_name, &e));
+                            }
+                        }
+                    }
+                }
             }
             if start.elapsed() >= timeout {
                 return Err(format!("Timed out waiting for {service_name} to stop"));

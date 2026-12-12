@@ -93,6 +93,8 @@ pub struct WizardState {
     pub opt_autostart: bool,
     pub opt_wifi_autoprotect: bool,
     pub staged_confs: Vec<PathBuf>,
+    pub installing_warp: bool,
+    pub installing_wg: bool,
     pub status_banner: Option<(String, bool)>,
 }
 
@@ -124,7 +126,40 @@ impl WizardState {
             opt_autostart: is_autostart_enabled(),
             opt_wifi_autoprotect: cfg.wifi_autoprotect,
             staged_confs: Vec::new(),
+            installing_warp: false,
+            installing_wg: false,
             status_banner: None,
+        }
+    }
+
+    pub fn sync_install_progress_banner(&mut self) {
+        let warp_ready = self.warp_installed || self.warp_service_present;
+        let wg_ready = self.wg_installed;
+        let mut finished_warp = false;
+        let mut finished_wg = false;
+
+        if self.installing_warp && warp_ready {
+            self.installing_warp = false;
+            finished_warp = true;
+        }
+        if self.installing_wg && wg_ready {
+            self.installing_wg = false;
+            finished_wg = true;
+        }
+
+        if finished_warp || finished_wg {
+            let msg = if self.installing_warp {
+                "WireGuard installed. Still installing Cloudflare WARP..."
+            } else if self.installing_wg {
+                "Cloudflare WARP installed. Still installing WireGuard..."
+            } else if warp_ready && wg_ready {
+                "Cloudflare WARP and WireGuard installed — click Next to configure."
+            } else if finished_wg {
+                "WireGuard installed."
+            } else {
+                "Cloudflare WARP installed."
+            };
+            self.status_banner = Some((msg.to_string(), false));
         }
     }
 
@@ -145,6 +180,7 @@ impl WizardState {
             ThemeMode::Light => false,
             ThemeMode::System => !is_system_apps_light_theme(),
         };
+        self.sync_install_progress_banner();
     }
 
     pub fn add_staged_confs(&mut self, paths: Vec<PathBuf>) -> usize {
@@ -364,8 +400,8 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     "Install",
                 ),
                 (
-                    "AmneziaWG",
-                    "Optional obfuscated WireGuard backend for restrictive networks.",
+                    "AmneziaWG (Optional)",
+                    "Only needed if your ISP or Wi-Fi blocks standard WireGuard (DPI bypass).",
                     data.state.awg_installed,
                     HitId::DownloadAwg,
                     "Download",
@@ -1037,20 +1073,22 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             if let Err(e) = launch_winget_install("Cloudflare.Warp") {
                 data.state.status_banner = Some((e, true));
             } else {
+                data.state.installing_warp = true;
                 data.state.status_banner =
                     Some(("Installing Cloudflare WARP via winget...".to_string(), false));
                 data.wiz_refresh_ticks = 0;
-                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 3000, None);
+                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
             }
         }
         HitId::InstallWg => {
             if let Err(e) = launch_winget_install("WireGuard.WireGuard") {
                 data.state.status_banner = Some((e, true));
             } else {
+                data.state.installing_wg = true;
                 data.state.status_banner =
                     Some(("Installing WireGuard via winget...".to_string(), false));
                 data.wiz_refresh_ticks = 0;
-                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 3000, None);
+                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
             }
         }
         HitId::DownloadAwg => {
@@ -1369,9 +1407,9 @@ unsafe extern "system" fn wizard_wnd_proc(
                     let theme = AppConfig::load().theme;
                     d.state.refresh_live(theme);
                     let _ = InvalidateRect(hwnd, None, false);
-                    let both_installed = (d.state.warp_installed || d.state.warp_service_present)
-                        && d.state.wg_installed;
-                    if both_installed || d.wiz_refresh_ticks >= 40 {
+                    if (!d.state.installing_warp && !d.state.installing_wg)
+                        || d.wiz_refresh_ticks >= 60
+                    {
                         let _ = KillTimer(hwnd, ID_TIMER_WIZ_REFRESH);
                     }
                 } else if wparam.0 == ID_TIMER_STEP_HINT {
@@ -1575,6 +1613,8 @@ mod tests {
             opt_autostart: true,
             opt_wifi_autoprotect: false,
             staged_confs: Vec::new(),
+            installing_warp: false,
+            installing_wg: false,
             status_banner: None,
         }
     }
@@ -1628,5 +1668,43 @@ mod tests {
         cfg.setup_completed = true;
         assert!(!should_auto_open_wizard(&cfg, 0, false));
         assert!(should_auto_open_wizard(&cfg, 4, true));
+    }
+
+    #[test]
+    fn updates_install_banner_when_engines_finish_installing() {
+        let mut st = sample_state();
+        st.warp_installed = false;
+        st.warp_service_present = false;
+        st.wg_installed = false;
+        st.installing_wg = true;
+        st.status_banner = Some(("Installing WireGuard via winget...".to_string(), false));
+
+        st.wg_installed = true;
+        st.sync_install_progress_banner();
+        assert!(!st.installing_wg);
+        let (msg, is_err) = st.status_banner.as_ref().expect("banner set");
+        assert!(!is_err);
+        assert_eq!(msg, "WireGuard installed.");
+
+        // Concurrent installation transitions smoothly
+        st.wg_installed = false;
+        st.installing_warp = true;
+        st.installing_wg = true;
+        st.warp_installed = true;
+        st.sync_install_progress_banner();
+        assert!(!st.installing_warp);
+        assert!(st.installing_wg);
+        assert_eq!(
+            st.status_banner.as_ref().unwrap().0,
+            "Cloudflare WARP installed. Still installing WireGuard..."
+        );
+
+        st.wg_installed = true;
+        st.sync_install_progress_banner();
+        assert!(!st.installing_wg);
+        assert_eq!(
+            st.status_banner.as_ref().unwrap().0,
+            "Cloudflare WARP and WireGuard installed — click Next to configure."
+        );
     }
 }

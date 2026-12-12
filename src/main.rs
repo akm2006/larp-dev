@@ -783,7 +783,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize) {
         st.connected_since = None;
         st.icon_state = IconState::Error;
         st.status_line = format!(
-            "State mismatch: expected {}, live {}",
+            "Mismatch: wanted {}, live {}",
             expected.short_label(),
             live.short_label()
         );

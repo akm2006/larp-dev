@@ -467,7 +467,7 @@ pub fn launch_winget_install(package_id: &str) -> Result<(), String> {
         return Err(format!("Disallowed package id: {package_id}"));
     }
     let cmd_str = format!(
-        "winget install -e --id {package_id} --accept-package-agreements --accept-source-agreements & echo. & echo Close this window and click Refresh in LARP Setup. & pause"
+        "winget install -e --id {package_id} --accept-package-agreements --accept-source-agreements & echo. & echo Installation finished. You can close this window - LARP Setup updates automatically. & pause"
     );
     Command::new("cmd.exe")
         .args(["/c", &cmd_str])
@@ -647,6 +647,7 @@ pub fn run_import(
 
     let pd_dir = ensure_locked_programdata_dir()?;
     let mut pool = load_vpn_pool_from(pool_path);
+    let mut imported_services: Vec<String> = Vec::new();
 
     for path in files {
         let meta = fs::metadata(&path)
@@ -694,8 +695,13 @@ pub fn run_import(
 
         let conf_str = conf_dst.to_string_lossy().into_owned();
         run_hidden(&exe, &["/installtunnelservice", &conf_str])?;
-        let _ = stop_service_and_wait(&service_name, Duration::from_secs(8));
         let _ = run_hidden(Path::new("sc.exe"), &["config", &service_name, "start=", "demand"]);
+        if let Err(e) = stop_service_and_wait(&service_name, Duration::from_secs(12)) {
+            append_setup_log(&format!(
+                "Warning stopping newly imported {service_name}: {e}"
+            ));
+        }
+        imported_services.push(service_name.clone());
 
         let base_sddl = get_service_sddl(&service_name)?;
         let new_sddl = grant_user_service_control_sddl(&base_sddl, user_sid)?;
@@ -715,6 +721,14 @@ pub fn run_import(
             pool.push(entry);
         }
         append_setup_log(&format!("Imported {id} ({service_name}) for {user_sid}"));
+    }
+
+    for svc in &imported_services {
+        if query_state(svc) != SvcState::Stopped {
+            if let Err(e) = stop_service_and_wait(svc, Duration::from_secs(8)) {
+                append_setup_log(&format!("Final stop sweep warning for {svc}: {e}"));
+            }
+        }
     }
 
     save_vpn_pool_to(pool_path, &pool)?;
