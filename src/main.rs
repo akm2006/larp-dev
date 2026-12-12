@@ -710,8 +710,15 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize) {
         }
     }
 
-    // Bounded 1-shot VPN stall recovery (refreshes stale UDP NAT state after sleep/Wi-Fi handoff)
+    let mut ipify_fallback = if trace.is_none() && expected == Mode::Vpn && live == Mode::Vpn {
+        probe_ipify()
+    } else {
+        None
+    };
+
+    // Bounded 1-shot VPN stall recovery only when BOTH Cloudflare trace and ipify fail
     if trace.is_none()
+        && ipify_fallback.is_none()
         && expected == Mode::Vpn
         && live == Mode::Vpn
         && !ctx.vpn_stall_recovered.swap(true, Ordering::SeqCst)
@@ -719,7 +726,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize) {
         if let Some(ref vid) = live_vpn_id {
             if let Some(srv) = pool.iter().find(|s| &s.id == vid) {
                 log_line(&format!(
-                    "VPN {} running but HTTPS probe failed; attempting 1-shot stall restart",
+                    "VPN {} running but HTTPS probes failed; attempting 1-shot stall restart",
                     srv.id
                 ));
                 let _ = stop_service_and_wait(&srv.service_name, Duration::from_secs(8));
@@ -727,6 +734,9 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize) {
                 if start_service_and_wait(&srv.service_name, Duration::from_secs(10)).is_ok() {
                     std::thread::sleep(Duration::from_millis(900));
                     trace = probe_trace();
+                    if trace.is_none() {
+                        ipify_fallback = probe_ipify();
+                    }
                 }
             }
         }
@@ -860,7 +870,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize) {
         }
         None => {
             if expected == Mode::Vpn {
-                if let Some(ip) = probe_ipify() {
+                if let Some(ip) = ipify_fallback.or_else(probe_ipify) {
                     let same_ip = st.last_direct_ip.as_deref() == Some(ip.as_str());
                     st.active_mode = Mode::Vpn;
                     st.last_verified_ip = Some(ip.clone());

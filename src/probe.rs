@@ -208,7 +208,7 @@ pub fn probe_trace() -> Option<TraceResult> {
 
 /// Fallback IP-only probe (ipify) in case a shared VPN exit is rate-limited by Cloudflare.
 pub fn probe_ipify() -> Option<String> {
-    let (status, body) = winhttp_get("api.ipify.org", "/", 443, true, 3000, 256)?;
+    let (status, body) = winhttp_get("api.ipify.org", "/", 443, true, 5000, 256)?;
     if status != 200 {
         return None;
     }
