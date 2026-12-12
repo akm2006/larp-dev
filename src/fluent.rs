@@ -349,7 +349,9 @@ impl DibCanvas {
         let r = radius_px.min(hw).min(hh).max(0.0);
 
         let (fr, fg, fb) = unpack_colorref(fill);
+        let fill_bgra = colorref_to_bgra(fill);
         let (sr, sg, sb) = unpack_colorref(stroke);
+        let inner_margin = stroke_w + 1.0;
 
         let x0 = (rc.left - 1).clamp(0, self.w);
         let x1 = (rc.right + 1).clamp(0, self.w);
@@ -367,10 +369,15 @@ impl DibCanvas {
             } else {
                 0.0
             };
+            let qy_interior = qy < -inner_margin && sheen_t == 0.0;
             let row_off = (py as usize) * stride;
             for px in x0..x1 {
                 let fx = px as f32 + 0.5;
                 let qx = (fx - cx).abs() - (hw - r);
+                if qy_interior && qx < -inner_margin {
+                    buf[row_off + px as usize] = fill_bgra;
+                    continue;
+                }
                 let out_d = if qx > 0.0 || qy > 0.0 {
                     (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
                 } else {

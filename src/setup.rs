@@ -217,7 +217,8 @@ pub fn sanitize_wireguard_conf(
     let mut has_public_key = false;
     let mut endpoint_raw = String::new();
     let mut engine = TunnelEngine::WireGuard;
-    let mut comment_hint: Option<String> = None;
+    let mut iface_comment_hint: Option<String> = None;
+    let mut peer_comment_hint: Option<String> = None;
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
@@ -232,12 +233,22 @@ pub fn sanitize_wireguard_conf(
         }
         if let Some(comment) = trimmed.strip_prefix('#').or_else(|| trimmed.strip_prefix(';')) {
             let c = comment.trim();
-            if comment_hint.is_none()
-                && !c.is_empty()
-                && !c.to_ascii_lowercase().starts_with("key for")
-                && !c.to_ascii_lowercase().starts_with("created")
-            {
-                comment_hint = Some(c.to_string());
+            let low = c.to_ascii_lowercase();
+            let is_meta = c.is_empty()
+                || c.contains('=')
+                || low.starts_with("key for")
+                || low.starts_with("created")
+                || low.starts_with("bouncing")
+                || low.starts_with("netshield")
+                || low.starts_with("moderate nat")
+                || low.starts_with("nat-pmp")
+                || low.starts_with("vpn accelerator");
+            if !is_meta {
+                if sec == Section::Peer && peer_comment_hint.is_none() {
+                    peer_comment_hint = Some(c.to_string());
+                } else if sec != Section::Peer && iface_comment_hint.is_none() {
+                    iface_comment_hint = Some(c.to_string());
+                }
             }
             continue;
         }
@@ -328,6 +339,7 @@ pub fn sanitize_wireguard_conf(
         out.push_str(&format!("{k} = {v}\n"));
     }
 
+    let comment_hint = peer_comment_hint.or(iface_comment_hint);
     let label = comment_hint
         .as_deref()
         .filter(|s| s.len() <= 48)
@@ -859,6 +871,9 @@ pub fn run_enable_warp(user_sid: &str) -> Result<(), String> {
     let new_sddl = grant_user_service_control_sddl(&current_sddl, user_sid)?;
     set_service_sddl(SVC_CF_WARP, &new_sddl)?;
     disable_warp_gui_autostart_if_present(&pd_dir);
+    // Close any Flutter GUI auto-launched by a fresh Cloudflare WARP installer and park daemon idle
+    let _ = run_hidden(Path::new("taskkill.exe"), &["/F", "/IM", "Cloudflare WARP.exe"]);
+    let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(10));
     append_setup_log(&format!("Enabled headless CloudflareWARP DACL for {user_sid}"));
     notify_running_tray_reload();
     Ok(())
@@ -889,6 +904,7 @@ pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
         }
     }
     if PathBuf::from(PROGRAMDATA_DIR).join(WARP_SDDL_BACKUP).exists() {
+        let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(8));
         let _ = run_disable_warp();
     }
     let _ = fs::remove_dir_all(PROGRAMDATA_DIR);
@@ -1048,12 +1064,35 @@ mod tests {
     #[test]
     fn validates_user_sids_strictly() {
         assert!(is_valid_user_sid(
-            "S-1-5-21-2398417568-3705891434-3276704994-1001"
+            "S-1-5-21-1000000001-2000000002-3000000003-1001"
         ));
         assert!(!is_valid_user_sid("S-1-5-18"));
         assert!(!is_valid_user_sid("S-1-5-21-1-2-3-1001)(A;;GA;;;WD)"));
         assert!(!is_valid_user_sid("S-1-5-21-1-2-3"));
         assert!(!is_valid_user_sid("WD"));
+    }
+
+    #[test]
+    fn parses_official_proton_vpn_conf_label_without_metadata_noise() {
+        let conf = "[Interface]\n\
+                    # Key for MyLaptop\n\
+                    # Bouncing = 4\n\
+                    # NetShield = 1\n\
+                    # Moderate NAT = off\n\
+                    # NAT-PMP (Port Forwarding) = off\n\
+                    # VPN Accelerator = on\n\
+                    PrivateKey = AAAA=\n\
+                    Address = 10.2.0.2/32\n\
+                    DNS = 10.2.0.1\n\n\
+                    [Peer]\n\
+                    # SG-FREE#21\n\
+                    PublicKey = BBBB=\n\
+                    AllowedIPs = 0.0.0.0/0\n\
+                    Endpoint = 198.51.100.75:51820\n";
+        let p = sanitize_wireguard_conf(conf, "wg-SG-FREE-21", true).expect("valid proton conf");
+        assert_eq!(p.label, "SG-FREE#21");
+        assert_eq!(p.country, "SG");
+        assert!(p.sanitized_text.contains("MTU = 1280"));
     }
 
     #[test]

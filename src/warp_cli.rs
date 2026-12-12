@@ -86,6 +86,26 @@ pub fn query_warp_status() -> Result<WarpCliState, String> {
     Ok(parse_warp_status(&out))
 }
 
+pub fn needs_warp_registration(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    low.contains("registration missing")
+        || low.contains("not registered")
+        || low.contains("no registration")
+        || low.contains("missing registration")
+}
+
+fn ensure_warp_registered() -> Result<(), String> {
+    if let Ok(out) = run_warp_cli(&["--accept-tos", "registration", "show"], Duration::from_secs(5)) {
+        if !needs_warp_registration(&out) && !out.trim().is_empty() {
+            return Ok(());
+        }
+    }
+    // Fresh headless Cloudflare WARP install: register device & set full WARP tunnel mode automatically
+    run_warp_cli(&["--accept-tos", "registration", "new"], Duration::from_secs(12))?;
+    let _ = run_warp_cli(&["--accept-tos", "mode", "warp"], Duration::from_secs(5));
+    Ok(())
+}
+
 pub fn connect_official_warp() -> Result<(), String> {
     start_service_and_wait(SVC_CF_WARP, Duration::from_secs(12)).map_err(|e| {
         if e.contains("access denied") {
@@ -98,8 +118,11 @@ pub fn connect_official_warp() -> Result<(), String> {
 
     let ipc_start = Instant::now();
     let mut current = WarpCliState::Unknown;
+    let mut status_raw = String::new();
     while ipc_start.elapsed() < Duration::from_secs(6) {
-        if let Ok(st) = query_warp_status() {
+        if let Ok(out) = run_warp_cli(&["status"], Duration::from_secs(4)) {
+            let st = parse_warp_status(&out);
+            status_raw = out;
             current = st;
             if st != WarpCliState::Unknown {
                 break;
@@ -112,8 +135,19 @@ pub fn connect_official_warp() -> Result<(), String> {
         return Ok(());
     }
 
+    if needs_warp_registration(&status_raw) {
+        ensure_warp_registered()?;
+    }
+
     if current != WarpCliState::Connecting {
-        run_warp_cli(&["connect"], Duration::from_secs(6))?;
+        if let Err(e) = run_warp_cli(&["--accept-tos", "connect"], Duration::from_secs(6)) {
+            if needs_warp_registration(&e) {
+                ensure_warp_registered()?;
+                run_warp_cli(&["--accept-tos", "connect"], Duration::from_secs(6))?;
+            } else {
+                return Err(e);
+            }
+        }
     }
 
     let wait_start = Instant::now();
@@ -183,5 +217,9 @@ mod tests {
             parse_warp_status("Error: Unable to connect to CloudflareWARP daemon"),
             WarpCliState::Unknown
         );
+        assert!(needs_warp_registration(
+            "Status update: Disconnected\nReason: Registration Missing"
+        ));
+        assert!(!needs_warp_registration("Status update: Connected"));
     }
 }

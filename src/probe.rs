@@ -1,7 +1,9 @@
-use crate::config::to_wide;
+use crate::config::{to_wide, APP_VERSION};
 use std::net::IpAddr;
 use std::str::FromStr;
-use windows::core::PCWSTR;
+use std::sync::OnceLock;
+use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
@@ -46,7 +48,7 @@ fn winhttp_get(
     max_bytes: usize,
 ) -> Option<(u32, String)> {
     unsafe {
-        let ua = to_wide("LARP/1.1");
+        let ua = to_wide(&format!("LARP/{APP_VERSION}"));
         let h_session = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
             WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -195,6 +197,26 @@ pub fn check_captive_portal() -> PortalStatus {
     match winhttp_get("www.msftconnecttest.com", "/connecttest.txt", 80, false, 2500, 1024) {
         Some((code, ref body)) => classify_portal_response(Some((code, body.as_str()))),
         None => PortalStatus::Offline,
+    }
+}
+
+/// Flushes Windows' DNS client resolver cache via dnsapi.dll after switching tunnels,
+/// preventing stale VPN CDN edge answers from causing post-switch errors in Normal mode.
+pub fn flush_windows_dns_cache() {
+    type FlushFn = unsafe extern "system" fn() -> i32;
+    static DNS_FLUSH: OnceLock<Option<FlushFn>> = OnceLock::new();
+    let f = *DNS_FLUSH.get_or_init(|| unsafe {
+        let dll = to_wide("dnsapi.dll");
+        let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
+            return None;
+        };
+        let proc = GetProcAddress(hmod, PCSTR(b"DnsFlushResolverCache\0".as_ptr()))?;
+        Some(std::mem::transmute::<_, FlushFn>(proc))
+    });
+    if let Some(flush) = f {
+        unsafe {
+            let _ = flush();
+        }
     }
 }
 

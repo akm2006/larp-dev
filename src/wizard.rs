@@ -204,6 +204,9 @@ struct WizardWindowData {
     tracking_mouse: bool,
     notify_hwnd_raw: isize,
     notify_msg: u32,
+    pool_count_before_apply: usize,
+    step_hint_ticks: u32,
+    wiz_refresh_ticks: u32,
 }
 
 pub fn refresh_theme_if_open() {
@@ -1036,6 +1039,7 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             } else {
                 data.state.status_banner =
                     Some(("Installing Cloudflare WARP via winget...".to_string(), false));
+                data.wiz_refresh_ticks = 0;
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 3000, None);
             }
         }
@@ -1045,6 +1049,7 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             } else {
                 data.state.status_banner =
                     Some(("Installing WireGuard via winget...".to_string(), false));
+                data.wiz_refresh_ticks = 0;
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 3000, None);
             }
         }
@@ -1097,6 +1102,19 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 data.state.status_banner = None;
             }
             WizardStep::Configure => {
+                if !data.state.staged_confs.is_empty()
+                    && !data.state.wg_installed
+                    && !data.state.awg_installed
+                {
+                    data.state.status_banner = Some((
+                        "Install WireGuard or AmneziaWG in Engines before importing .conf files."
+                            .to_string(),
+                        true,
+                    ));
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return;
+                }
+
                 let mut cfg = AppConfig::load();
                 cfg.wifi_autoprotect = data.state.opt_wifi_autoprotect;
                 cfg.setup_completed = true;
@@ -1114,12 +1132,14 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                     };
                     let pool_str = vpn_pool_path().to_string_lossy().into_owned();
                     if let Some(args) = data.state.build_batch_cli_args(&sid, &pool_str) {
+                        data.pool_count_before_apply = data.state.existing_pool_count;
                         match launch_elevated_self(hwnd, &args) {
                             Ok(()) => {
                                 log_line("Wizard launched single-UAC batch setup");
                                 data.state.step = WizardStep::Ready;
                                 data.state.status_banner = None;
-                                let _ = SetTimer(hwnd, ID_TIMER_STEP_HINT, 1500, None);
+                                data.step_hint_ticks = 0;
+                                let _ = SetTimer(hwnd, ID_TIMER_STEP_HINT, 1000, None);
                             }
                             Err(_) => {
                                 data.state.status_banner = Some((
@@ -1176,6 +1196,9 @@ unsafe extern "system" fn wizard_wnd_proc(
                 let d = &mut *ptr;
                 let theme = AppConfig::load().theme;
                 d.state.refresh_live(theme);
+                if d.state.existing_pool_count > d.pool_count_before_apply {
+                    d.state.staged_confs.clear();
+                }
                 apply_fluent_dwm_chrome(hwnd, d.state.dark, false);
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -1341,11 +1364,25 @@ unsafe extern "system" fn wizard_wnd_proc(
         WM_TIMER => {
             if !ptr.is_null() {
                 let d = &mut *ptr;
-                if wparam.0 == ID_TIMER_WIZ_REFRESH || wparam.0 == ID_TIMER_STEP_HINT {
+                if wparam.0 == ID_TIMER_WIZ_REFRESH {
+                    d.wiz_refresh_ticks = d.wiz_refresh_ticks.saturating_add(1);
                     let theme = AppConfig::load().theme;
                     d.state.refresh_live(theme);
                     let _ = InvalidateRect(hwnd, None, false);
-                    if wparam.0 == ID_TIMER_STEP_HINT {
+                    let both_installed = (d.state.warp_installed || d.state.warp_service_present)
+                        && d.state.wg_installed;
+                    if both_installed || d.wiz_refresh_ticks >= 40 {
+                        let _ = KillTimer(hwnd, ID_TIMER_WIZ_REFRESH);
+                    }
+                } else if wparam.0 == ID_TIMER_STEP_HINT {
+                    d.step_hint_ticks = d.step_hint_ticks.saturating_add(1);
+                    let theme = AppConfig::load().theme;
+                    d.state.refresh_live(theme);
+                    if d.state.existing_pool_count > d.pool_count_before_apply {
+                        d.state.staged_confs.clear();
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    if !d.state.needs_uac_elevation() || d.step_hint_ticks >= 25 {
                         let _ = KillTimer(hwnd, ID_TIMER_STEP_HINT);
                         if d.notify_hwnd_raw != 0 {
                             let _ = PostMessageW(
@@ -1452,8 +1489,10 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
         let pos_x = ((scr_w - win_w) / 2).max(20);
         let pos_y = ((scr_h - win_h) / 2).max(20);
 
+        let initial_state = WizardState::scan_system(cfg);
+        let pool_init = initial_state.existing_pool_count;
         let boxed = Box::into_raw(Box::new(WizardWindowData {
-            state: WizardState::scan_system(cfg),
+            state: initial_state,
             dpi,
             hits: Vec::new(),
             hovered: None,
@@ -1461,6 +1500,9 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
             tracking_mouse: false,
             notify_hwnd_raw,
             notify_msg,
+            pool_count_before_apply: pool_init,
+            step_hint_ticks: 0,
+            wiz_refresh_ticks: 0,
         }));
 
         let title = to_wide("LARP Setup");

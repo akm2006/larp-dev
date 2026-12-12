@@ -23,7 +23,10 @@ use config::{
 use diag::build_diagnostics_report;
 use icons::{create_tray_icon, tray_icon_size_for_dpi, IconState};
 use pool::{load_vpn_pool, probe_pool, vpn_pool_path, ProbeStat, TunnelEngine, VpnServer};
-use probe::{check_captive_portal, check_vpn_trace_ok, probe_ipify, probe_trace, PortalStatus};
+use probe::{
+    check_captive_portal, check_vpn_trace_ok, flush_windows_dns_cache, probe_ipify, probe_trace,
+    PortalStatus,
+};
 use scm::{
     query_state, register_network_watcher, spawn_service_watcher, start_service_and_wait,
     stop_service_and_wait, SvcState,
@@ -175,6 +178,8 @@ struct AppContext {
     current_dpi: AtomicU32,
     // Monotonic immutable registry so pool reloads never shift existing watcher tags
     tag_registry: Mutex<Vec<String>>,
+    cf_watcher_spawned: AtomicBool,
+    wg_warp_watcher_spawned: AtomicBool,
     shutdown: Arc<AtomicBool>,
     tray_added: AtomicBool,
     tray_retries: AtomicU32,
@@ -523,6 +528,14 @@ fn ensure_watchers_for_pool(ctx: &AppContext, pool: &[VpnServer]) {
     let hwnd_raw = ctx.hwnd_raw;
 
     if reg.is_empty() {
+        // Reserve index 0 as sentinel so TAG_VPN_BASE+1.. is always unique vs initial check
+        reg.push(String::new());
+    }
+
+    if !ctx.cf_watcher_spawned.load(Ordering::SeqCst)
+        && query_state(SVC_CF_WARP) != SvcState::Missing
+        && !ctx.cf_watcher_spawned.swap(true, Ordering::SeqCst)
+    {
         spawn_service_watcher(
             SVC_CF_WARP,
             hwnd_raw,
@@ -530,6 +543,12 @@ fn ensure_watchers_for_pool(ctx: &AppContext, pool: &[VpnServer]) {
             TAG_CF_WARP,
             Arc::clone(&ctx.shutdown),
         );
+    }
+
+    if !ctx.wg_warp_watcher_spawned.load(Ordering::SeqCst)
+        && query_state(SVC_WG_WARP) != SvcState::Missing
+        && !ctx.wg_warp_watcher_spawned.swap(true, Ordering::SeqCst)
+    {
         spawn_service_watcher(
             SVC_WG_WARP,
             hwnd_raw,
@@ -537,12 +556,12 @@ fn ensure_watchers_for_pool(ctx: &AppContext, pool: &[VpnServer]) {
             TAG_WG_WARP,
             Arc::clone(&ctx.shutdown),
         );
-        // Reserve index 0 as sentinel so TAG_VPN_BASE+1.. is always unique vs initial check
-        reg.push(String::new());
     }
 
     for s in pool {
-        if !reg.iter().any(|existing| existing == &s.service_name) {
+        if query_state(&s.service_name) != SvcState::Missing
+            && !reg.iter().any(|existing| existing == &s.service_name)
+        {
             let idx = reg.len();
             reg.push(s.service_name.clone());
             spawn_service_watcher(
@@ -1051,6 +1070,7 @@ fn execute_vpn_smart_switch(ctx: &AppContext, rotate_next: bool) {
             continue;
         }
 
+        flush_windows_dns_cache();
         std::thread::sleep(Duration::from_millis(750));
 
         let mut trace = None;
@@ -1184,6 +1204,7 @@ fn execute_switch(ctx: &AppContext, target: Mode) {
     if error_msg.is_none() {
         match target {
             Mode::Normal => {
+                flush_windows_dns_cache();
                 std::thread::sleep(Duration::from_millis(350));
             }
             Mode::Warp => match engine {
@@ -1192,6 +1213,7 @@ fn execute_switch(ctx: &AppContext, target: Mode) {
                         let _ = disconnect_and_stop_official_warp();
                         error_msg = Some(e);
                     } else {
+                        flush_windows_dns_cache();
                         std::thread::sleep(Duration::from_millis(400));
                     }
                 }
@@ -1200,6 +1222,7 @@ fn execute_switch(ctx: &AppContext, target: Mode) {
                         let _ = stop_service_and_wait(SVC_WG_WARP, Duration::from_secs(5));
                         error_msg = Some(e);
                     } else {
+                        flush_windows_dns_cache();
                         std::thread::sleep(Duration::from_millis(700));
                     }
                 }
@@ -1602,7 +1625,6 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
         };
     };
 
-    let live_ssid = current_wifi_ssid();
     let st = ctx.state.lock().unwrap();
     let dark = is_dark_for_cfg(&st.config);
     let installed_vpn_count = installed_vpn_servers(&st.vpn_pool).len();
@@ -1617,7 +1639,7 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
         .active_vpn_id
         .as_ref()
         .and_then(|id| st.last_rtts.get(id).copied().flatten());
-    let current_ssid = live_ssid.or_else(|| st.current_ssid.clone());
+    let current_ssid = st.current_ssid.clone();
 
     flyout::FlyoutSnapshot {
         dark,
@@ -2147,6 +2169,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xffff) as u32;
             if ev == WM_LBUTTONUP {
+                if let Some(ctx) = APP.get() {
+                    if let Some(ssid) = current_wifi_ssid() {
+                        ctx.state.lock().unwrap().current_ssid = Some(ssid);
+                    }
+                }
                 flyout::toggle_flyout(hwnd);
             } else if ev == WM_RBUTTONUP {
                 if let Some(ctx) = APP.get() {
@@ -2728,6 +2755,8 @@ fn main() {
             icons: Mutex::new(icons),
             current_dpi: AtomicU32::new(0),
             tag_registry: Mutex::new(Vec::new()),
+            cf_watcher_spawned: AtomicBool::new(false),
+            wg_warp_watcher_spawned: AtomicBool::new(false),
             shutdown: Arc::clone(&shutdown),
             tray_added: AtomicBool::new(false),
             tray_retries: AtomicU32::new(0),

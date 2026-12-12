@@ -1,6 +1,6 @@
 use crate::icons_data::{
-    OUTLINE_16, OUTLINE_20, OUTLINE_24, OUTLINE_32, OUTLINE_48, SOLID_16, SOLID_20, SOLID_24,
-    SOLID_32, SOLID_48,
+    OUTLINE_16, OUTLINE_20, OUTLINE_24, OUTLINE_32, SOLID_16, SOLID_20, SOLID_24, SOLID_32,
+    SOLID_48,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -44,8 +44,7 @@ fn select_mask(outline: bool, size: i32) -> (i32, &'static [u8]) {
         (true, 16) => (16, &OUTLINE_16),
         (true, 20) => (20, &OUTLINE_20),
         (true, 24) => (24, &OUTLINE_24),
-        (true, 32) => (32, &OUTLINE_32),
-        (true, _) => (48, &OUTLINE_48),
+        (true, _) => (32, &OUTLINE_32),
         (false, 16) => (16, &SOLID_16),
         (false, 20) => (20, &SOLID_20),
         (false, 24) => (24, &SOLID_24),
