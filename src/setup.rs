@@ -190,6 +190,9 @@ pub fn sanitize_wireguard_conf(
     file_stem: &str,
     force_mtu_1280: bool,
 ) -> Result<ParsedTunnelConfig, String> {
+    if raw.len() > 65_536 {
+        return Err("Config file exceeds 64 KiB security limit".to_string());
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
         None,
@@ -211,6 +214,12 @@ pub fn sanitize_wireguard_conf(
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if trimmed
+            .bytes()
+            .any(|b| b < 0x20 && b != b'\t')
+        {
+            return Err("Config contains disallowed control characters".to_string());
         }
         if let Some(comment) = trimmed.strip_prefix('#').or_else(|| trimmed.strip_prefix(';')) {
             let c = comment.trim();
@@ -277,6 +286,9 @@ pub fn sanitize_wireguard_conf(
                     has_public_key = true;
                 }
                 if lower == "endpoint" {
+                    if val.chars().any(char::is_whitespace) {
+                        return Err(format!("Endpoint cannot contain whitespace: {val}"));
+                    }
                     endpoint_raw = val.to_string();
                 }
                 peer_lines.push((key.to_string(), val.to_string()));
@@ -382,12 +394,36 @@ pub fn pick_conf_files(hwnd: HWND) -> Vec<PathBuf> {
     }
 }
 
+/// Quotes an argument accurately per Win32 CommandLineToArgvW backslash/quote rules.
 pub fn quote_win_arg(arg: &str) -> String {
-    if !arg.contains(' ') && !arg.contains('"') {
-        arg.to_string()
-    } else {
-        format!("\"{}\"", arg.replace('"', "\\\""))
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
     }
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push('"');
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 pub fn launch_elevated_self(hwnd: HWND, args: &str) -> Result<(), String> {
@@ -537,6 +573,14 @@ pub fn run_import(
     let mut pool = load_vpn_pool_from(pool_path);
 
     for path in files {
+        let meta = fs::metadata(&path)
+            .map_err(|e| format!("Failed reading metadata for {}: {e}", path.display()))?;
+        if meta.len() > 65_536 {
+            return Err(format!(
+                "Config {} exceeds 64 KiB security limit",
+                path.display()
+            ));
+        }
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
         let stem = path
@@ -546,12 +590,19 @@ pub fn run_import(
         let parsed = sanitize_wireguard_conf(&raw, stem, force_mtu_1280)?;
         let exe = exe_for(parsed.engine)?;
 
-        let mut id = parsed.id.clone();
-        if let Some(existing) = pool.iter().find(|s| s.id == id) {
-            // Re-import updates same node cleanly if endpoint or service matches, else disambiguate
-            if !existing.service_name.ends_with(&format!("larp_{id}")) {
-                id = format!("{id}2");
+        let base_id = parsed.id.clone();
+        let mut id = base_id.clone();
+        let mut suffix = 2u32;
+        while let Some(existing) = pool.iter().find(|s| s.id == id) {
+            // Re-import updates same node in place only if label or endpoint matches a previous LARP import
+            let expected_svc = service_name_for(parsed.engine, &format!("larp_{id}"));
+            if existing.service_name == expected_svc
+                && (existing.endpoint_ip == parsed.endpoint_host || existing.label == parsed.label)
+            {
+                break;
             }
+            id = format!("{}{}", base_id, suffix);
+            suffix += 1;
         }
         let tunnel_name = format!("larp_{id}");
         let service_name = service_name_for(parsed.engine, &tunnel_name);
@@ -842,6 +893,35 @@ mod tests {
                 PathBuf::from(r"C:\Configs\sg1.conf"),
                 PathBuf::from(r"C:\Configs\jp1.conf"),
             ]
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_control_chars_and_quotes_win_args() {
+        let huge = "a".repeat(70_000);
+        assert!(sanitize_wireguard_conf(&huge, "big", false).is_err());
+
+        let ctrl = "[Interface]\nPrivateKey = AA\x07\n[Peer]\nPublicKey = BB\nEndpoint = 1.1.1.1:51820\n";
+        assert!(sanitize_wireguard_conf(ctrl, "ctrl", false).is_err());
+
+        assert_eq!(quote_win_arg("plain.conf"), "plain.conf");
+        assert_eq!(quote_win_arg(r"C:\My Configs\"), r#""C:\My Configs\\""#);
+        assert_eq!(quote_win_arg(r#"a"b"#), r#""a\"b""#);
+    }
+
+    #[test]
+    fn rejects_malformed_configs_and_whitespace_endpoints() {
+        let ws_ep = "[Interface]\nPrivateKey = A=\n[Peer]\nPublicKey = B=\nEndpoint = 1.2.3.4:51820 extra\n";
+        assert!(sanitize_wireguard_conf(ws_ep, "bad", false).is_err());
+
+        let no_priv = "[Interface]\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = B=\nEndpoint = 1.2.3.4:51820\n";
+        assert!(sanitize_wireguard_conf(no_priv, "bad", false).is_err());
+
+        assert!(extract_endpoint_host("[2001:db8::1:51820").is_err());
+        assert!(extract_endpoint_host("vpn.example.com").is_err());
+        assert_eq!(
+            extract_endpoint_host("vpn.example.com:51820").as_deref(),
+            Ok("vpn.example.com")
         );
     }
 }

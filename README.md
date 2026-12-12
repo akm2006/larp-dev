@@ -6,11 +6,11 @@
   <img src="assets/larp-logo.svg" width="160" alt="LARP Logo" />
 </p>
 
-**LARP** is a tiny (~350 KB), zero-bloat native Win32 Rust system tray utility for Windows 11 that gives you one-click switching between:
+**LARP** is a tiny (~440 KiB), zero-bloat native Win32 Rust system tray utility for Windows 11 that gives you one-click switching between:
 
-- **Normal Internet** — Direct ISP connection with **zero** VPN engines or background daemons running (`~3.5 MB` RAM, `0.00 s` idle CPU).
+- **Normal Internet** — Direct ISP connection with **zero** VPN engines or background daemons running (`~3.7 MB` RAM, `0.00 s` idle CPU).
 - **Cloudflare WARP** — Headless official MASQUE routing (no Flutter GUI!) or WireGuard fallback.
-- **VPN Pool (WireGuard / AmneziaWG)** — Multi-server **Smart Pool** with parallel ICMP RTT pre-flight checks, jitter-aware scoring, and automatic failover across Proton, Mullvad, IVPN, self-hosted, or any standard `.conf`.
+- **VPN Pool (WireGuard & AmneziaWG)** — Multi-server **Smart Pool** with parallel ICMP RTT pre-flight checks, DDNS hostname resolution, jitter-aware scoring, and automatic failover across Proton, Mullvad, IVPN, AmneziaWG, or any self-hosted `.conf`.
 
 ---
 
@@ -18,20 +18,21 @@
 
 | Metric | Official Cloudflare WARP GUI | LARP (Direct Idle) | LARP (Headless WARP MASQUE) |
 |---|---:|---:|---:|
-| Idle Private RAM | ~490–510 MB | **~3.5 MB** | **~95 MB total** (daemon only) |
+| Idle Private RAM | ~490–510 MB | **~3.7 MB** | **~95 MB total** (daemon only) |
 | Idle CPU (10 s delta) | background chatter | **0.00 s** | **0.00 s** |
-| Binary Size | ~150+ MB suite | **< 450 KB** | **< 450 KB** |
+| Binary Size | ~150+ MB suite | **< 450 KiB** | **< 450 KiB** |
 | Daily UAC Prompts | — | **0** | **0** |
 
 ---
 
-## Features (Phase A)
+## Features
 
-- **Zero-Script Setup:** Built-in self-elevating importer (`Preferences -> Add VPN Config(s)...`) and `--import` / `--enable-warp` CLI. Prompted once for setup, daily switching runs strictly as a standard non-admin user via scoped Windows Service DACLs (`LCRPWPLORC`).
-- **Strict `.conf` Security Sanitizer:** Rejects `PreUp`, `PostUp`, `PreDown`, and `PostDown` directives before locking configs into `C:\ProgramData\LARP\` (`*S-1-5-18` + `*S-1-5-32-544` only).
-- **Smart Pool Pre-Flight & Failover:** Concurrently pings pool endpoints with `IcmpSendEcho` (~750 ms worst-case), ranks by RTT + jitter + packet loss, activates the fastest healthy tunnel, and verifies real egress via HTTPS before clearing the switching state.
-- **Event-Driven Architecture:** Zero polling loops — reacts instantaneously via `NotifyServiceStatusChangeW`, `NotifyUnicastIpAddressChange`, `WM_POWERBROADCAST`, `WM_SETTINGCHANGE`, and `WM_DPICHANGED`.
-- **Adaptive Windows 11 Theme:** Follow Windows, Dark, or Light popup menus plus taskbar-contrast-aware 4×4 supersampled Chameleon status icons.
+- **Zero-Script Setup:** Native multi-select `.conf` importer (`Preferences -> Add VPN Config(s)...`) and self-elevating CLI (`--import`, `--enable-warp`, `--uninstall`). Runs daily with **zero UAC prompts** via scoped service DACLs (`LCRPWPLORC`).
+- **Strict `.conf` Security Sanitizer:** Blocks `PreUp`/`PostUp`/`PreDown`/`PostDown`, control characters, and oversized configs before locking profiles in `C:\ProgramData\LARP\`.
+- **Smart Pool Pre-Flight, DDNS & Stall Recovery:** Resolves hostnames and pings pool nodes in parallel (`IcmpSendEcho`), ranks by RTT + jitter + packet loss, offers on-demand `Probe Servers Now`, shows connected uptime, and automatically recovers stale UDP NAT tunnels after sleep.
+- **Trusted Wi-Fi Auto-Protect & Captive Portal Guard:** Event-driven `wlanapi.dll` notifications (`0%` idle CPU) auto-protect untrusted Wi-Fi networks, wait cleanly behind hotel/airport login splash pages, and respect manual overrides (`Trust Current Wi-Fi`).
+- **Full AmneziaWG Support:** Automatically detects AmneziaWG `.conf` directives (`Jc`, `Jmin`, `Jmax`, `S1`–`S4`, `H1`–`H4`, `I1`–`I5`) and displays a subtle cyan indicator dot when active.
+- **Adaptive Windows 11 Theme & DPI:** Follow Windows, Dark, or Light menus + taskbar-contrast-aware Chameleon icons, optional global hotkey (`Ctrl+Alt+Shift+V`), and privacy-sanitized `Copy Diagnostics`.
 
 ---
 
@@ -41,7 +42,7 @@
 # Launch the tray UI
 larp.exe
 
-# Import one or more WireGuard / AmneziaWG configs (self-elevates or run as Admin)
+# Import WireGuard / AmneziaWG configs (self-elevates or run as Admin)
 larp.exe --import C:\path\to\configs\ --user-sid <SID> [--mtu-1280]
 
 # Remove an imported tunnel
@@ -57,9 +58,6 @@ larp.exe --uninstall
 
 ---
 
-## Security Model
+## Security & Release Roadmap
 
-- Runs continuously under your **standard non-admin user token**.
-- Never disables UAC, Windows Defender, or Windows Firewall.
-- Private keys stay inside ACL-locked `C:\ProgramData\LARP\` and are never written to `%LOCALAPPDATA%\LARP\` or logs.
-- Dynamic leak check flags an error only when active VPN egress matches your recorded direct ISP IP (`last_direct_ip`).
+See [SECURITY.md](SECURITY.md) for the privilege-separation model, `.conf` sanitization guarantees, SignPath Foundation OSS signing plan, and `winget` distribution roadmap.

@@ -148,6 +148,10 @@ pub struct AppConfig {
     pub vpn_selection: String,
     pub theme: ThemeMode,
     pub notifications: bool,
+    pub wifi_autoprotect: bool,
+    pub wifi_protect_mode: Mode,
+    pub trusted_ssids: Vec<String>,
+    pub hotkey_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -159,8 +163,46 @@ impl Default for AppConfig {
             vpn_selection: "auto".to_string(),
             theme: ThemeMode::System,
             notifications: true,
+            wifi_autoprotect: false,
+            wifi_protect_mode: Mode::Warp,
+            trusted_ssids: Vec::new(),
+            hotkey_enabled: false,
         }
     }
+}
+
+fn escape_ssid(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match *b {
+            b'%' => out.push_str("%25"),
+            b',' => out.push_str("%2C"),
+            b'\n' => out.push_str("%0A"),
+            b'\r' => out.push_str("%0D"),
+            _ => out.push(*b as char),
+        }
+    }
+    out
+}
+
+fn unescape_ssid(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -214,6 +256,22 @@ impl AppConfig {
                     }
                     "theme" => cfg.theme = ThemeMode::from_str(v),
                     "notifications" => cfg.notifications = v.trim() != "0",
+                    "wifi_autoprotect" => cfg.wifi_autoprotect = v.trim() == "1",
+                    "wifi_protect_mode" => {
+                        let m = Mode::from_str(v);
+                        cfg.wifi_protect_mode = match m {
+                            Mode::Vpn => Mode::Vpn,
+                            _ => Mode::Warp,
+                        };
+                    }
+                    "trusted_ssids" => {
+                        cfg.trusted_ssids = v
+                            .split(',')
+                            .map(|part| unescape_ssid(part.trim()))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "hotkey_enabled" => cfg.hotkey_enabled = v.trim() == "1",
                     _ => {}
                 }
             }
@@ -222,14 +280,27 @@ impl AppConfig {
     }
 
     pub fn serialize(&self) -> String {
+        let ssids: Vec<String> = self
+            .trusted_ssids
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| escape_ssid(s))
+            .collect();
         format!(
-            "startup_mode={}\nlast_mode={}\nwarp_engine={}\nvpn_selection={}\ntheme={}\nnotifications={}\n",
+            "startup_mode={}\nlast_mode={}\nwarp_engine={}\nvpn_selection={}\ntheme={}\nnotifications={}\nwifi_autoprotect={}\nwifi_protect_mode={}\ntrusted_ssids={}\nhotkey_enabled={}\n",
             self.startup_mode.as_str(),
             self.last_mode.as_str(),
             self.warp_engine.as_str(),
             self.vpn_selection,
             self.theme.as_str(),
-            if self.notifications { 1 } else { 0 }
+            if self.notifications { 1 } else { 0 },
+            if self.wifi_autoprotect { 1 } else { 0 },
+            match self.wifi_protect_mode {
+                Mode::Vpn => "vpn",
+                _ => "warp",
+            },
+            ssids.join(","),
+            if self.hotkey_enabled { 1 } else { 0 }
         )
     }
 
@@ -468,23 +539,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_roundtrip_and_compat() {
-        let old_raw = "# old config\nstartup_mode=last\nlast_mode=vpn\nnotifications=0\n";
-        let cfg = AppConfig::parse(old_raw);
+    fn config_roundtrip_and_escaped_ssids() {
+        let v1_raw = "# v1.0 config\nstartup_mode=last\nlast_mode=vpn\nnotifications=0\n";
+        let cfg = AppConfig::parse(v1_raw);
         assert_eq!(cfg.startup_mode, StartupMode::Last);
         assert_eq!(cfg.last_mode, Mode::Vpn);
         assert_eq!(cfg.warp_engine, WarpEngine::Masque);
         assert_eq!(cfg.vpn_selection, "auto");
         assert_eq!(cfg.theme, ThemeMode::System);
         assert!(!cfg.notifications);
+        assert!(!cfg.wifi_autoprotect);
+        assert_eq!(cfg.wifi_protect_mode, Mode::Warp);
+        assert!(cfg.trusted_ssids.is_empty());
+        assert!(!cfg.hotkey_enabled);
 
         let mut cfg2 = cfg.clone();
         cfg2.warp_engine = WarpEngine::WireGuard;
         cfg2.vpn_selection = "jp1".to_string();
         cfg2.theme = ThemeMode::Dark;
-        assert_eq!(AppConfig::parse(&cfg2.serialize()), cfg2);
-
-        cfg2.theme = ThemeMode::Light;
+        cfg2.wifi_autoprotect = true;
+        cfg2.wifi_protect_mode = Mode::Vpn;
+        cfg2.hotkey_enabled = true;
+        cfg2.trusted_ssids = vec![
+            "Home, Wi-Fi".to_string(),
+            "Office 100%".to_string(),
+            "Cafe\nNet".to_string(),
+        ];
         assert_eq!(AppConfig::parse(&cfg2.serialize()), cfg2);
     }
 
@@ -493,5 +573,13 @@ mod tests {
         assert_eq!(StartupMode::Normal.resolve(Mode::Warp), Mode::Normal);
         assert_eq!(StartupMode::Last.resolve(Mode::Vpn), Mode::Vpn);
         assert_eq!(StartupMode::Warp.resolve(Mode::Normal), Mode::Warp);
+    }
+
+    #[test]
+    fn parses_theme_modes_and_ignores_unknown_keys() {
+        let raw = "theme=light\nunknown_future_key=foo\nstartup_mode=bogus\n";
+        let cfg = AppConfig::parse(raw);
+        assert_eq!(cfg.theme, ThemeMode::Light);
+        assert_eq!(cfg.startup_mode, StartupMode::Normal);
     }
 }

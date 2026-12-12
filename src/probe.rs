@@ -6,8 +6,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -16,6 +16,13 @@ pub struct TraceResult {
     pub loc: String,
     pub colo: String,
     pub warp: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortalStatus {
+    Clear,
+    CaptivePortal,
+    Offline,
 }
 
 struct WinHttpHandle(*mut core::ffi::c_void);
@@ -30,9 +37,16 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn https_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, String)> {
+fn winhttp_get(
+    host: &str,
+    path: &str,
+    port: u16,
+    use_tls: bool,
+    timeout_ms: i32,
+    max_bytes: usize,
+) -> Option<(u32, String)> {
     unsafe {
-        let ua = to_wide("LARP/1.0");
+        let ua = to_wide("LARP/1.1");
         let h_session = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
             WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -44,10 +58,10 @@ fn https_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, String)> 
             return None;
         }
         let _session = WinHttpHandle(h_session);
-        let _ = WinHttpSetTimeouts(h_session, 3000, 3000, 3000, 4000);
+        let _ = WinHttpSetTimeouts(h_session, timeout_ms, timeout_ms, timeout_ms, timeout_ms + 500);
 
         let w_host = to_wide(host);
-        let h_connect = WinHttpConnect(h_session, PCWSTR(w_host.as_ptr()), 443, 0);
+        let h_connect = WinHttpConnect(h_session, PCWSTR(w_host.as_ptr()), port, 0);
         if h_connect.is_null() {
             return None;
         }
@@ -55,6 +69,7 @@ fn https_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, String)> 
 
         let method = to_wide("GET");
         let w_path = to_wide(path);
+        let flags = if use_tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let h_request = WinHttpOpenRequest(
             h_connect,
             PCWSTR(method.as_ptr()),
@@ -62,7 +77,7 @@ fn https_get(host: &str, path: &str, max_bytes: usize) -> Option<(u32, String)> 
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            flags,
         );
         if h_request.is_null() {
             return None;
@@ -168,8 +183,23 @@ pub fn check_vpn_trace_ok(
     Ok(())
 }
 
+pub fn classify_portal_response(resp: Option<(u32, &str)>) -> PortalStatus {
+    match resp {
+        Some((200, body)) if body.trim() == "Microsoft Connect Test" => PortalStatus::Clear,
+        Some((200, _)) | Some((300..=399, _)) | Some((511, _)) => PortalStatus::CaptivePortal,
+        _ => PortalStatus::Offline,
+    }
+}
+
+pub fn check_captive_portal() -> PortalStatus {
+    match winhttp_get("www.msftconnecttest.com", "/connecttest.txt", 80, false, 2500, 1024) {
+        Some((code, ref body)) => classify_portal_response(Some((code, body.as_str()))),
+        None => PortalStatus::Offline,
+    }
+}
+
 pub fn probe_trace() -> Option<TraceResult> {
-    let (status, body) = https_get("www.cloudflare.com", "/cdn-cgi/trace", 4096)?;
+    let (status, body) = winhttp_get("www.cloudflare.com", "/cdn-cgi/trace", 443, true, 3000, 4096)?;
     if status != 200 {
         return None;
     }
@@ -178,7 +208,7 @@ pub fn probe_trace() -> Option<TraceResult> {
 
 /// Fallback IP-only probe (ipify) in case a shared VPN exit is rate-limited by Cloudflare.
 pub fn probe_ipify() -> Option<String> {
-    let (status, body) = https_get("api.ipify.org", "/", 256)?;
+    let (status, body) = winhttp_get("api.ipify.org", "/", 443, true, 3000, 256)?;
     if status != 200 {
         return None;
     }
@@ -223,5 +253,26 @@ mod tests {
         assert!(check_vpn_trace_ok(Some("203.0.113.5"), "203.0.113.5", "off").is_err());
         assert!(check_vpn_trace_ok(Some("203.0.113.5"), "104.28.210.1", "on").is_err());
         assert!(check_vpn_trace_ok(None, "198.51.100.22", "off").is_ok());
+    }
+
+    #[test]
+    fn classifies_captive_portal_responses() {
+        assert_eq!(
+            classify_portal_response(Some((200, "Microsoft Connect Test"))),
+            PortalStatus::Clear
+        );
+        assert_eq!(
+            classify_portal_response(Some((302, ""))),
+            PortalStatus::CaptivePortal
+        );
+        assert_eq!(
+            classify_portal_response(Some((200, "<html>Hotel Wi-Fi Login</html>"))),
+            PortalStatus::CaptivePortal
+        );
+        assert_eq!(
+            classify_portal_response(Some((511, "Network Authentication Required"))),
+            PortalStatus::CaptivePortal
+        );
+        assert_eq!(classify_portal_response(None), PortalStatus::Offline);
     }
 }

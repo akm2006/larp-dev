@@ -14,6 +14,7 @@ pub enum IconState {
     Normal,
     Warp,
     Vpn,
+    VpnAwg,
     Switching,
     Error,
 }
@@ -52,7 +53,6 @@ fn sample_mask_alpha(mask: &[u8], mask_size: i32, size: i32, x: i32, y: i32) -> 
     if size == mask_size {
         return (mask[(y * size + x) as usize] as f32) / 255.0;
     }
-    // Bilinear resample for non-bucket DPIs (e.g. 28px or 40px)
     let fx = ((x as f32 + 0.5) * (mask_size as f32) / (size as f32) - 0.5)
         .clamp(0.0, (mask_size - 1) as f32);
     let fy = ((y as f32 + 0.5) * (mask_size as f32) / (size as f32) - 0.5)
@@ -70,7 +70,16 @@ fn sample_mask_alpha(mask: &[u8], mask_size: i32, size: i32, x: i32, y: i32) -> 
     (a0 * (1.0 - ty) + a1 * ty).clamp(0.0, 1.0)
 }
 
-fn blend_premul(bg_r: f32, bg_g: f32, bg_b: f32, bg_a: f32, fg_r: f32, fg_g: f32, fg_b: f32, fg_a: f32) -> (f32, f32, f32, f32) {
+fn blend_premul(
+    bg_r: f32,
+    bg_g: f32,
+    bg_b: f32,
+    bg_a: f32,
+    fg_r: f32,
+    fg_g: f32,
+    fg_b: f32,
+    fg_a: f32,
+) -> (f32, f32, f32, f32) {
     let inv = 1.0 - fg_a;
     (
         fg_r * fg_a + bg_r * inv,
@@ -98,13 +107,13 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
             let (br, bg, bb) = match state {
                 IconState::Normal => {
                     if light_taskbar {
-                        (30.0, 41.0, 59.0) // #1E293B dark slate on light Windows 11 taskbar
+                        (30.0, 41.0, 59.0)
                     } else {
-                        (226.0, 232.0, 240.0) // #E2E8F0 crisp silver-white on dark taskbar
+                        (226.0, 232.0, 240.0)
                     }
                 }
                 IconState::Warp => (246.0 * shade, 130.0 * shade, 31.0 * shade),
-                IconState::Vpn => (16.0 * shade, 185.0 * shade, 129.0 * shade),
+                IconState::Vpn | IconState::VpnAwg => (16.0 * shade, 185.0 * shade, 129.0 * shade),
                 IconState::Switching => (245.0 * shade, 158.0 * shade, 11.0 * shade),
                 IconState::Error => (239.0 * shade, 68.0 * shade, 68.0 * shade),
             };
@@ -114,7 +123,7 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
             let mut pb = bb * base_a;
             let mut pa = base_a;
 
-            if matches!(state, IconState::Switching | IconState::Error) {
+            if matches!(state, IconState::VpnAwg | IconState::Switching | IconState::Error) {
                 let mut cut_sum = 0.0_f32;
                 let mut ov_r = 0.0_f32;
                 let mut ov_g = 0.0_f32;
@@ -123,11 +132,22 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
 
                 for oy in sub_offsets {
                     for ox in sub_offsets {
-                        // Normalized to SVG 64x64 viewBox
                         let sx = ((x as f32 + ox) / (size as f32)) * 64.0;
                         let sy = ((y as f32 + oy) / (size as f32)) * 64.0;
 
-                        if state == IconState::Switching {
+                        if state == IconState::VpnAwg {
+                            // Subtle cyan dot indicates AmneziaWG obfuscation active
+                            let d = ((sx - 52.0).powi(2) + (sy - 50.0).powi(2)).sqrt();
+                            if d <= 9.6 {
+                                cut_sum += 1.0;
+                            }
+                            if d <= 7.0 {
+                                ov_r += 34.0;
+                                ov_g += 211.0;
+                                ov_b += 238.0;
+                                ov_a += 1.0;
+                            }
+                        } else if state == IconState::Switching {
                             let d = ((sx - 52.0).powi(2) + (sy - 50.0).powi(2)).sqrt();
                             if d <= 10.2 {
                                 cut_sum += 1.0;
@@ -146,7 +166,8 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
                             if d <= 11.2 {
                                 let in_rim = d > 9.4;
                                 let in_bar = (sx - 51.0).abs() <= 1.7 && sy >= 7.0 && sy <= 14.8;
-                                let in_dot = ((sx - 51.0).powi(2) + (sy - 18.7).powi(2)).sqrt() <= 1.9;
+                                let in_dot =
+                                    ((sx - 51.0).powi(2) + (sy - 18.7).powi(2)).sqrt() <= 1.9;
                                 if in_rim || in_bar || in_dot {
                                     ov_r += 239.0;
                                     ov_g += 68.0;
@@ -199,7 +220,7 @@ pub fn create_tray_icon(state: IconState, size: i32, light_taskbar: bool) -> HIC
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: size,
-            biHeight: -size, // top-down DIB
+            biHeight: -size,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -220,7 +241,6 @@ pub fn create_tray_icon(state: IconState, size: i32, light_taskbar: bool) -> HIC
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
         pixels.copy_from_slice(&rendered);
 
-        // WORD-aligned 1-bpp mask stride per Win32 CreateBitmap specification
         let row_bytes = ((size as usize) + 15) / 16 * 2;
         let mask_bits = vec![0u8; row_bytes * (size as usize)];
         let mask_bmp = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr() as *const _));
@@ -246,11 +266,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_all_states_and_dpi_buckets_non_empty() {
+    fn renders_all_6_states_and_dpi_buckets_non_empty() {
         let states = [
             IconState::Normal,
             IconState::Warp,
             IconState::Vpn,
+            IconState::VpnAwg,
             IconState::Switching,
             IconState::Error,
         ];

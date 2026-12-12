@@ -1,6 +1,6 @@
 use crate::config::app_data_dir;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use windows::Win32::Foundation::HANDLE;
@@ -200,6 +200,20 @@ pub fn rank_probe_results(mut stats: Vec<ProbeStat>, exclude_id: Option<&str>) -
     stats
 }
 
+pub fn resolve_endpoint_ipv4(host: &str) -> Option<Ipv4Addr> {
+    if let Ok(ip) = Ipv4Addr::from_str(host.trim()) {
+        return Some(ip);
+    }
+    if let Ok(addrs) = (host.trim(), 51820).to_socket_addrs() {
+        for addr in addrs {
+            if let IpAddr::V4(v4) = addr.ip() {
+                return Some(v4);
+            }
+        }
+    }
+    None
+}
+
 /// Probes all pool endpoints concurrently (~750 ms worst-case total) and returns ranked results.
 pub fn probe_pool(servers: &[VpnServer], exclude_id: Option<&str>) -> Vec<ProbeStat> {
     let handles: Vec<_> = servers
@@ -208,7 +222,7 @@ pub fn probe_pool(servers: &[VpnServer], exclude_id: Option<&str>) -> Vec<ProbeS
         .map(|srv| {
             std::thread::spawn(move || {
                 let mut rtts = Vec::with_capacity(2);
-                if let Ok(ip) = Ipv4Addr::from_str(&srv.endpoint_ip) {
+                if let Some(ip) = resolve_endpoint_ipv4(&srv.endpoint_ip) {
                     if let Some(r1) = ping_ipv4(ip, 700) {
                         rtts.push(r1);
                     }
@@ -261,6 +275,15 @@ mod tests {
     fn converts_ipv4_to_win32_network_order() {
         let ip = Ipv4Addr::new(149, 50, 211, 154);
         assert_eq!(ipv4_to_win32_addr(ip).to_ne_bytes(), [149, 50, 211, 154]);
+    }
+
+    #[test]
+    fn resolves_ip_literals_without_network() {
+        assert_eq!(
+            resolve_endpoint_ipv4("149.50.211.154"),
+            Some(Ipv4Addr::new(149, 50, 211, 154))
+        );
+        assert_eq!(resolve_endpoint_ipv4("2001:db8::1"), None);
     }
 
     #[test]
