@@ -221,20 +221,42 @@ pub fn flush_windows_dns_cache() {
 }
 
 pub fn probe_trace() -> Option<TraceResult> {
-    let (status, body) = winhttp_get("www.cloudflare.com", "/cdn-cgi/trace", 443, true, 3000, 4096)?;
-    if status != 200 {
-        return None;
+    for host in ["www.cloudflare.com", "1.1.1.1"] {
+        if let Some((status, body)) = winhttp_get(host, "/cdn-cgi/trace", 443, true, 3000, 4096) {
+            if status == 200 {
+                if let Some(tr) = parse_trace(&body) {
+                    return Some(tr);
+                }
+            }
+        }
     }
-    parse_trace(&body)
+    None
 }
 
-/// Fallback IP-only probe (ipify) in case a shared VPN exit is rate-limited by Cloudflare.
+/// Fallback IPv4-only probe (ipify) in case a shared VPN exit is rate-limited by Cloudflare.
 pub fn probe_ipify() -> Option<String> {
-    let (status, body) = winhttp_get("api.ipify.org", "/", 443, true, 5000, 256)?;
+    let (status, body) = winhttp_get("api.ipify.org", "/", 443, true, 4500, 256)?;
     if status != 200 {
         return None;
     }
     parse_plain_ip(&body)
+}
+
+/// Probes current IPv6 egress via api6.ipify.org to detect dual-stack IPv6 leaks on IPv4-only VPNs.
+pub fn probe_ipify_v6() -> Option<String> {
+    let (status, body) = winhttp_get("api6.ipify.org", "/", 443, true, 2500, 256)?;
+    if status != 200 {
+        return None;
+    }
+    let ip = parse_plain_ip(&body)?;
+    matches!(IpAddr::from_str(&ip), Ok(IpAddr::V6(_))).then_some(ip)
+}
+
+pub fn check_ipv6_leak(last_direct_ipv6: Option<&str>, vpn_ipv6: Option<&str>) -> bool {
+    match (last_direct_ipv6, vpn_ipv6) {
+        (Some(d), Some(v)) => !d.is_empty() && d == v,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -243,9 +265,9 @@ mod tests {
 
     #[test]
     fn parses_valid_cloudflare_trace() {
-        let sample = "fl=1\nip=149.50.211.156\ncolo=SIN\nloc=SG\nwarp=off\n";
+        let sample = "fl=1\nip=198.51.100.11\ncolo=SIN\nloc=SG\nwarp=off\n";
         let tr = parse_trace(sample).expect("valid trace");
-        assert_eq!(tr.ip, "149.50.211.156");
+        assert_eq!(tr.ip, "198.51.100.11");
         assert_eq!(tr.colo, "SIN");
         assert_eq!(tr.loc, "SG");
         assert_eq!(tr.warp, "off");
@@ -275,6 +297,15 @@ mod tests {
         assert!(check_vpn_trace_ok(Some("203.0.113.5"), "203.0.113.5", "off").is_err());
         assert!(check_vpn_trace_ok(Some("203.0.113.5"), "104.28.210.1", "on").is_err());
         assert!(check_vpn_trace_ok(None, "198.51.100.22", "off").is_ok());
+        assert!(check_ipv6_leak(
+            Some("2001:db8:1::10"),
+            Some("2001:db8:1::10")
+        ));
+        assert!(!check_ipv6_leak(
+            Some("2001:db8:1::10"),
+            Some("2a09:bac1::1")
+        ));
+        assert!(!check_ipv6_leak(Some("2001:db8:1::10"), None));
     }
 
     #[test]

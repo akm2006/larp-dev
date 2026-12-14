@@ -1,15 +1,23 @@
 use crate::config::{
-    amneziawg_exe_path, app_data_dir, local_timestamp, set_autostart, to_wide, wireguard_exe_path,
-    APP_VERSION, PROGRAMDATA_DIR, SVC_CF_WARP,
+    amneziawg_exe_path, app_data_dir, local_timestamp, openvpn_exe_path, set_autostart, to_wide,
+    warp_cli_path, wireguard_exe_path, WarpBackendStatus, APP_VERSION, PROGRAMDATA_DIR,
+    PROGRAMDATA_SVC_EXE, SVC_CF_WARP, SVC_KILLSWITCH,
 };
+use crate::killswitch::{
+    killswitch_state_path, run_killswitch_service, serialize_killswitch_state, KillSwitchRules,
+};
+use crate::ovpn_svc::{is_valid_tunnel_name, run_ovpn_service};
 use crate::pool::{
-    load_vpn_pool_from, save_vpn_pool_to, vpn_pool_path, TunnelEngine, VpnServer,
+    load_vpn_pool_from, resolve_endpoint_addrs, save_vpn_pool_to, vpn_pool_path, TunnelEngine,
+    VpnServer,
 };
 use crate::scm::{
-    get_service_sddl, grant_user_service_control_sddl, query_state, set_service_sddl,
-    stop_service_and_wait, SvcState,
+    create_or_update_demand_service, delete_service_if_exists, get_service_sddl,
+    grant_user_service_control_sddl, query_state, set_service_sddl, stop_service_and_wait,
+    SvcState,
 };
 use std::fs;
+use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,9 +26,11 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, LPARAM, WPARAM};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+    REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
@@ -31,14 +41,16 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL,
+    FindWindowW, MessageBoxW, PostMessageW, RegisterWindowMessageW, SendMessageW,
+    MB_ICONINFORMATION, MB_OK, SW_HIDE, SW_SHOWNORMAL, WM_COPYDATA,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WARP_SDDL_BACKUP: &str = "cloudflarewarp-sddl.bak";
 const WARP_GUI_RUN_BACKUP: &str = "warp-gui-run.bak";
+pub const COPYDATA_STAGED_FILES_MAGIC: usize = 0x4C41_5250; // "LARP"
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTunnelConfig {
@@ -46,11 +58,19 @@ pub struct ParsedTunnelConfig {
     pub label: String,
     pub country: String,
     pub endpoint_host: String,
+    pub endpoint_port: u16,
+    pub proto_tcp: bool,
     pub engine: TunnelEngine,
     pub sanitized_text: String,
 }
 
-/// Validates S-1-5-21-... domain/local user SID strings strictly to prevent SDDL injection.
+#[derive(Clone, Debug)]
+pub enum CliStartupAction {
+    Exit(i32),
+    OpenManagerWithFiles(Vec<PathBuf>),
+}
+
+/// Strictly validates S-1-5-21-... domain/local user SID strings to prevent SDDL injection.
 pub fn is_valid_user_sid(sid: &str) -> bool {
     let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
         return false;
@@ -103,7 +123,7 @@ pub fn current_user_sid() -> Result<String, String> {
     }
 }
 
-pub fn extract_endpoint_host(endpoint: &str) -> Result<String, String> {
+pub fn extract_endpoint_host_port(endpoint: &str) -> Result<(String, u16), String> {
     let ep = endpoint.trim();
     if ep.is_empty() {
         return Err("Missing Peer Endpoint".to_string());
@@ -112,50 +132,133 @@ pub fn extract_endpoint_host(endpoint: &str) -> Result<String, String> {
         let Some((host, port_part)) = rest.split_once(']') else {
             return Err(format!("Invalid IPv6 Endpoint: {ep}"));
         };
-        if host.is_empty() || !port_part.starts_with(':') {
+        let Some(port_s) = port_part.strip_prefix(':') else {
             return Err(format!("Invalid IPv6 Endpoint port: {ep}"));
+        };
+        let port = port_s
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("Invalid IPv6 Endpoint port: {ep}"))?;
+        if host.is_empty() {
+            return Err(format!("Invalid IPv6 Endpoint: {ep}"));
         }
-        return Ok(host.to_string());
+        return Ok((host.to_string(), port));
     }
-    let Some((host, port)) = ep.rsplit_once(':') else {
+    let Some((host, port_s)) = ep.rsplit_once(':') else {
         return Err(format!("Endpoint missing :port: {ep}"));
     };
-    if host.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+    let port = port_s
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("Invalid Endpoint: {ep}"))?;
+    if host.is_empty() {
         return Err(format!("Invalid Endpoint: {ep}"));
     }
-    Ok(host.to_string())
+    Ok((host.to_string(), port))
 }
 
-fn infer_country_code(text: &str) -> String {
+#[cfg(test)]
+pub fn extract_endpoint_host(endpoint: &str) -> Result<String, String> {
+    extract_endpoint_host_port(endpoint).map(|(h, _)| h)
+}
+
+pub fn infer_country_code(text: &str) -> String {
+    const ISO_CODES: &[&str] = &[
+        "AD", "AE", "AL", "AR", "AT", "AU", "BA", "BE", "BG", "BR", "CA", "CH", "CL", "CO", "CR",
+        "CY", "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GB", "GE", "GR", "HK", "HR", "HU", "ID",
+        "IE", "IL", "IN", "IS", "IT", "JP", "KR", "LT", "LU", "LV", "MD", "MK", "MX", "MY", "NL",
+        "NO", "NZ", "PE", "PH", "PL", "PT", "RO", "RS", "SE", "SG", "SI", "SK", "TH", "TR", "TW",
+        "UA", "UK", "US", "VN", "ZA",
+    ];
+
     for token in text.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.len() == 2 && token.chars().all(|c| c.is_ascii_uppercase()) {
-            return token.to_string();
-        }
-        if token.len() >= 2 && token.len() <= 3 && token.chars().all(|c| c.is_ascii_alphabetic()) {
+        if token.len() == 2 && token.chars().all(|c| c.is_ascii_alphabetic()) {
             let up = token.to_ascii_uppercase();
-            if matches!(
-                up.as_str(),
-                "SG" | "JP" | "NL" | "US" | "UK" | "GB" | "DE" | "FR" | "CH" | "CA" | "AU" | "IN"
-                    | "SE" | "NO" | "FI" | "HK" | "KR" | "TW" | "RO" | "PL" | "BR" | "IT" | "ES"
-            ) {
-                return up;
+            if ISO_CODES.binary_search(&up.as_str()).is_ok() {
+                return if up == "UK" { "GB".to_string() } else { up };
             }
+        }
+    }
+
+    let low = text.to_ascii_lowercase();
+    for (name, code) in [
+        ("singapore", "SG"),
+        ("japan", "JP"),
+        ("tokyo", "JP"),
+        ("netherlands", "NL"),
+        ("amsterdam", "NL"),
+        ("switzerland", "CH"),
+        ("zurich", "CH"),
+        ("united states", "US"),
+        ("germany", "DE"),
+        ("frankfurt", "DE"),
+        ("france", "FR"),
+        ("united kingdom", "GB"),
+        ("london", "GB"),
+        ("canada", "CA"),
+        ("india", "IN"),
+        ("mumbai", "IN"),
+        ("sweden", "SE"),
+        ("norway", "NO"),
+        ("finland", "FI"),
+        ("romania", "RO"),
+        ("poland", "PL"),
+        ("hong kong", "HK"),
+        ("taiwan", "TW"),
+        ("korea", "KR"),
+        ("australia", "AU"),
+        ("brazil", "BR"),
+    ] {
+        if low.contains(name) {
+            return code.to_string();
         }
     }
     "VPN".to_string()
 }
 
-fn make_safe_id(stem: &str) -> String {
-    let mut id: String = stem
+pub fn make_safe_id(stem: &str) -> String {
+    let lower = stem.to_ascii_lowercase();
+    let mut trimmed = lower.as_str();
+    for prefix in [
+        "protonvpn-",
+        "protonvpn_",
+        "proton-",
+        "proton_",
+        "wireguard-",
+        "amneziawg-",
+        "openvpn-",
+        "wg-",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.chars().any(|c| c.is_ascii_alphanumeric()) {
+                trimmed = rest;
+                break;
+            }
+        }
+    }
+    let mut id: String = trimmed
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .take(14)
+        .take(24)
         .collect();
     if id.is_empty() {
         id = "node".to_string();
     }
     id
+}
+
+fn strip_inline_comment(val: &str) -> &str {
+    for (idx, ch) in val.char_indices() {
+        if (ch == '#' || ch == ';') && idx > 0 {
+            let prev = val[..idx].chars().next_back().unwrap_or(' ');
+            if prev.is_whitespace() {
+                return val[..idx].trim();
+            }
+        }
+    }
+    val.trim()
 }
 
 fn is_amneziawg_key(lower_key: &str) -> bool {
@@ -193,7 +296,7 @@ fn is_safe_peer_key(lower_key: &str) -> bool {
     )
 }
 
-/// Parses and security-sanitizes a WireGuard / AmneziaWG `.conf` file before privileged install.
+/// Parses and security-sanitizes a WireGuard / AmneziaWG `.conf` / `.wg` file before privileged install.
 pub fn sanitize_wireguard_conf(
     raw: &str,
     file_stem: &str,
@@ -225,10 +328,7 @@ pub fn sanitize_wireguard_conf(
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed
-            .bytes()
-            .any(|b| b < 0x20 && b != b'\t')
-        {
+        if trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
             return Err("Config contains disallowed control characters".to_string());
         }
         if let Some(comment) = trimmed.strip_prefix('#').or_else(|| trimmed.strip_prefix(';')) {
@@ -273,7 +373,7 @@ pub fn sanitize_wireguard_conf(
             return Err(format!("Malformed line in config: {trimmed}"));
         };
         let key = k.trim();
-        let val = v.trim();
+        let val = strip_inline_comment(v);
         let lower = key.to_ascii_lowercase();
 
         if matches!(lower.as_str(), "preup" | "postup" | "predown" | "postdown") {
@@ -284,6 +384,10 @@ pub fn sanitize_wireguard_conf(
 
         match sec {
             Section::Interface => {
+                if lower == "saveconfig" {
+                    // Official WireGuard export metadata; headless tunnel services ignore/strip it cleanly
+                    continue;
+                }
                 if !is_safe_interface_key(&lower) {
                     return Err(format!("Disallowed [Interface] directive '{key}'"));
                 }
@@ -325,7 +429,7 @@ pub fn sanitize_wireguard_conf(
     if !has_public_key {
         return Err("Config missing [Peer] PublicKey".to_string());
     }
-    let endpoint_host = extract_endpoint_host(&endpoint_raw)?;
+    let (endpoint_host, endpoint_port) = extract_endpoint_host_port(&endpoint_raw)?;
 
     let mut out = String::from("[Interface]\n");
     for (k, v) in &iface_lines {
@@ -353,9 +457,413 @@ pub fn sanitize_wireguard_conf(
         label,
         country,
         endpoint_host,
+        endpoint_port,
+        proto_tcp: false,
         engine,
         sanitized_text: out,
     })
+}
+
+fn is_disallowed_ovpn_directive(key: &str) -> bool {
+    matches!(
+        key,
+        "script-security"
+            | "up"
+            | "down"
+            | "route-up"
+            | "route-pre-down"
+            | "ipchange"
+            | "tls-verify"
+            | "plugin"
+            | "client-connect"
+            | "client-disconnect"
+            | "learn-address"
+            | "auth-user-pass-verify"
+            | "management"
+            | "management-client"
+            | "cd"
+            | "chroot"
+            | "log"
+            | "log-append"
+            | "writepid"
+            | "tmp-dir"
+            | "crl-verify"
+            | "askpass"
+            | "http-proxy-user-pass"
+            | "pass"
+            | "daemon"
+            | "inetd"
+    )
+}
+
+fn is_inline_ovpn_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "ca" | "cert"
+            | "key"
+            | "tls-auth"
+            | "tls-crypt"
+            | "tls-crypt-v2"
+            | "extra-certs"
+            | "secret"
+    )
+}
+
+pub fn ovpn_needs_auth(raw: &str) -> bool {
+    let mut in_block = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with("</") {
+            in_block = false;
+            continue;
+        }
+        if t.starts_with('<') {
+            in_block = true;
+            continue;
+        }
+        if !in_block && t.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("auth-user-pass")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses and strictly sanitizes an OpenVPN `.ovpn` profile before privileged service installation.
+pub fn sanitize_openvpn_conf(
+    raw: &str,
+    file_stem: &str,
+    auth_file_path: Option<&str>,
+) -> Result<(ParsedTunnelConfig, bool), String> {
+    if raw.len() > 65_536 {
+        return Err("Config file exceeds 64 KiB security limit".to_string());
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut active_block: Option<String> = None;
+    let mut has_client = false;
+    let mut has_block_outside_dns = false;
+    let mut proto_tcp = false;
+    let mut first_remote_host: Option<String> = None;
+    let mut first_remote_port: Option<u16> = None;
+    let mut needs_auth = false;
+    let mut auth_written = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.bytes().any(|b| b < 0x20 && b != b'\t') {
+            return Err("OpenVPN config contains disallowed control characters".to_string());
+        }
+        if trimmed.is_empty() {
+            if active_block.is_some() {
+                out_lines.push(String::new());
+            }
+            continue;
+        }
+
+        if let Some(ref cur_tag) = active_block {
+            if trimmed.starts_with("</") && trimmed.ends_with('>') {
+                let close_tag = trimmed[2..trimmed.len() - 1].trim().to_ascii_lowercase();
+                if &close_tag != cur_tag {
+                    return Err(format!("Mismatched closing tag </{close_tag}> in .ovpn"));
+                }
+                out_lines.push(format!("</{close_tag}>"));
+                active_block = None;
+            } else {
+                out_lines.push(trimmed.to_string());
+            }
+            continue;
+        }
+
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+
+        if trimmed.starts_with('<') && trimmed.ends_with('>') && !trimmed.starts_with("</") {
+            let tag = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            if !is_inline_ovpn_tag(&tag) {
+                return Err(format!("Unsupported inline block <{tag}> in .ovpn"));
+            }
+            active_block = Some(tag.clone());
+            out_lines.push(format!("<{tag}>"));
+            continue;
+        }
+
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        let Some(&key_raw) = parts.first() else {
+            continue;
+        };
+        let key = key_raw.to_ascii_lowercase();
+
+        if is_disallowed_ovpn_directive(&key) {
+            return Err(format!(
+                "Security check blocked OpenVPN directive '{key_raw}'"
+            ));
+        }
+
+        if matches!(
+            key.as_str(),
+            "ca" | "cert" | "key" | "tls-auth" | "tls-crypt" | "tls-crypt-v2" | "pkcs12" | "secret"
+        ) && parts.len() >= 2
+        {
+            return Err(format!(
+                "External file path in '{key_raw}' is disallowed; export a self-contained inline .ovpn"
+            ));
+        }
+
+        match key.as_str() {
+            "status" | "status-version" => continue,
+            "client" => has_client = true,
+            "block-outside-dns" => has_block_outside_dns = true,
+            "proto" => {
+                if let Some(p) = parts.get(1) {
+                    if p.to_ascii_lowercase().starts_with("tcp") {
+                        proto_tcp = true;
+                    }
+                }
+            }
+            "remote" => {
+                if let Some(&host) = parts.get(1) {
+                    if first_remote_host.is_none() {
+                        first_remote_host = Some(host.to_string());
+                        first_remote_port = parts.get(2).and_then(|s| s.parse::<u16>().ok());
+                        if let Some(rp) = parts.get(3) {
+                            if rp.to_ascii_lowercase().starts_with("tcp") {
+                                proto_tcp = true;
+                            }
+                        }
+                    }
+                }
+            }
+            "auth-user-pass" => {
+                needs_auth = true;
+                if let Some(ap) = auth_file_path {
+                    let escaped = ap.replace('\\', "\\\\");
+                    out_lines.push(format!("auth-user-pass \"{escaped}\""));
+                    auth_written = true;
+                } else {
+                    out_lines.push("auth-user-pass".to_string());
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out_lines.push(trimmed.to_string());
+    }
+
+    if active_block.is_some() {
+        return Err("Unclosed inline certificate/key block in .ovpn".to_string());
+    }
+    let Some(endpoint_host) = first_remote_host else {
+        return Err("OpenVPN config missing 'remote <host>'".to_string());
+    };
+    if !has_client {
+        return Err("OpenVPN config must be a client profile ('client')".to_string());
+    }
+    if needs_auth && auth_file_path.is_some() && !auth_written {
+        let escaped = auth_file_path.unwrap().replace('\\', "\\\\");
+        out_lines.push(format!("auth-user-pass \"{escaped}\""));
+    }
+    if !has_block_outside_dns {
+        out_lines.push("block-outside-dns".to_string());
+    }
+
+    let endpoint_port = first_remote_port.unwrap_or(if proto_tcp { 443 } else { 1194 });
+    let clean_label = file_stem
+        .trim_end_matches(".udp")
+        .trim_end_matches(".tcp")
+        .trim_end_matches(".protonvpn")
+        .replace(['_', '|'], " ");
+    let label = if clean_label.trim().is_empty() {
+        file_stem.to_string()
+    } else {
+        clean_label.chars().take(48).collect()
+    };
+    let country = infer_country_code(&format!("{file_stem} {label}"));
+    let id = make_safe_id(file_stem);
+
+    Ok((
+        ParsedTunnelConfig {
+            id,
+            label,
+            country,
+            endpoint_host,
+            endpoint_port,
+            proto_tcp,
+            engine: TunnelEngine::OpenVpn,
+            sanitized_text: out_lines.join("\n") + "\n",
+        },
+        needs_auth,
+    ))
+}
+
+/// Validates a path inside a `.zip` archive to block Zip-Slip traversal and absolute paths.
+pub fn is_safe_zip_entry_name(entry: &str) -> bool {
+    let t = entry.trim();
+    if t.is_empty() || t.starts_with('/') || t.starts_with('\\') || t.contains(':') {
+        return false;
+    }
+    if t.split(['/', '\\']).any(|seg| seg == ".." || seg == ".") {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    low.ends_with(".conf") || low.ends_with(".wg") || low.ends_with(".ovpn")
+}
+
+struct TempExtractDir(PathBuf);
+impl Drop for TempExtractDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn extract_zip_vpn_configs(zip_path: &Path) -> Result<(Vec<PathBuf>, TempExtractDir), String> {
+    let meta = fs::metadata(zip_path)
+        .map_err(|e| format!("Failed reading zip {}: {e}", zip_path.display()))?;
+    if meta.len() > 4 * 1024 * 1024 {
+        return Err(format!("Archive {} exceeds 4 MiB limit", zip_path.display()));
+    }
+
+    let tar_exe = Path::new(r"C:\Windows\System32\tar.exe");
+    let list_out = run_hidden(tar_exe, &["-tf", &zip_path.to_string_lossy()])?;
+    let safe_entries: Vec<String> = list_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.ends_with('/') && !l.ends_with('\\'))
+        .map(|l| {
+            if !is_safe_zip_entry_name(l) && (l.ends_with(".conf") || l.ends_with(".ovpn") || l.ends_with(".wg")) {
+                Err(format!("Unsafe zip entry path blocked: {l}"))
+            } else {
+                Ok(l.to_string())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|l| is_safe_zip_entry_name(l))
+        .take(64)
+        .collect();
+
+    if safe_entries.is_empty() {
+        return Err(format!(
+            "No .conf, .wg, or .ovpn profiles found inside {}",
+            zip_path.display()
+        ));
+    }
+
+    static ZIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let seq = ZIP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!("larp_zip_{}_{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed creating temp extract dir: {e}"))?;
+    let guard = TempExtractDir(tmp_dir.clone());
+
+    let mut args = vec![
+        "-xf".to_string(),
+        zip_path.to_string_lossy().into_owned(),
+        "-C".to_string(),
+        tmp_dir.to_string_lossy().into_owned(),
+    ];
+    args.extend(safe_entries.iter().cloned());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_hidden(tar_exe, &arg_refs)?;
+
+    let mut extracted = Vec::new();
+    for rel in &safe_entries {
+        let p = tmp_dir.join(rel.replace('/', "\\"));
+        if p.is_file() {
+            extracted.push(p);
+        }
+    }
+    Ok((extracted, guard))
+}
+
+/// Checks whether any staged `.ovpn` (direct or inside a `.zip`) uses `auth-user-pass`.
+pub fn staged_files_need_ovpn_auth(paths: &[PathBuf]) -> bool {
+    for p in paths {
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("ovpn") {
+            if let Ok(raw) = fs::read_to_string(p) {
+                if ovpn_needs_auth(&raw) {
+                    return true;
+                }
+            }
+        } else if ext.eq_ignore_ascii_case("zip") {
+            if let Ok((extracted, _guard)) = extract_zip_vpn_configs(p) {
+                for ep in extracted {
+                    if ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ovpn"))
+                    {
+                        if let Ok(raw) = fs::read_to_string(&ep) {
+                            if ovpn_needs_auth(&raw) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inspects staged `.conf`, `.wg`, `.ovpn`, and `.zip` entries to report `(needs_wireguard_or_awg, needs_openvpn)`.
+pub fn staged_files_engine_requirements(paths: &[PathBuf]) -> (bool, bool) {
+    let mut needs_wg = false;
+    let mut needs_ovpn = false;
+    for p in paths {
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("conf") || ext.eq_ignore_ascii_case("wg") {
+            needs_wg = true;
+        } else if ext.eq_ignore_ascii_case("ovpn") {
+            needs_ovpn = true;
+        } else if ext.eq_ignore_ascii_case("zip") {
+            if let Ok((extracted, _guard)) = extract_zip_vpn_configs(p) {
+                for ep in extracted {
+                    if let Some(ee) = ep.extension().and_then(|e| e.to_str()) {
+                        if ee.eq_ignore_ascii_case("ovpn") {
+                            needs_ovpn = true;
+                        } else if ee.eq_ignore_ascii_case("conf") || ee.eq_ignore_ascii_case("wg") {
+                            needs_wg = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (needs_wg, needs_ovpn)
+}
+
+/// Quickly checks whether a file opened from Explorer is a valid VPN profile (prevents hijacking non-VPN .conf files).
+pub fn is_valid_vpn_profile_file(path: &Path) -> Result<bool, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "zip" {
+        return Ok(true);
+    }
+    let meta = fs::metadata(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    if meta.len() > 65_536 {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    match ext.as_str() {
+        "ovpn" => Ok(raw.contains("remote ") && raw.contains("client")),
+        "conf" | "wg" => {
+            let low = raw.to_ascii_lowercase();
+            Ok(low.contains("[interface]") && low.contains("[peer]"))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Parses a Win32 `GetOpenFileNameW` UTF-16 result buffer (single file OR folder + NUL-separated names).
@@ -385,10 +893,11 @@ pub fn parse_open_filename_buffer(buf: &[u16]) -> Vec<PathBuf> {
 }
 
 pub fn pick_conf_files(hwnd: HWND) -> Vec<PathBuf> {
-    let filter: Vec<u16> = "WireGuard / AmneziaWG Configs (*.conf)\0*.conf\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title = to_wide("Select WireGuard or AmneziaWG Config(s)");
+    let filter: Vec<u16> =
+        "VPN Configs (*.conf;*.wg;*.ovpn;*.zip)\0*.conf;*.wg;*.ovpn;*.zip\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title = to_wide("Select WireGuard, OpenVPN, AmneziaWG, or ZIP Config(s)");
     let mut file_buf = vec![0u16; 16384];
 
     let mut ofn = OPENFILENAMEW {
@@ -462,18 +971,46 @@ pub fn open_url(hwnd: HWND, url: &str) {
     }
 }
 
+pub fn has_winget() -> bool {
+    Command::new("where.exe")
+        .arg("winget.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 pub fn launch_winget_install(package_id: &str) -> Result<(), String> {
-    if !matches!(package_id, "Cloudflare.Warp" | "WireGuard.WireGuard") {
+    if !matches!(
+        package_id,
+        "Cloudflare.Warp" | "WireGuard.WireGuard" | "OpenVPNTechnologies.OpenVPN"
+    ) {
         return Err(format!("Disallowed package id: {package_id}"));
     }
-    let cmd_str = format!(
-        "winget install -e --id {package_id} --accept-package-agreements --accept-source-agreements & echo. & echo Installation finished. You can close this window - LARP Setup updates automatically. & pause"
-    );
-    Command::new("cmd.exe")
-        .args(["/c", &cmd_str])
-        .spawn()
-        .map_err(|e| format!("Failed launching winget installer: {e}"))?;
-    Ok(())
+    if has_winget() {
+        let extra = match package_id {
+            "Cloudflare.Warp" => " --silent --override \"/qn /norestart\"",
+            _ => " --silent",
+        };
+        let cmd_str = format!(
+            "winget install -e --id {package_id} --accept-package-agreements --accept-source-agreements{extra} & echo. & echo Installation finished. You can close this window - LARP updates automatically. & pause"
+        );
+        Command::new("cmd.exe")
+            .args(["/c", &cmd_str])
+            .spawn()
+            .map_err(|e| format!("Failed launching winget installer: {e}"))?;
+        Ok(())
+    } else {
+        let fallback_url = match package_id {
+            "Cloudflare.Warp" => "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi",
+            "WireGuard.WireGuard" => "https://download.wireguard.com/windows-client/wireguard-installer.exe",
+            _ => "https://openvpn.net/community-downloads/",
+        };
+        open_url(HWND::default(), fallback_url);
+        Ok(())
+    }
 }
 
 pub fn can_control_warp_without_admin() -> bool {
@@ -495,6 +1032,16 @@ pub fn can_control_warp_without_admin() -> bool {
         };
         let _ = CloseServiceHandle(scm);
         ok
+    }
+}
+
+pub fn warp_backend_status() -> WarpBackendStatus {
+    if warp_cli_path().is_none() || query_state(SVC_CF_WARP) == SvcState::Missing {
+        WarpBackendStatus::NotInstalled
+    } else if can_control_warp_without_admin() {
+        WarpBackendStatus::Ready
+    } else {
+        WarpBackendStatus::Locked
     }
 }
 
@@ -563,6 +1110,38 @@ fn ensure_locked_programdata_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Copies the running exe into ACL-locked `C:\ProgramData\LARP\larp-svc.exe` so LOCALSYSTEM services never run from user-writable AppData.
+fn sync_locked_service_host_binary(_pd_dir: &Path) -> Result<PathBuf, String> {
+    let cur = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let dst = PathBuf::from(PROGRAMDATA_SVC_EXE);
+    if cur != dst {
+        let tmp = dst.with_extension("exe.tmp");
+        fs::copy(&cur, &tmp).map_err(|e| format!("Failed staging larp-svc.exe: {e}"))?;
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::copy(&cur, &dst).map_err(|e| format!("Failed updating larp-svc.exe: {e}"))?;
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    Ok(dst)
+}
+
+fn write_killswitch_state_from_pool(pool: &[VpnServer]) {
+    let mut endpoints: Vec<IpAddr> = Vec::new();
+    for s in pool {
+        for addr in resolve_endpoint_addrs(&s.endpoint_ip, s.endpoint_port) {
+            if !endpoints.contains(&addr.ip()) {
+                endpoints.push(addr.ip());
+            }
+        }
+    }
+    let rules = KillSwitchRules {
+        allow_warp: true,
+        endpoints,
+    };
+    let text = serialize_killswitch_state(&rules);
+    let _ = fs::write(killswitch_state_path(), text);
+}
+
 fn notify_running_tray_reload() {
     unsafe {
         let msg_name = to_wide("LARP_ReloadPool");
@@ -586,35 +1165,51 @@ fn append_setup_log(msg: &str) {
     }
 }
 
-fn collect_conf_files(inputs: &[String]) -> Vec<PathBuf> {
+fn is_supported_vpn_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("conf")
+                || ext.eq_ignore_ascii_case("wg")
+                || ext.eq_ignore_ascii_case("ovpn")
+        })
+}
+
+fn collect_conf_files(inputs: &[String]) -> Result<(Vec<PathBuf>, Vec<TempExtractDir>), String> {
     let mut files = Vec::new();
+    let mut guards = Vec::new();
     for raw in inputs {
         let p = PathBuf::from(raw);
         if p.is_file() {
-            files.push(p);
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            {
+                let (extracted, guard) = extract_zip_vpn_configs(&p)?;
+                files.extend(extracted);
+                guards.push(guard);
+            } else if is_supported_vpn_ext(&p) {
+                files.push(p);
+            }
         } else if p.is_dir() {
             if let Ok(rd) = fs::read_dir(&p) {
                 for entry in rd.flatten() {
                     let ep = entry.path();
-                    if ep.is_file()
-                        && ep
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("conf"))
-                    {
+                    if ep.is_file() && is_supported_vpn_ext(&ep) {
                         files.push(ep);
                     }
                 }
             }
         }
     }
-    files
+    Ok((files, guards))
 }
 
 fn service_name_for(engine: TunnelEngine, tunnel_name: &str) -> String {
     match engine {
         TunnelEngine::WireGuard => format!("WireGuardTunnel${tunnel_name}"),
         TunnelEngine::AmneziaWg => format!("AmneziaWGTunnel${tunnel_name}"),
+        TunnelEngine::OpenVpn => format!("LarpOvpnTunnel${tunnel_name}"),
     }
 }
 
@@ -628,6 +1223,9 @@ fn exe_for(engine: TunnelEngine) -> Result<PathBuf, String> {
             "AmneziaWG for Windows (C:\\Program Files\\AmneziaWG\\amneziawg.exe) is not installed"
                 .to_string()
         }),
+        TunnelEngine::OpenVpn => openvpn_exe_path().ok_or_else(|| {
+            "OpenVPN (C:\\Program Files\\OpenVPN\\bin\\openvpn.exe) is not installed".to_string()
+        }),
     }
 }
 
@@ -636,18 +1234,22 @@ pub fn run_import(
     user_sid: &str,
     pool_path: &Path,
     force_mtu_1280: bool,
+    ovpn_auth_source: Option<&Path>,
 ) -> Result<(), String> {
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
     }
-    let files = collect_conf_files(inputs);
+    let (files, _zip_guards) = collect_conf_files(inputs)?;
     if files.is_empty() {
-        return Err("No .conf files found to import".to_string());
+        return Err("No .conf, .wg, .ovpn, or .zip VPN files found to import".to_string());
     }
 
     let pd_dir = ensure_locked_programdata_dir()?;
     let mut pool = load_vpn_pool_from(pool_path);
     let mut imported_services: Vec<String> = Vec::new();
+    let ovpn_auth_text = ovpn_auth_source
+        .and_then(|p| fs::read_to_string(p).ok())
+        .filter(|s| !s.trim().is_empty());
 
     for path in files {
         let meta = fs::metadata(&path)
@@ -664,49 +1266,89 @@ pub fn run_import(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("tunnel");
-        let parsed = sanitize_wireguard_conf(&raw, stem, force_mtu_1280)?;
-        let exe = exe_for(parsed.engine)?;
+        let is_ovpn = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ovpn"));
 
-        let base_id = parsed.id.clone();
+        let base_id = make_safe_id(stem);
+        let preliminary_endpoint = if is_ovpn {
+            sanitize_openvpn_conf(&raw, stem, None)?.0.endpoint_host
+        } else {
+            sanitize_wireguard_conf(&raw, stem, force_mtu_1280)?.endpoint_host
+        };
+
         let mut id = base_id.clone();
         let mut suffix = 2u32;
         while let Some(existing) = pool.iter().find(|s| s.id == id) {
-            // Re-import updates same node in place only if label or endpoint matches a previous LARP import
-            let expected_svc = service_name_for(parsed.engine, &format!("larp_{id}"));
-            if existing.service_name == expected_svc
-                && (existing.endpoint_ip == parsed.endpoint_host || existing.label == parsed.label)
-            {
+            let expected_svc = service_name_for(existing.engine, &format!("larp_{id}"));
+            if existing.service_name == expected_svc && existing.endpoint_ip == preliminary_endpoint {
                 break;
             }
             id = format!("{}{}", base_id, suffix);
             suffix += 1;
         }
         let tunnel_name = format!("larp_{id}");
-        let service_name = service_name_for(parsed.engine, &tunnel_name);
-        let conf_dst = pd_dir.join(format!("{tunnel_name}.conf"));
-
-        if query_state(&service_name) != SvcState::Missing {
-            let _ = stop_service_and_wait(&service_name, Duration::from_secs(8));
-            let _ = run_hidden(&exe, &["/uninstalltunnelservice", &tunnel_name]);
+        if !is_valid_tunnel_name(&tunnel_name) {
+            return Err(format!("Generated tunnel id '{tunnel_name}' invalid"));
         }
 
-        fs::write(&conf_dst, &parsed.sanitized_text)
-            .map_err(|e| format!("Failed writing {}: {e}", conf_dst.display()))?;
+        let (parsed, service_name) = if is_ovpn {
+            let _ = exe_for(TunnelEngine::OpenVpn)?;
+            let svc_host = sync_locked_service_host_binary(&pd_dir)?;
+            let auth_dst = pd_dir.join(format!("{tunnel_name}.auth"));
+            let auth_arg = if let Some(ref creds) = ovpn_auth_text {
+                fs::write(&auth_dst, creds)
+                    .map_err(|e| format!("Failed writing OpenVPN auth file: {e}"))?;
+                Some(auth_dst.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            let (parsed, needs_auth) =
+                sanitize_openvpn_conf(&raw, stem, auth_arg.as_deref())?;
+            if needs_auth && auth_arg.is_none() {
+                return Err(format!(
+                    "{} requires an OpenVPN username & password (--ovpn-auth-file)",
+                    path.display()
+                ));
+            }
+            let svc_name = service_name_for(TunnelEngine::OpenVpn, &tunnel_name);
+            let ovpn_dst = pd_dir.join(format!("{tunnel_name}.ovpn"));
+            let _ = stop_service_and_wait(&svc_name, Duration::from_secs(8));
+            fs::write(&ovpn_dst, &parsed.sanitized_text)
+                .map_err(|e| format!("Failed writing {}: {e}", ovpn_dst.display()))?;
+            let bin_cmd = format!("\"{}\" --ovpn-service {tunnel_name}", svc_host.display());
+            create_or_update_demand_service(
+                &svc_name,
+                &format!("LARP OpenVPN Tunnel ({})", parsed.label),
+                &bin_cmd,
+                user_sid,
+            )?;
+            (parsed, svc_name)
+        } else {
+            let parsed = sanitize_wireguard_conf(&raw, stem, force_mtu_1280)?;
+            let exe = exe_for(parsed.engine)?;
+            let svc_name = service_name_for(parsed.engine, &tunnel_name);
+            let conf_dst = pd_dir.join(format!("{tunnel_name}.conf"));
+            if query_state(&svc_name) != SvcState::Missing {
+                let _ = stop_service_and_wait(&svc_name, Duration::from_secs(8));
+                let _ = run_hidden(&exe, &["/uninstalltunnelservice", &tunnel_name]);
+            }
+            fs::write(&conf_dst, &parsed.sanitized_text)
+                .map_err(|e| format!("Failed writing {}: {e}", conf_dst.display()))?;
+            let conf_str = conf_dst.to_string_lossy().into_owned();
+            run_hidden(&exe, &["/installtunnelservice", &conf_str])?;
+            let _ = run_hidden(Path::new("sc.exe"), &["config", &svc_name, "start=", "demand"]);
+            if let Err(e) = stop_service_and_wait(&svc_name, Duration::from_secs(12)) {
+                append_setup_log(&format!("Warning stopping newly imported {svc_name}: {e}"));
+            }
+            let base_sddl = get_service_sddl(&svc_name)?;
+            let new_sddl = grant_user_service_control_sddl(&base_sddl, user_sid)?;
+            set_service_sddl(&svc_name, &new_sddl)?;
+            (parsed, svc_name)
+        };
 
-        let conf_str = conf_dst.to_string_lossy().into_owned();
-        run_hidden(&exe, &["/installtunnelservice", &conf_str])?;
-        let _ = run_hidden(Path::new("sc.exe"), &["config", &service_name, "start=", "demand"]);
-        if let Err(e) = stop_service_and_wait(&service_name, Duration::from_secs(12)) {
-            append_setup_log(&format!(
-                "Warning stopping newly imported {service_name}: {e}"
-            ));
-        }
         imported_services.push(service_name.clone());
-
-        let base_sddl = get_service_sddl(&service_name)?;
-        let new_sddl = grant_user_service_control_sddl(&base_sddl, user_sid)?;
-        set_service_sddl(&service_name, &new_sddl)?;
-
         let entry = VpnServer {
             id: id.clone(),
             service_name: service_name.clone(),
@@ -714,6 +1356,8 @@ pub fn run_import(
             country: parsed.country,
             endpoint_ip: parsed.endpoint_host,
             engine: parsed.engine,
+            endpoint_port: parsed.endpoint_port,
+            proto_tcp: parsed.proto_tcp,
         };
         if let Some(slot) = pool.iter_mut().find(|s| s.id == id) {
             *slot = entry;
@@ -721,6 +1365,10 @@ pub fn run_import(
             pool.push(entry);
         }
         append_setup_log(&format!("Imported {id} ({service_name}) for {user_sid}"));
+    }
+
+    if let Some(src) = ovpn_auth_source {
+        let _ = fs::remove_file(src);
     }
 
     for svc in &imported_services {
@@ -731,6 +1379,7 @@ pub fn run_import(
         }
     }
 
+    write_killswitch_state_from_pool(&pool);
     save_vpn_pool_to(pool_path, &pool)?;
     notify_running_tray_reload();
     Ok(())
@@ -744,24 +1393,48 @@ pub fn run_remove(id: &str, pool_path: &Path) -> Result<(), String> {
     let srv = pool.remove(idx);
     if let Some((_, tunnel_name)) = srv.service_name.split_once('$') {
         let _ = stop_service_and_wait(&srv.service_name, Duration::from_secs(8));
-        if let Ok(exe) = exe_for(srv.engine) {
-            let _ = run_hidden(&exe, &["/uninstalltunnelservice", tunnel_name]);
+        match srv.engine {
+            TunnelEngine::OpenVpn => {
+                let _ = delete_service_if_exists(&srv.service_name);
+                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn")));
+                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.auth")));
+                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn.log")));
+            }
+            TunnelEngine::WireGuard | TunnelEngine::AmneziaWg => {
+                if let Ok(exe) = exe_for(srv.engine) {
+                    let _ = run_hidden(&exe, &["/uninstalltunnelservice", tunnel_name]);
+                }
+                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.conf")));
+            }
         }
-        let conf_file = PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.conf"));
-        let _ = fs::remove_file(conf_file);
     }
+    write_killswitch_state_from_pool(&pool);
     save_vpn_pool_to(pool_path, &pool)?;
     notify_running_tray_reload();
     append_setup_log(&format!("Removed tunnel {id}"));
     Ok(())
 }
 
-fn find_run_entries_for_warp(root: HKEY) -> Vec<(String, String)> {
-    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub fn run_rename(id: &str, new_label: &str, pool_path: &Path) -> Result<(), String> {
+    let clean = new_label.trim().replace('|', " ");
+    if clean.is_empty() {
+        return Err("Server label cannot be empty".to_string());
+    }
+    let mut pool = load_vpn_pool_from(pool_path);
+    let Some(srv) = pool.iter_mut().find(|s| s.id == id) else {
+        return Err(format!("Tunnel id '{id}' not found"));
+    };
+    srv.label = clean.chars().take(48).collect();
+    save_vpn_pool_to(pool_path, &pool)?;
+    notify_running_tray_reload();
+    Ok(())
+}
+
+fn scan_run_key_for_warp(root: HKEY, subkey: &str) -> Vec<(String, String)> {
     let mut matches = Vec::new();
     unsafe {
         let mut hkey = HKEY::default();
-        let sub = to_wide(RUN_SUBKEY);
+        let sub = to_wide(subkey);
         if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
             return matches;
         }
@@ -797,7 +1470,10 @@ fn find_run_entries_for_warp(root: HKEY) -> Vec<(String, String)> {
                     .to_string();
                 let low_n = name.to_ascii_lowercase();
                 let low_v = val.to_ascii_lowercase();
-                if low_n.contains("cloudflare warp") || low_v.contains("cloudflare warp.exe") {
+                if low_n.contains("cloudflarewarp")
+                    || low_n.contains("cloudflare warp")
+                    || low_v.contains("cloudflare warp.exe")
+                {
                     matches.push((name, val));
                 }
             }
@@ -808,17 +1484,25 @@ fn find_run_entries_for_warp(root: HKEY) -> Vec<(String, String)> {
 }
 
 fn disable_warp_gui_autostart_if_present(pd_dir: &Path) {
-    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const WOW_RUN_KEY: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+    const APPROVED_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
     let bak_path = pd_dir.join(WARP_GUI_RUN_BACKUP);
     let mut lines = Vec::new();
 
-    for (tag, root) in [("HKLM", HKEY_LOCAL_MACHINE), ("HKCU", HKEY_CURRENT_USER)] {
-        for (name, val) in find_run_entries_for_warp(root) {
+    for (tag, root, sub) in [
+        ("HKLM", HKEY_LOCAL_MACHINE, RUN_KEY),
+        ("HKLM_WOW", HKEY_LOCAL_MACHINE, WOW_RUN_KEY),
+        ("HKCU", HKEY_CURRENT_USER, RUN_KEY),
+    ] {
+        for (name, val) in scan_run_key_for_warp(root, sub) {
             lines.push(format!("{tag}\t{name}\t{val}"));
             unsafe {
                 let mut hkey = HKEY::default();
-                let sub = to_wide(RUN_SUBKEY);
-                if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_ok() {
+                let wsub = to_wide(sub);
+                if RegOpenKeyExW(root, PCWSTR(wsub.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_ok() {
                     let wname = to_wide(&name);
                     let _ = RegDeleteValueW(hkey, PCWSTR(wname.as_ptr()));
                     let _ = RegCloseKey(hkey);
@@ -828,13 +1512,42 @@ fn disable_warp_gui_autostart_if_present(pd_dir: &Path) {
         }
     }
 
+    // Belt-and-suspenders: also mark StartupApproved disabled in HKLM/HKCU so Task Manager / future MSI repairs respect it
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        unsafe {
+            let mut hkey = HKEY::default();
+            let wsub = to_wide(APPROVED_KEY);
+            if RegCreateKeyExW(
+                root,
+                PCWSTR(wsub.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+            .is_ok()
+            {
+                let disabled_val: [u8; 12] = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                for vname in ["CloudflareWARP", "Cloudflare WARP"] {
+                    let wn = to_wide(vname);
+                    let _ = RegSetValueExW(hkey, PCWSTR(wn.as_ptr()), 0, REG_BINARY, Some(&disabled_val));
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+
     if !lines.is_empty() && !bak_path.exists() {
         let _ = fs::write(&bak_path, lines.join("\n"));
     }
 }
 
 fn restore_warp_gui_autostart_if_backed_up() {
-    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const WOW_RUN_KEY: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
     let bak_path = PathBuf::from(PROGRAMDATA_DIR).join(WARP_GUI_RUN_BACKUP);
     let Ok(raw) = fs::read_to_string(&bak_path) else {
         return;
@@ -844,15 +1557,15 @@ fn restore_warp_gui_autostart_if_backed_up() {
         if parts.len() != 3 {
             continue;
         }
-        let root = if parts[0] == "HKLM" {
-            HKEY_LOCAL_MACHINE
-        } else {
-            HKEY_CURRENT_USER
+        let (root, sub) = match parts[0] {
+            "HKLM" => (HKEY_LOCAL_MACHINE, RUN_KEY),
+            "HKLM_WOW" => (HKEY_LOCAL_MACHINE, WOW_RUN_KEY),
+            _ => (HKEY_CURRENT_USER, RUN_KEY),
         };
         unsafe {
             let mut hkey = HKEY::default();
-            let sub = to_wide(RUN_SUBKEY);
-            if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_ok() {
+            let wsub = to_wide(sub);
+            if RegOpenKeyExW(root, PCWSTR(wsub.as_ptr()), 0, KEY_SET_VALUE, &mut hkey).is_ok() {
                 let wname = to_wide(parts[1]);
                 let wval = to_wide(parts[2]);
                 let bytes = std::slice::from_raw_parts(
@@ -885,12 +1598,61 @@ pub fn run_enable_warp(user_sid: &str) -> Result<(), String> {
     let new_sddl = grant_user_service_control_sddl(&current_sddl, user_sid)?;
     set_service_sddl(SVC_CF_WARP, &new_sddl)?;
     disable_warp_gui_autostart_if_present(&pd_dir);
-    // Close any Flutter GUI auto-launched by a fresh Cloudflare WARP installer and park daemon idle
+    // Kill Flutter tray & background auto-updater GUI if running, then park CloudflareWARP idle
     let _ = run_hidden(Path::new("taskkill.exe"), &["/F", "/IM", "Cloudflare WARP.exe"]);
     let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(10));
     append_setup_log(&format!("Enabled headless CloudflareWARP DACL for {user_sid}"));
     notify_running_tray_reload();
     Ok(())
+}
+
+/// Atomically installs Cloudflare WARP silently and tames GUI/autostart/DACL in one UAC step.
+pub fn run_install_warp(user_sid: &str) -> Result<(), String> {
+    if !is_valid_user_sid(user_sid) {
+        return Err(format!("Invalid user SID: {user_sid}"));
+    }
+    if query_state(SVC_CF_WARP) == SvcState::Missing {
+        let mut installed = false;
+        if has_winget() {
+            let res = run_hidden(
+                Path::new("winget.exe"),
+                &[
+                    "install",
+                    "-e",
+                    "--id",
+                    "Cloudflare.Warp",
+                    "--silent",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--override",
+                    "/qn /norestart",
+                ],
+            );
+            if res.is_ok() && query_state(SVC_CF_WARP) != SvcState::Missing {
+                installed = true;
+            }
+        }
+        if !installed {
+            let msi = std::env::temp_dir().join("larp_cf_warp.msi");
+            let msi_s = msi.to_string_lossy().into_owned();
+            let dl_script = format!(
+                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 Invoke-WebRequest -UseBasicParsing -Uri 'https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi' -OutFile '{}'",
+                msi_s.replace('\'', "''")
+            );
+            run_hidden(
+                Path::new("powershell.exe"),
+                &["-NoProfile", "-Command", &dl_script],
+            )?;
+            let msi_res = run_hidden(
+                Path::new("msiexec.exe"),
+                &["/i", &msi_s, "/qn", "/norestart"],
+            );
+            let _ = fs::remove_file(&msi);
+            msi_res?;
+        }
+    }
+    run_enable_warp(user_sid)
 }
 
 pub fn run_disable_warp() -> Result<(), String> {
@@ -905,18 +1667,54 @@ pub fn run_disable_warp() -> Result<(), String> {
     Ok(())
 }
 
+pub fn run_enable_killswitch(user_sid: &str, pool_path: &Path) -> Result<(), String> {
+    if !is_valid_user_sid(user_sid) {
+        return Err(format!("Invalid user SID: {user_sid}"));
+    }
+    let pd_dir = ensure_locked_programdata_dir()?;
+    let svc_host = sync_locked_service_host_binary(&pd_dir)?;
+    let pool = load_vpn_pool_from(pool_path);
+    write_killswitch_state_from_pool(&pool);
+    let bin_cmd = format!("\"{}\" --killswitch-service", svc_host.display());
+    create_or_update_demand_service(
+        SVC_KILLSWITCH,
+        "LARP Dynamic WFP Kill Switch",
+        &bin_cmd,
+        user_sid,
+    )?;
+    append_setup_log(&format!("Enabled LarpKillSwitch service DACL for {user_sid}"));
+    notify_running_tray_reload();
+    Ok(())
+}
+
+pub fn run_disable_killswitch() -> Result<(), String> {
+    delete_service_if_exists(SVC_KILLSWITCH)?;
+    let _ = fs::remove_file(killswitch_state_path());
+    append_setup_log("Removed LarpKillSwitch service");
+    notify_running_tray_reload();
+    Ok(())
+}
+
 pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
     let pool = load_vpn_pool_from(pool_path);
     for srv in &pool {
         if let Some((_, tunnel_name)) = srv.service_name.split_once('$') {
             if tunnel_name.starts_with("larp_") {
                 let _ = stop_service_and_wait(&srv.service_name, Duration::from_secs(8));
-                if let Ok(exe) = exe_for(srv.engine) {
-                    let _ = run_hidden(&exe, &["/uninstalltunnelservice", tunnel_name]);
+                match srv.engine {
+                    TunnelEngine::OpenVpn => {
+                        let _ = delete_service_if_exists(&srv.service_name);
+                    }
+                    TunnelEngine::WireGuard | TunnelEngine::AmneziaWg => {
+                        if let Ok(exe) = exe_for(srv.engine) {
+                            let _ = run_hidden(&exe, &["/uninstalltunnelservice", tunnel_name]);
+                        }
+                    }
                 }
             }
         }
     }
+    let _ = delete_service_if_exists(SVC_KILLSWITCH);
     if PathBuf::from(PROGRAMDATA_DIR).join(WARP_SDDL_BACKUP).exists() {
         let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(8));
         let _ = run_disable_warp();
@@ -926,8 +1724,197 @@ pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Processes setup CLI flags BEFORE single-instance mutex so CLI calls work while tray is open.
-pub fn try_handle_cli() -> Option<i32> {
+fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let wsub = to_wide(subkey);
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wsub.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("RegCreateKeyExW({subkey}) failed: {e}"))?;
+        let wname = value_name.map(to_wide);
+        let wval = to_wide(data);
+        let bytes = std::slice::from_raw_parts(
+            wval.as_ptr() as *const u8,
+            wval.len() * std::mem::size_of::<u16>(),
+        );
+        let name_ptr = wname
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+        let res = RegSetValueExW(hkey, name_ptr, 0, REG_SZ, Some(bytes))
+            .ok()
+            .map_err(|e| format!("RegSetValueExW({subkey}) failed: {e}"));
+        let _ = RegCloseKey(hkey);
+        res
+    }
+}
+
+fn set_hkcu_empty_reg_none(subkey: &str, value_name: &str) -> Result<(), String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let wsub = to_wide(subkey);
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wsub.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("RegCreateKeyExW({subkey}) failed: {e}"))?;
+        let wname = to_wide(value_name);
+        let res = RegSetValueExW(hkey, PCWSTR(wname.as_ptr()), 0, REG_BINARY, Some(&[]))
+            .ok()
+            .map_err(|e| format!("RegSetValueExW({subkey}) failed: {e}"));
+        let _ = RegCloseKey(hkey);
+        res
+    }
+}
+
+/// Registers per-user File Explorer handlers (HKCU, zero UAC): defaults `.ovpn`/`.wg` & adds "Import into LARP" / OpenWith for `.conf`.
+pub fn register_file_associations(claim_ovpn_wg: bool, claim_conf_default: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe_str = exe.to_string_lossy().into_owned();
+    let open_cmd = format!("\"{exe_str}\" \"%1\"");
+
+    set_hkcu_sz(r"Software\Classes\LARP.VpnProfile", None, "LARP VPN Configuration")?;
+    set_hkcu_sz(
+        r"Software\Classes\LARP.VpnProfile\DefaultIcon",
+        None,
+        &format!("\"{exe_str}\",0"),
+    )?;
+    set_hkcu_sz(
+        r"Software\Classes\LARP.VpnProfile\shell\open",
+        None,
+        "Import into LARP",
+    )?;
+    set_hkcu_sz(
+        r"Software\Classes\LARP.VpnProfile\shell\open\command",
+        None,
+        &open_cmd,
+    )?;
+
+    for ext in [".ovpn", ".wg"] {
+        if claim_ovpn_wg {
+            set_hkcu_sz(&format!(r"Software\Classes\{ext}"), None, "LARP.VpnProfile")?;
+        }
+        set_hkcu_empty_reg_none(
+            &format!(r"Software\Classes\{ext}\OpenWithProgids"),
+            "LARP.VpnProfile",
+        )?;
+    }
+
+    set_hkcu_empty_reg_none(
+        r"Software\Classes\.conf\OpenWithProgids",
+        "LARP.VpnProfile",
+    )?;
+    if claim_conf_default {
+        set_hkcu_sz(r"Software\Classes\.conf", None, "LARP.VpnProfile")?;
+    }
+    set_hkcu_sz(
+        r"Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP",
+        None,
+        "Import into LARP",
+    )?;
+    set_hkcu_sz(
+        r"Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP",
+        Some("Icon"),
+        &format!("\"{exe_str}\",0"),
+    )?;
+    set_hkcu_sz(
+        r"Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP\command",
+        None,
+        &open_cmd,
+    )?;
+
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+pub fn unregister_file_associations() {
+    unsafe {
+        for sub in [
+            r"Software\Classes\LARP.VpnProfile",
+            r"Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP",
+        ] {
+            let w = to_wide(sub);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
+        }
+        for ext in [".ovpn", ".wg", ".conf"] {
+            let ow = to_wide(&format!(r"Software\Classes\{ext}\OpenWithProgids"));
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(ow.as_ptr()), 0, KEY_SET_VALUE, &mut hkey)
+                .is_ok()
+            {
+                let wp = to_wide("LARP.VpnProfile");
+                let _ = RegDeleteValueW(hkey, PCWSTR(wp.as_ptr()));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
+pub fn are_file_associations_registered() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let wsub = to_wide(r"Software\Classes\LARP.VpnProfile\shell\open\command");
+        let ok = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(wsub.as_ptr()), 0, KEY_READ, &mut hkey)
+            .is_ok();
+        if ok {
+            let _ = RegCloseKey(hkey);
+        }
+        ok
+    }
+}
+
+fn forward_paths_to_running_larp(paths: &[PathBuf]) -> bool {
+    let payload = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wide = to_wide(&payload);
+    unsafe {
+        let class_name = to_wide("LarpTrayWindowClass");
+        let Ok(existing) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        if existing.0.is_null() {
+            return false;
+        }
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_STAGED_FILES_MAGIC,
+            cbData: (wide.len() * std::mem::size_of::<u16>()) as u32,
+            lpData: wide.as_ptr() as *mut core::ffi::c_void,
+        };
+        let _ = SendMessageW(
+            existing,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+        );
+        true
+    }
+}
+
+/// Processes CLI & Explorer-open arguments BEFORE single-instance mutex so services/imports/handoffs work anytime.
+pub fn try_handle_cli() -> Option<CliStartupAction> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         return None;
@@ -935,35 +1922,55 @@ pub fn try_handle_cli() -> Option<i32> {
 
     let mut import_paths: Vec<String> = Vec::new();
     let mut remove_id: Option<String> = None;
+    let mut rename_pair: Option<(String, String)> = None;
     let mut enable_warp = false;
+    let mut install_warp = false;
     let mut disable_warp = false;
+    let mut enable_killswitch = false;
+    let mut disable_killswitch = false;
     let mut uninstall = false;
     let mut force_mtu = false;
     let mut show_wizard = false;
     let mut show_flyout = false;
+    let mut ovpn_service: Option<String> = None;
+    let mut killswitch_service = false;
+    let mut ovpn_auth_file: Option<PathBuf> = None;
     let mut user_sid: Option<String> = None;
     let mut pool_path: Option<PathBuf> = None;
+    let mut open_files: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--ovpn-service" => {
+                if let Some(name) = args.get(i + 1) {
+                    ovpn_service = Some(name.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--killswitch-service" => killswitch_service = true,
             "--version" | "-V" => {
                 println!("larp {APP_VERSION}");
-                return Some(0);
+                return Some(CliStartupAction::Exit(0));
             }
             "--help" | "-h" => {
                 println!(
                     "LARP {APP_VERSION} — Lightweight Adaptive Routing Panel\n\
-                     Usage:\n  larp.exe                          Start tray app\n  \
-                     larp.exe --wizard                 Open First-Run Setup Wizard\n  \
-                     larp.exe --import <path>...       Import WireGuard/AmneziaWG .conf file(s)\n  \
-                     larp.exe --remove <id>            Remove an imported tunnel\n  \
-                     larp.exe --enable-warp            Grant non-admin control of CloudflareWARP\n  \
-                     larp.exe --disable-warp           Restore CloudflareWARP permissions\n  \
-                     larp.exe --uninstall              Remove LARP-managed services & autostart\n\
-                     Options:\n  --user-sid <SID>  --pool-path <file>  --mtu-1280"
+                     Usage:\n  larp.exe                              Start tray app\n  \
+                     larp.exe <profile.ovpn|.conf|.zip>    Open & stage VPN file(s)\n  \
+                     larp.exe --wizard                     Open LARP Manager\n  \
+                     larp.exe --import <path>...           Import .conf/.wg/.ovpn/.zip\n  \
+                     larp.exe --remove <id>                Remove an imported tunnel\n  \
+                     larp.exe --install-warp               Install & tame Cloudflare WARP\n  \
+                     larp.exe --enable-warp                Grant non-admin control of CloudflareWARP\n  \
+                     larp.exe --disable-warp               Restore CloudflareWARP permissions\n  \
+                     larp.exe --enable-killswitch          Provision dynamic WFP kill switch service\n  \
+                     larp.exe --disable-killswitch         Remove WFP kill switch service\n  \
+                     larp.exe --uninstall                  Remove LARP-managed services & autostart\n\
+                     Options:\n  --user-sid <SID>  --pool-path <file>  --mtu-1280  --ovpn-auth-file <file>"
                 );
-                return Some(0);
+                return Some(CliStartupAction::Exit(0));
             }
             "--wizard" => show_wizard = true,
             "--flyout" => show_flyout = true,
@@ -978,6 +1985,20 @@ pub fn try_handle_cli() -> Option<i32> {
             "--remove" => {
                 if let Some(v) = args.get(i + 1) {
                     remove_id = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--rename" => {
+                if let (Some(id), Some(lbl)) = (args.get(i + 1), args.get(i + 2)) {
+                    rename_pair = Some((id.clone(), lbl.clone()));
+                    i += 3;
+                    continue;
+                }
+            }
+            "--ovpn-auth-file" => {
+                if let Some(v) = args.get(i + 1) {
+                    ovpn_auth_file = Some(PathBuf::from(v));
                     i += 2;
                     continue;
                 }
@@ -998,17 +2019,73 @@ pub fn try_handle_cli() -> Option<i32> {
             }
             "--mtu-1280" => force_mtu = true,
             "--enable-warp" => enable_warp = true,
+            "--install-warp" => install_warp = true,
             "--disable-warp" => disable_warp = true,
+            "--enable-killswitch" => enable_killswitch = true,
+            "--disable-killswitch" => disable_killswitch = true,
             "--uninstall" => uninstall = true,
+            arg if !arg.starts_with("--") => {
+                let p = PathBuf::from(arg);
+                if p.is_file() {
+                    open_files.push(p);
+                }
+            }
             _ => {}
         }
         i += 1;
     }
 
-    if (show_wizard || show_flyout)
+    if let Some(ref tunnel_name) = ovpn_service {
+        return Some(CliStartupAction::Exit(run_ovpn_service(tunnel_name)));
+    }
+    if killswitch_service {
+        return Some(CliStartupAction::Exit(run_killswitch_service()));
+    }
+
+    if !open_files.is_empty()
         && import_paths.is_empty()
+        && !install_warp
         && !enable_warp
         && !disable_warp
+        && !enable_killswitch
+        && !disable_killswitch
+        && !uninstall
+        && remove_id.is_none()
+    {
+        let mut valid_files = Vec::new();
+        for p in &open_files {
+            if is_valid_vpn_profile_file(p).unwrap_or(false) {
+                valid_files.push(p.clone());
+            }
+        }
+        if valid_files.is_empty() {
+            unsafe {
+                let title = to_wide("LARP — Not a VPN Profile");
+                let msg = to_wide(
+                    "The selected file does not appear to be a WireGuard, AmneziaWG, or OpenVPN profile.",
+                );
+                let _ = MessageBoxW(
+                    HWND::default(),
+                    PCWSTR(msg.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
+            return Some(CliStartupAction::Exit(0));
+        }
+        if forward_paths_to_running_larp(&valid_files) {
+            return Some(CliStartupAction::Exit(0));
+        }
+        return Some(CliStartupAction::OpenManagerWithFiles(valid_files));
+    }
+
+    if (show_wizard || show_flyout)
+        && import_paths.is_empty()
+        && !install_warp
+        && !enable_warp
+        && !disable_warp
+        && !enable_killswitch
+        && !disable_killswitch
         && !uninstall
         && remove_id.is_none()
     {
@@ -1025,7 +2102,7 @@ pub fn try_handle_cli() -> Option<i32> {
                     if msg != 0 {
                         let _ = PostMessageW(existing, msg, WPARAM(0), LPARAM(0));
                     }
-                    return Some(0);
+                    return Some(CliStartupAction::Exit(0));
                 }
             }
         }
@@ -1038,23 +2115,42 @@ pub fn try_handle_cli() -> Option<i32> {
     });
     let resolved_sid = user_sid.or_else(|| current_user_sid().ok());
 
-    let res: Result<(), String> = if !import_paths.is_empty() || enable_warp {
+    let res: Result<(), String> = if !import_paths.is_empty()
+        || enable_warp
+        || install_warp
+        || enable_killswitch
+    {
         let Some(ref sid) = resolved_sid else {
             append_setup_log("CLI setup error: Missing --user-sid and could not detect caller SID");
-            return Some(1);
+            return Some(CliStartupAction::Exit(1));
         };
         let mut combined = Ok(());
-        if enable_warp {
+        if install_warp {
+            combined = run_install_warp(sid);
+        } else if enable_warp {
             combined = run_enable_warp(sid);
         }
         if combined.is_ok() && !import_paths.is_empty() {
-            combined = run_import(&import_paths, sid, &resolved_pool, force_mtu);
+            combined = run_import(
+                &import_paths,
+                sid,
+                &resolved_pool,
+                force_mtu,
+                ovpn_auth_file.as_deref(),
+            );
+        }
+        if combined.is_ok() && enable_killswitch {
+            combined = run_enable_killswitch(sid, &resolved_pool);
         }
         combined
     } else if let Some(ref id) = remove_id {
         run_remove(id, &resolved_pool)
+    } else if let Some((ref id, ref lbl)) = rename_pair {
+        run_rename(id, lbl, &resolved_pool)
     } else if disable_warp {
         run_disable_warp()
+    } else if disable_killswitch {
+        run_disable_killswitch()
     } else if uninstall {
         run_uninstall(&resolved_pool)
     } else {
@@ -1062,11 +2158,11 @@ pub fn try_handle_cli() -> Option<i32> {
     };
 
     match res {
-        Ok(()) => Some(0),
+        Ok(()) => Some(CliStartupAction::Exit(0)),
         Err(e) => {
             append_setup_log(&format!("CLI setup error: {e}"));
             eprintln!("LARP setup error: {e}");
-            Some(1)
+            Some(CliStartupAction::Exit(1))
         }
     }
 }
@@ -1087,7 +2183,17 @@ mod tests {
     }
 
     #[test]
-    fn parses_official_proton_vpn_conf_label_without_metadata_noise() {
+    fn infers_real_iso_countries_never_wg_or_ov() {
+        assert_eq!(infer_country_code("WG-US-01"), "US");
+        assert_eq!(infer_country_code("Singapore server"), "SG");
+        assert_eq!(infer_country_code("tokyo-free-12.protonvpn"), "JP");
+        assert_eq!(infer_country_code("OVPN-node-9"), "VPN");
+        assert_eq!(make_safe_id("ProtonVPN-SG-FREE-11"), "sgfree11");
+        assert_eq!(make_safe_id("ProtonVPN-SG-FREE-21"), "sgfree21");
+    }
+
+    #[test]
+    fn parses_official_proton_vpn_conf_label_and_strips_saveconfig_comments() {
         let conf = "[Interface]\n\
                     # Key for MyLaptop\n\
                     # Bouncing = 4\n\
@@ -1095,6 +2201,7 @@ mod tests {
                     # Moderate NAT = off\n\
                     # NAT-PMP (Port Forwarding) = off\n\
                     # VPN Accelerator = on\n\
+                    SaveConfig = true\n\
                     PrivateKey = AAAA=\n\
                     Address = 10.2.0.2/32\n\
                     DNS = 10.2.0.1\n\n\
@@ -1102,21 +2209,25 @@ mod tests {
                     # SG-FREE#21\n\
                     PublicKey = BBBB=\n\
                     AllowedIPs = 0.0.0.0/0\n\
-                    Endpoint = 198.51.100.75:51820\n";
+                    Endpoint = 198.51.100.75:51820 # official port\n";
         let p = sanitize_wireguard_conf(conf, "wg-SG-FREE-21", true).expect("valid proton conf");
         assert_eq!(p.label, "SG-FREE#21");
         assert_eq!(p.country, "SG");
+        assert_eq!(p.endpoint_host, "198.51.100.75");
+        assert_eq!(p.endpoint_port, 51820);
         assert!(p.sanitized_text.contains("MTU = 1280"));
+        assert!(!p.sanitized_text.contains("SaveConfig"));
+        assert!(!p.sanitized_text.contains("# official port"));
     }
 
     #[test]
     fn sanitizes_valid_wireguard_and_injects_mtu() {
         let conf = "# Proton SG-FREE#11\n\
                     [Interface]\nPrivateKey = AAAA=\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n\
-                    [Peer]\nPublicKey = BBBB=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 149.50.211.154:51820\n";
+                    [Peer]\nPublicKey = BBBB=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 198.51.100.10:51820\n";
         let p = sanitize_wireguard_conf(conf, "sg-free-11", true).expect("valid conf");
         assert_eq!(p.engine, TunnelEngine::WireGuard);
-        assert_eq!(p.endpoint_host, "149.50.211.154");
+        assert_eq!(p.endpoint_host, "198.51.100.10");
         assert_eq!(p.country, "SG");
         assert!(p.sanitized_text.contains("MTU = 1280"));
     }
@@ -1128,6 +2239,7 @@ mod tests {
         let p = sanitize_wireguard_conf(conf, "de_awg", false).expect("valid awg");
         assert_eq!(p.engine, TunnelEngine::AmneziaWg);
         assert_eq!(p.endpoint_host, "2001:db8::1");
+        assert_eq!(p.endpoint_port, 51820);
         assert!(!p.sanitized_text.contains("MTU = 1280"));
     }
 
@@ -1141,6 +2253,46 @@ mod tests {
             let err = sanitize_wireguard_conf(&conf, "evil", false).unwrap_err();
             assert!(err.contains("Security check blocked"), "unexpected err: {err}");
         }
+    }
+
+    #[test]
+    fn sanitizes_openvpn_conf_with_inline_certs_and_auth() {
+        let ovpn = "client\n\
+                    dev tun\n\
+                    proto udp\n\
+                    remote 203.0.113.20 1194\n\
+                    auth-user-pass\n\
+                    <ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n";
+        assert!(ovpn_needs_auth(ovpn));
+        let (parsed, needs_auth) = sanitize_openvpn_conf(
+            ovpn,
+            "jp-free-12.protonvpn.udp",
+            Some(r"C:\ProgramData\LARP\larp_jpfree12.auth"),
+        )
+        .expect("valid ovpn");
+        assert!(needs_auth);
+        assert_eq!(parsed.engine, TunnelEngine::OpenVpn);
+        assert_eq!(parsed.country, "JP");
+        assert_eq!(parsed.endpoint_host, "203.0.113.20");
+        assert_eq!(parsed.endpoint_port, 1194);
+        assert!(!parsed.proto_tcp);
+        assert!(parsed.sanitized_text.contains("block-outside-dns"));
+        assert!(parsed
+            .sanitized_text
+            .contains(r#"auth-user-pass "C:\\ProgramData\\LARP\\larp_jpfree12.auth""#));
+    }
+
+    #[test]
+    fn blocks_dangerous_ovpn_directives_and_zip_slip() {
+        let evil = "client\nremote 1.2.3.4 443 tcp\nscript-security 2\nup calc.exe\n";
+        let err = sanitize_openvpn_conf(evil, "bad", None).unwrap_err();
+        assert!(err.contains("Security check blocked"));
+
+        assert!(is_safe_zip_entry_name("sg-free-11.conf"));
+        assert!(is_safe_zip_entry_name("proton/jp.ovpn"));
+        assert!(!is_safe_zip_entry_name("../../Windows/evil.conf"));
+        assert!(!is_safe_zip_entry_name("C:\\evil.conf"));
+        assert!(!is_safe_zip_entry_name("readme.txt"));
     }
 
     #[test]

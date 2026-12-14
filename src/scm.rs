@@ -18,15 +18,19 @@ use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
 const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW,
-    QueryServiceObjectSecurity, QueryServiceStatus, SetServiceObjectSecurity, StartServiceW,
-    SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_NOTIFY_2W,
-    SERVICE_NOTIFY_RUNNING, SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_NOTIFY_STOPPED,
-    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
-    SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW, QueryServiceObjectSecurity,
+    QueryServiceStatus, SetServiceObjectSecurity, StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP,
+    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_RUNNING,
+    SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_NOTIFY_STOPPED, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{SleepEx, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+pub const SVC_STATE_DELETED: u32 = 0xFFFF_FFFE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SvcState {
@@ -310,13 +314,119 @@ unsafe extern "system" fn scm_notify_callback(param: *const core::ffi::c_void) {
     }
 }
 
+/// Creates or updates a Win32 demand-start service pointing to `bin_path` and grants `user_sid` start/stop DACL.
+pub fn create_or_update_demand_service(
+    service_name: &str,
+    display_name: &str,
+    bin_path: &str,
+    user_sid: &str,
+) -> Result<(), String> {
+    unsafe {
+        let scm = ScHandle(
+            OpenSCManagerW(
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+            )
+            .map_err(|e| format!("OpenSCManager(CREATE_SERVICE) failed: {e}"))?,
+        );
+        let w_name = to_wide(service_name);
+        let w_disp = to_wide(display_name);
+        let w_bin = to_wide(bin_path);
+
+        let svc_res = CreateServiceW(
+            scm.0,
+            PCWSTR(w_name.as_ptr()),
+            PCWSTR(w_disp.as_ptr()),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR(w_bin.as_ptr()),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        );
+
+        let _svc = match svc_res {
+            Ok(h) => ScHandle(h),
+            Err(e) => {
+                // ERROR_SERVICE_EXISTS = 0x80070431
+                if e.code().0 as u32 == 0x80070431 {
+                    let existing = ScHandle(
+                        OpenServiceW(
+                            scm.0,
+                            PCWSTR(w_name.as_ptr()),
+                            SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS,
+                        )
+                        .map_err(|e2| format_win32_err("OpenService(CHANGE_CONFIG)", service_name, &e2))?,
+                    );
+                    ChangeServiceConfigW(
+                        existing.0,
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_DEMAND_START,
+                        SERVICE_ERROR_NORMAL,
+                        PCWSTR(w_bin.as_ptr()),
+                        PCWSTR::null(),
+                        None,
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        PCWSTR(w_disp.as_ptr()),
+                    )
+                    .map_err(|e2| format_win32_err("ChangeServiceConfigW", service_name, &e2))?;
+                    existing
+                } else {
+                    return Err(format_win32_err("CreateServiceW", service_name, &e));
+                }
+            }
+        };
+    }
+
+    let base_sddl = get_service_sddl(service_name)?;
+    let new_sddl = grant_user_service_control_sddl(&base_sddl, user_sid)?;
+    set_service_sddl(service_name, &new_sddl)
+}
+
+/// Stops and deletes a Windows service if it exists.
+pub fn delete_service_if_exists(service_name: &str) -> Result<(), String> {
+    if query_state(service_name) == SvcState::Missing {
+        return Ok(());
+    }
+    let _ = stop_service_and_wait(service_name, Duration::from_secs(10));
+    unsafe {
+        let scm = ScHandle(
+            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map_err(|e| format!("OpenSCManager failed: {e}"))?,
+        );
+        let w_name = to_wide(service_name);
+        const DELETE_ACCESS: u32 = 0x0001_0000;
+        let Ok(svc_raw) = OpenServiceW(scm.0, PCWSTR(w_name.as_ptr()), DELETE_ACCESS) else {
+            return Ok(());
+        };
+        let svc = ScHandle(svc_raw);
+        let res = DeleteService(svc.0)
+            .map_err(|e| format_win32_err("DeleteService", service_name, &e));
+        // Ignore ERROR_SERVICE_MARKED_FOR_DELETE (0x80070430)
+        match res {
+            Ok(()) => Ok(()),
+            Err(msg) if msg.contains("0x80070430") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Spawns a spin-loop-free, 0%-CPU watcher thread using NotifyServiceStatusChangeW.
+/// Exits cleanly and emits `SVC_STATE_DELETED` if the watched service is uninstalled.
 pub fn spawn_service_watcher(
     service_name: impl Into<String>,
     hwnd_raw: isize,
     msg_id: u32,
     tag: usize,
     shutdown: Arc<AtomicBool>,
+    active_flag: Option<Arc<AtomicBool>>,
 ) {
     let service_name = service_name.into();
     std::thread::spawn(move || unsafe {
@@ -335,7 +445,15 @@ pub fn spawn_service_watcher(
             let _scm = ScHandle(scm_raw);
             let wide = to_wide(&service_name);
             let Ok(svc_raw) = OpenServiceW(scm_raw, PCWSTR(wide.as_ptr()), SERVICE_QUERY_STATUS) else {
-                for _ in 0..60 {
+                if query_state(&service_name) == SvcState::Missing {
+                    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    let _ = PostMessageW(hwnd, msg_id, WPARAM(tag), LPARAM(SVC_STATE_DELETED as isize));
+                    if let Some(ref fl) = active_flag {
+                        fl.store(false, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                for _ in 0..30 {
                     if shutdown.load(Ordering::Relaxed) {
                         return;
                     }
@@ -348,6 +466,19 @@ pub fn spawn_service_watcher(
             while !shutdown.load(Ordering::Relaxed) {
                 let mut status = SERVICE_STATUS::default();
                 if QueryServiceStatus(svc_raw, &mut status).is_err() {
+                    if query_state(&service_name) == SvcState::Missing {
+                        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        let _ = PostMessageW(
+                            hwnd,
+                            msg_id,
+                            WPARAM(tag),
+                            LPARAM(SVC_STATE_DELETED as isize),
+                        );
+                        if let Some(ref fl) = active_flag {
+                            fl.store(false, Ordering::SeqCst);
+                        }
+                        return;
+                    }
                     std::thread::sleep(Duration::from_secs(2));
                     break;
                 }
@@ -369,11 +500,27 @@ pub fn spawn_service_watcher(
 
                 let rc = NotifyServiceStatusChangeW(svc_raw, mask, &mut notify);
                 if rc != 0 {
+                    if query_state(&service_name) == SvcState::Missing {
+                        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        let _ = PostMessageW(
+                            hwnd,
+                            msg_id,
+                            WPARAM(tag),
+                            LPARAM(SVC_STATE_DELETED as isize),
+                        );
+                        if let Some(ref fl) = active_flag {
+                            fl.store(false, Ordering::SeqCst);
+                        }
+                        return;
+                    }
                     std::thread::sleep(Duration::from_secs(2));
                     break;
                 }
                 SleepEx(INFINITE, true);
             }
+        }
+        if let Some(ref fl) = active_flag {
+            fl.store(false, Ordering::SeqCst);
         }
     });
 }

@@ -1,6 +1,6 @@
 use crate::config::{
-    amneziawg_exe_path, config_path, log_path, to_wide, warp_cli_path, wireguard_exe_path,
-    AppConfig, Mode, APP_VERSION, SVC_CF_WARP,
+    amneziawg_exe_path, config_path, log_path, openvpn_exe_path, to_wide, warp_cli_path,
+    wireguard_exe_path, AppConfig, Mode, APP_VERSION, SVC_CF_WARP, SVC_KILLSWITCH,
 };
 use crate::pool::VpnServer;
 use crate::scm::{query_state, SvcState};
@@ -174,8 +174,10 @@ pub fn build_diagnostics_report(
 
     let win_build = read_windows_build_string();
     let cf_svc = query_state(SVC_CF_WARP);
+    let ks_svc = query_state(SVC_KILLSWITCH);
     let wg_ok = wireguard_exe_path().is_some();
     let awg_ok = amneziawg_exe_path().is_some();
+    let ovpn_ok = openvpn_exe_path().is_some();
     let warp_cli_ok = warp_cli_path().is_some();
 
     let mut report = String::new();
@@ -188,7 +190,7 @@ pub fn build_diagnostics_report(
     ));
     report.push_str(&format!("Status Line  : {status_line}\n"));
     report.push_str(&format!(
-        "Backends     : CloudflareWARP={cf_svc:?}, warp-cli={warp_cli_ok}, wireguard={wg_ok}, amneziawg={awg_ok}\n"
+        "Backends     : CloudflareWARP={cf_svc:?}, warp-cli={warp_cli_ok}, wireguard={wg_ok}, openvpn={ovpn_ok}, amneziawg={awg_ok}, killswitch={ks_svc:?}\n"
     ));
 
     report.push_str("\n--- Pool Summary (endpoints omitted) ---\n");
@@ -240,14 +242,14 @@ mod tests {
     #[test]
     fn redacts_ipv4_ipv6_and_ssids_preserving_timestamps_and_versions() {
         let sample = "[2026-12-12 17:27:02] LARP v1.1.0 started\n\
-                      Verified Vpn (sg1): ip=149.50.211.156 loc=SG\n\
+                      Verified Vpn (sg1): ip=198.51.100.11 loc=SG\n\
                       Verified Warp: ip=2a09:bac5:3ad9::26 colo=BOM\n\
                       Joined Wi-Fi MyHomeNet_5G on 127.0.0.1\n";
         let red = redact_sensitive(sample, &["MyHomeNet_5G".to_string()]);
         assert!(red.contains("[2026-12-12 17:27:02]"));
         assert!(red.contains("v1.1.0"));
         assert!(red.contains("127.0.0.1"));
-        assert!(!red.contains("149.50.211.156"));
+        assert!(!red.contains("198.51.100.11"));
         assert!(!red.contains("2a09:bac5:3ad9::26"));
         assert!(!red.contains("MyHomeNet_5G"));
         assert!(red.contains("<REDACTED_IP>"));

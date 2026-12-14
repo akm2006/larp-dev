@@ -1,6 +1,7 @@
 use crate::config::{
-    amneziawg_exe_path, is_autostart_enabled, is_system_apps_light_theme, log_line, set_autostart,
-    to_wide, warp_cli_path, wireguard_exe_path, AppConfig, ThemeMode, APP_VERSION, SVC_CF_WARP,
+    amneziawg_exe_path, is_autostart_enabled, is_system_apps_light_theme, log_line,
+    openvpn_exe_path, set_autostart, to_wide, warp_cli_path, wireguard_exe_path, AppConfig, Mode,
+    StartupMode, ThemeMode, WarpBackendStatus, APP_VERSION, SVC_CF_WARP, SVC_KILLSWITCH,
 };
 use crate::fluent::{
     apply_fluent_dwm_chrome, draw_brand_chameleon, draw_chameleon_mark, draw_fluent_button,
@@ -8,50 +9,60 @@ use crate::fluent::{
     pt, pt_in_rect, s, ButtonKind, DibCanvas, GlyphKind,
 };
 use crate::icons::IconState;
-use crate::pool::{load_vpn_pool, vpn_pool_path};
+use crate::pool::{load_vpn_pool, probe_pool, vpn_pool_path, VpnServer};
 use crate::scm::{query_state, SvcState};
 use crate::setup::{
-    can_control_warp_without_admin, current_user_sid, launch_elevated_self, launch_winget_install,
-    open_url, pick_conf_files, quote_win_arg,
+    are_file_associations_registered, can_control_warp_without_admin, current_user_sid,
+    launch_elevated_self, launch_winget_install, open_url, pick_conf_files, quote_win_arg,
+    register_file_associations, staged_files_engine_requirements, staged_files_need_ovpn_auth,
+    unregister_file_associations, warp_backend_status,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, DeleteObject, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+    EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HMENU, HWND_TOP, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, IDC_HAND, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_SHOWWINDOW, SW_SHOWNORMAL,
-    WM_ACTIVATE, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
-    WM_SETICON, WM_TIMER, WINDOW_EX_STYLE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, KillTimer, LoadCursorW, LoadIconW,
+    PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, HWND_TOP, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_SHOWWINDOW,
+    SW_SHOWNORMAL, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_TIMER, WINDOW_EX_STYLE,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_WIZ_REFRESH: u32 = WM_APP + 52;
+const WM_STAGE_MORE_FILES: u32 = WM_APP + 53;
 
-const WIZ_W_DIP: i32 = 704;
-const WIZ_H_DIP: i32 = 496;
-const RAIL_W_DIP: i32 = 186;
+const WIZ_W_DIP: i32 = 736;
+const WIZ_H_DIP: i32 = 528;
+const RAIL_W_DIP: i32 = 184;
 const ID_TIMER_WIZ_REFRESH: usize = 101;
 const ID_TIMER_STEP_HINT: usize = 102;
+const SRV_PAGE_SIZE: usize = 3;
 
 static WIZARD_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_STAGE_FILES: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WizardStep {
     Engines,
     Configure,
+    Rules,
     Ready,
 }
 
@@ -60,18 +71,35 @@ enum HitId {
     Step1,
     Step2,
     Step3,
+    Step4,
     InstallWarp,
+    UnlockWarp,
     InstallWg,
+    InstallOvpn,
     DownloadAwg,
-    ToggleWarpHeadless,
     DropBrowseConfs,
     ClearConfs,
     LinkProton,
     LinkMullvad,
     LinkIvpn,
     ToggleMtu1280,
+    SrvPrevPage,
+    SrvNextPage,
+    SrvTest(usize),
+    SrvRemove(usize),
     ToggleAutostart,
+    CycleStartupMode,
     ToggleWifiProtect,
+    CycleWifiTarget,
+    ToggleHotkey,
+    ToggleFileAssoc,
+    ToggleKillSwitch,
+    SsidPrevPage,
+    SsidNextPage,
+    SsidRemove(usize),
+    BtnCopyDiag,
+    BtnOpenLog,
+    BtnUninstallSvcs,
     BtnSkip,
     BtnRefresh,
     BtnBack,
@@ -82,30 +110,48 @@ enum HitId {
 pub struct WizardState {
     pub step: WizardStep,
     pub dark: bool,
+    pub warp_status: WarpBackendStatus,
     pub warp_installed: bool,
     pub warp_service_present: bool,
     pub warp_unlocked: bool,
     pub wg_installed: bool,
+    pub ovpn_installed: bool,
     pub awg_installed: bool,
+    pub killswitch_installed: bool,
+    pub file_assoc_enabled: bool,
+    pub pool: Vec<VpnServer>,
     pub existing_pool_count: usize,
+    pub pool_rtts: HashMap<String, Option<u32>>,
+    pub srv_page: usize,
+    pub ssid_page: usize,
     pub opt_enable_headless_warp: bool,
     pub opt_mtu_1280: bool,
     pub opt_autostart: bool,
     pub opt_wifi_autoprotect: bool,
+    pub opt_wifi_target: Mode,
+    pub opt_startup_mode: StartupMode,
+    pub opt_hotkey: bool,
+    pub opt_kill_switch: bool,
+    pub trusted_ssids: Vec<String>,
     pub staged_confs: Vec<PathBuf>,
     pub installing_warp: bool,
     pub installing_wg: bool,
+    pub installing_ovpn: bool,
     pub status_banner: Option<(String, bool)>,
 }
 
 impl WizardState {
     pub fn scan_system(cfg: &AppConfig) -> Self {
+        let warp_status = warp_backend_status();
         let warp_installed = warp_cli_path().is_some();
         let warp_service_present = query_state(SVC_CF_WARP) != SvcState::Missing;
         let warp_unlocked = can_control_warp_without_admin();
         let wg_installed = wireguard_exe_path().is_some();
+        let ovpn_installed = openvpn_exe_path().is_some();
         let awg_installed = amneziawg_exe_path().is_some();
-        let existing_pool_count = load_vpn_pool().len();
+        let killswitch_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
+        let pool = load_vpn_pool();
+        let existing_pool_count = pool.len();
         let dark = match cfg.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
@@ -115,19 +161,33 @@ impl WizardState {
         Self {
             step: WizardStep::Engines,
             dark,
+            warp_status,
             warp_installed,
             warp_service_present,
             warp_unlocked,
             wg_installed,
+            ovpn_installed,
             awg_installed,
+            killswitch_installed,
+            file_assoc_enabled: are_file_associations_registered(),
+            pool,
             existing_pool_count,
+            pool_rtts: HashMap::new(),
+            srv_page: 0,
+            ssid_page: 0,
             opt_enable_headless_warp: warp_service_present && !warp_unlocked,
             opt_mtu_1280: true,
             opt_autostart: is_autostart_enabled(),
             opt_wifi_autoprotect: cfg.wifi_autoprotect,
+            opt_wifi_target: cfg.wifi_protect_mode,
+            opt_startup_mode: cfg.startup_mode,
+            opt_hotkey: cfg.hotkey_enabled,
+            opt_kill_switch: cfg.kill_switch,
+            trusted_ssids: cfg.trusted_ssids.clone(),
             staged_confs: Vec::new(),
             installing_warp: false,
             installing_wg: false,
+            installing_ovpn: false,
             status_banner: None,
         }
     }
@@ -135,47 +195,62 @@ impl WizardState {
     pub fn sync_install_progress_banner(&mut self) {
         let warp_ready = self.warp_installed || self.warp_service_present;
         let wg_ready = self.wg_installed;
-        let mut finished_warp = false;
-        let mut finished_wg = false;
+        let ovpn_ready = self.ovpn_installed;
+        let mut finished = Vec::new();
 
         if self.installing_warp && warp_ready {
             self.installing_warp = false;
-            finished_warp = true;
+            finished.push("Cloudflare WARP");
         }
         if self.installing_wg && wg_ready {
             self.installing_wg = false;
-            finished_wg = true;
+            finished.push("WireGuard");
+        }
+        if self.installing_ovpn && ovpn_ready {
+            self.installing_ovpn = false;
+            finished.push("OpenVPN");
         }
 
-        if finished_warp || finished_wg {
-            let msg = if self.installing_warp {
-                "WireGuard installed. Still installing Cloudflare WARP..."
-            } else if self.installing_wg {
-                "Cloudflare WARP installed. Still installing WireGuard..."
-            } else if warp_ready && wg_ready {
-                "Cloudflare WARP and WireGuard installed — click Next to configure."
-            } else if finished_wg {
-                "WireGuard installed."
+        if !finished.is_empty() {
+            let still = self.installing_warp || self.installing_wg || self.installing_ovpn;
+            let msg = if still {
+                format!("{} installed. Remaining installs still running...", finished.join(", "))
             } else {
-                "Cloudflare WARP installed."
+                format!("{} installed — ready to configure.", finished.join(" & "))
             };
-            self.status_banner = Some((msg.to_string(), false));
+            self.status_banner = Some((msg, false));
         }
     }
 
-    pub fn refresh_live(&mut self, theme: ThemeMode) {
+    pub fn refresh_live(&mut self, cfg: &AppConfig) {
+        self.warp_status = warp_backend_status();
         self.warp_installed = warp_cli_path().is_some();
         self.warp_service_present = query_state(SVC_CF_WARP) != SvcState::Missing;
         self.warp_unlocked = can_control_warp_without_admin();
         self.wg_installed = wireguard_exe_path().is_some();
+        self.ovpn_installed = openvpn_exe_path().is_some();
         self.awg_installed = amneziawg_exe_path().is_some();
-        self.existing_pool_count = load_vpn_pool().len();
+        self.killswitch_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
+        self.file_assoc_enabled = are_file_associations_registered();
+        self.pool = load_vpn_pool();
+        self.existing_pool_count = self.pool.len();
+        let max_srv_pages = (self.pool.len() + SRV_PAGE_SIZE - 1) / SRV_PAGE_SIZE;
+        if self.srv_page >= max_srv_pages && max_srv_pages > 0 {
+            self.srv_page = max_srv_pages - 1;
+        }
+        self.opt_autostart = is_autostart_enabled();
+        self.opt_wifi_autoprotect = cfg.wifi_autoprotect;
+        self.opt_wifi_target = cfg.wifi_protect_mode;
+        self.opt_startup_mode = cfg.startup_mode;
+        self.opt_hotkey = cfg.hotkey_enabled;
+        self.opt_kill_switch = cfg.kill_switch;
+        self.trusted_ssids = cfg.trusted_ssids.clone();
         if self.warp_service_present && !self.warp_unlocked {
             self.opt_enable_headless_warp = true;
         } else if self.warp_unlocked {
             self.opt_enable_headless_warp = false;
         }
-        self.dark = match theme {
+        self.dark = match cfg.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => !is_system_apps_light_theme(),
@@ -186,11 +261,13 @@ impl WizardState {
     pub fn add_staged_confs(&mut self, paths: Vec<PathBuf>) -> usize {
         let mut added = 0;
         for p in paths {
-            let is_conf = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("conf"));
-            if !is_conf {
+            let valid_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("conf")
+                    || e.eq_ignore_ascii_case("wg")
+                    || e.eq_ignore_ascii_case("ovpn")
+                    || e.eq_ignore_ascii_case("zip")
+            });
+            if !valid_ext {
                 continue;
             }
             if !self.staged_confs.iter().any(|existing| existing == &p) {
@@ -206,7 +283,12 @@ impl WizardState {
             || !self.staged_confs.is_empty()
     }
 
-    pub fn build_batch_cli_args(&self, user_sid: &str, pool_path: &str) -> Option<String> {
+    pub fn build_batch_cli_args(
+        &self,
+        user_sid: &str,
+        pool_path: &str,
+        ovpn_auth_file: Option<&str>,
+    ) -> Option<String> {
         if !self.needs_uac_elevation() {
             return None;
         }
@@ -224,11 +306,21 @@ impl WizardState {
             if self.opt_mtu_1280 {
                 parts.push("--mtu-1280".to_string());
             }
+            if let Some(af) = ovpn_auth_file {
+                parts.push("--ovpn-auth-file".to_string());
+                parts.push(quote_win_arg(af));
+            }
         }
         parts.push("--user-sid".to_string());
         parts.push(user_sid.to_string());
         Some(parts.join(" "))
     }
+}
+
+fn pool_file_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(vpn_pool_path())
+        .ok()
+        .and_then(|m| m.modified().ok())
 }
 
 struct WizardWindowData {
@@ -241,8 +333,10 @@ struct WizardWindowData {
     notify_hwnd_raw: isize,
     notify_msg: u32,
     pool_count_before_apply: usize,
+    pool_mtime_before_apply: Option<std::time::SystemTime>,
     step_hint_ticks: u32,
     wiz_refresh_ticks: u32,
+    rtts_shared: Arc<Mutex<HashMap<String, Option<u32>>>>,
 }
 
 pub fn refresh_theme_if_open() {
@@ -257,6 +351,233 @@ pub fn refresh_theme_if_open() {
             );
         }
     }
+}
+
+struct OvpnPromptState {
+    user_edit: HWND,
+    pass_edit: HWND,
+    done: bool,
+    result: Option<(String, String)>,
+}
+
+const ID_CRED_OK: usize = 9001;
+const ID_CRED_CANCEL: usize = 9002;
+
+unsafe extern "system" fn cred_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OvpnPromptState;
+    match msg {
+        WM_CREATE => {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xffff;
+            if !ptr.is_null() {
+                if id == ID_CRED_OK {
+                    let mut ubuf = [0u16; 256];
+                    let mut pbuf = [0u16; 256];
+                    let ulen = GetWindowTextW((*ptr).user_edit, &mut ubuf);
+                    let plen = GetWindowTextW((*ptr).pass_edit, &mut pbuf);
+                    let u = String::from_utf16_lossy(&ubuf[..ulen as usize]).trim().to_string();
+                    let p = String::from_utf16_lossy(&pbuf[..plen as usize]).to_string();
+                    if !u.is_empty() && !p.is_empty() {
+                        (*ptr).result = Some((u, p));
+                        (*ptr).done = true;
+                        let _ = DestroyWindow(hwnd);
+                    }
+                } else if id == ID_CRED_CANCEL {
+                    (*ptr).done = true;
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            if !ptr.is_null() {
+                (*ptr).done = true;
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Prompts natively for OpenVPN username/password (used by Proton VPN / commercial `.ovpn` profiles).
+pub unsafe fn prompt_ovpn_credentials(owner: HWND, filename_hint: &str) -> Option<(String, String)> {
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let cls = to_wide("LarpOvpnCredDlg");
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(cred_wnd_proc),
+        hInstance: hinst.into(),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+            (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
+        ),
+        lpszClassName: PCWSTR(cls.as_ptr()),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+
+    let state = Box::into_raw(Box::new(OvpnPromptState {
+        user_edit: HWND::default(),
+        pass_edit: HWND::default(),
+        done: false,
+        result: None,
+    }));
+
+    let dpi = if !owner.0.is_null() {
+        GetDpiForWindow(owner).max(96)
+    } else {
+        96
+    };
+    let w = s(400, dpi);
+    let h = s(228, dpi);
+    let sx = GetSystemMetrics(SM_CXSCREEN);
+    let sy = GetSystemMetrics(SM_CYSCREEN);
+    let title = to_wide("OpenVPN Credentials Required");
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+
+    let Ok(dlg) = CreateWindowExW(
+        Default::default(),
+        PCWSTR(cls.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        style,
+        (sx - w) / 2,
+        (sy - h) / 2,
+        w,
+        h,
+        owner,
+        HMENU::default(),
+        hinst,
+        Some(state as *const core::ffi::c_void),
+    ) else {
+        drop(Box::from_raw(state));
+        return None;
+    };
+
+    let font = make_font(s(12, dpi), 400, "Segoe UI Variable Text");
+    let make_ctrl = |class: &str, text: &str, cstyle: u32, x: i32, y: i32, cw: i32, ch: i32, id: usize| -> HWND {
+        let wc_name = to_wide(class);
+        let wt = to_wide(text);
+        let h_ctrl = CreateWindowExW(
+            Default::default(),
+            PCWSTR(wc_name.as_ptr()),
+            PCWSTR(wt.as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(cstyle),
+            s(x, dpi),
+            s(y, dpi),
+            s(cw, dpi),
+            s(ch, dpi),
+            dlg,
+            HMENU(id as *mut core::ffi::c_void),
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        let _ = SendMessageW(h_ctrl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        h_ctrl
+    };
+
+    let hint = format!(
+        "Profile: {filename_hint}\nFor Proton VPN, use your OpenVPN/IKEv2 credentials from account.protonvpn.com (not your login password)."
+    );
+    make_ctrl(
+        "STATIC",
+        &hint,
+        WS_CHILD.0 | WS_VISIBLE.0,
+        16,
+        12,
+        352,
+        44,
+        0,
+    );
+    make_ctrl("STATIC", "Username:", WS_CHILD.0 | WS_VISIBLE.0, 16, 66, 84, 20, 0);
+    let u_edit = make_ctrl(
+        "EDIT",
+        "",
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL as u32),
+        104,
+        64,
+        264,
+        24,
+        101,
+    );
+    make_ctrl("STATIC", "Password:", WS_CHILD.0 | WS_VISIBLE.0, 16, 100, 84, 20, 0);
+    let p_edit = make_ctrl(
+        "EDIT",
+        "",
+        WS_CHILD.0
+            | WS_VISIBLE.0
+            | WS_BORDER.0
+            | WS_TABSTOP.0
+            | (ES_AUTOHSCROLL as u32)
+            | (ES_PASSWORD as u32),
+        104,
+        98,
+        264,
+        24,
+        102,
+    );
+    make_ctrl(
+        "BUTTON",
+        "Continue",
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_DEFPUSHBUTTON as u32),
+        200,
+        142,
+        80,
+        28,
+        ID_CRED_OK,
+    );
+    make_ctrl(
+        "BUTTON",
+        "Cancel",
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_PUSHBUTTON as u32),
+        288,
+        142,
+        80,
+        28,
+        ID_CRED_CANCEL,
+    );
+
+    (*state).user_edit = u_edit;
+    (*state).pass_edit = p_edit;
+    if !owner.0.is_null() {
+        let _ = EnableWindow(owner, false);
+    }
+    let _ = ShowWindow(dlg, SW_SHOWNORMAL);
+    let _ = SetFocus(u_edit);
+
+    let mut msg = MSG::default();
+    while !(*state).done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if msg.message == WM_KEYDOWN {
+            if msg.wParam.0 as u16 == VK_RETURN.0 {
+                let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_CRED_OK), LPARAM(0));
+                continue;
+            } else if msg.wParam.0 as u16 == VK_ESCAPE.0 {
+                let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_CRED_CANCEL), LPARAM(0));
+                continue;
+            }
+        }
+        let _ = TranslateMessage(&msg);
+        let _ = DispatchMessageW(&msg);
+    }
+
+    if !owner.0.is_null() {
+        let _ = EnableWindow(owner, true);
+        let _ = SetForegroundWindow(owner);
+    }
+    let res = (*state).result.clone();
+    let _ = DeleteObject(font);
+    drop(Box::from_raw(state));
+    res
 }
 
 unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
@@ -286,7 +607,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
     let f_body = make_font(s(12, dpi), 400, "Segoe UI Variable Text");
     let f_small = make_font(s(11, dpi), 400, "Segoe UI Variable Small");
 
-    // --- Left Navigation Rail (Windows 11 Settings NavigationView) ---
+    // --- Left Navigation Rail ---
     let rail_w = s(RAIL_W_DIP, dpi);
     cv.fill_rect(pt(rail_w, 0, 1, ch), pal.divider);
 
@@ -300,7 +621,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
     );
     cv.text_line(
         pt(s(54, dpi), s(35, dpi), rail_w - s(62, dpi), s(16, dpi)),
-        "Setup",
+        "Manager",
         pal.text_muted,
         f_small,
         0,
@@ -308,8 +629,9 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
     let nav_items = [
         (WizardStep::Engines, "Engines", HitId::Step1),
-        (WizardStep::Configure, "Configure", HitId::Step2),
-        (WizardStep::Ready, "Summary", HitId::Step3),
+        (WizardStep::Configure, "Servers & Import", HitId::Step2),
+        (WizardStep::Rules, "Network & Rules", HitId::Step3),
+        (WizardStep::Ready, "System", HitId::Step4),
     ];
     let nav_x = s(10, dpi);
     let nav_w = rail_w - s(20, dpi);
@@ -358,11 +680,11 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
     );
 
     // --- Right Content Pane ---
-    let pad_x = s(28, dpi);
+    let pad_x = s(26, dpi);
     let pane_x = rail_w + 1 + pad_x;
     let pane_w = cw - pane_x - pad_x;
-    let top_y = s(22, dpi);
-    let foot_h = s(56, dpi);
+    let top_y = s(20, dpi);
+    let foot_h = s(54, dpi);
     let r_card = s(6, dpi) as f32;
 
     match data.state.step {
@@ -376,27 +698,104 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             );
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
-                "Install the system tunnel backends LARP controls. No background GUIs stay resident.",
+                "Official OS tunnel drivers managed by LARP. Engines stay idle (0 MB) in Normal mode.",
                 pal.text_sec,
                 f_body,
                 0,
             );
 
-            let card_h = s(68, dpi);
+            let card_h = s(64, dpi);
             let card_gap = s(8, dpi);
-            let cards = [
-                (
+
+            // 1. Cloudflare WARP (Ready / Locked / Install & Tame)
+            {
+                let cy = top_y + s(62, dpi);
+                let crc = pt(pane_x, cy, pane_w, card_h);
+                cv.round_box(crc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                cv.text_line(
+                    pt(crc.left + s(16, dpi), cy + s(9, dpi), pane_w - s(148, dpi), s(20, dpi)),
                     "Cloudflare WARP",
-                    "Official headless MASQUE service for everyday encrypted routing.",
-                    data.state.warp_installed || data.state.warp_service_present,
-                    HitId::InstallWarp,
+                    pal.text,
+                    f_card,
+                    0,
+                );
+                let desc = match data.state.warp_status {
+                    WarpBackendStatus::Ready => {
+                        "Headless MASQUE unlocked — GUI autostart disabled, 0 UAC daily."
+                    }
+                    WarpBackendStatus::Locked => {
+                        "Installed, but DACL needs 1-click unlock (e.g., after fresh install/update)."
+                    }
+                    WarpBackendStatus::NotInstalled => {
+                        "Silent install + auto-tame (disables heavy Flutter GUI autostart)."
+                    }
+                };
+                cv.text_wrap(
+                    pt(crc.left + s(16, dpi), cy + s(30, dpi), pane_w - s(148, dpi), s(28, dpi)),
+                    desc,
+                    pal.text_sec,
+                    f_small,
+                );
+                match data.state.warp_status {
+                    WarpBackendStatus::Ready => {
+                        let sx = crc.right - s(106, dpi);
+                        draw_status_dot(&mut cv, sx, cy + card_h / 2, s(7, dpi), pal.status_ok);
+                        cv.text_line(
+                            pt(sx + s(10, dpi), cy, s(88, dpi), card_h),
+                            "Ready",
+                            pal.text_sec,
+                            f_body,
+                            0,
+                        );
+                    }
+                    WarpBackendStatus::Locked => {
+                        let brc = pt(crc.right - s(124, dpi), cy + s(17, dpi), s(108, dpi), s(30, dpi));
+                        draw_fluent_button(
+                            &mut cv,
+                            brc,
+                            "Unlock (1 UAC)",
+                            ButtonKind::Accent,
+                            data.hovered == Some(HitId::UnlockWarp),
+                            data.pressed == Some(HitId::UnlockWarp),
+                            false,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((brc, HitId::UnlockWarp));
+                    }
+                    WarpBackendStatus::NotInstalled => {
+                        let brc = pt(crc.right - s(124, dpi), cy + s(17, dpi), s(108, dpi), s(30, dpi));
+                        draw_fluent_button(
+                            &mut cv,
+                            brc,
+                            "Install (1 UAC)",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::InstallWarp),
+                            data.pressed == Some(HitId::InstallWarp),
+                            false,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((brc, HitId::InstallWarp));
+                    }
+                }
+            }
+
+            let rest = [
+                (
+                    "WireGuard for Windows",
+                    "Kernel-mode WireGuardNT driver for .conf / .wg profiles (Proton, Mullvad, IVPN).",
+                    data.state.wg_installed,
+                    HitId::InstallWg,
                     "Install",
                 ),
                 (
-                    "WireGuard for Windows",
-                    "Kernel-mode WireGuardNT driver for Proton, Mullvad, or custom .conf files.",
-                    data.state.wg_installed,
-                    HitId::InstallWg,
+                    "OpenVPN 2.6 (DCO)",
+                    "Official OpenVPN Community + DCO kernel driver for .ovpn profiles.",
+                    data.state.ovpn_installed,
+                    HitId::InstallOvpn,
                     "Install",
                 ),
                 (
@@ -408,43 +807,36 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 ),
             ];
 
-            for (i, (title, desc, installed, hit_id, btn_lbl)) in cards.iter().enumerate() {
-                let cy = top_y + s(66, dpi) + (i as i32) * (card_h + card_gap);
+            for (idx, (title, desc, installed, hit_id, btn_lbl)) in rest.iter().enumerate() {
+                let i = idx + 1;
+                let cy = top_y + s(62, dpi) + (i as i32) * (card_h + card_gap);
                 let crc = pt(pane_x, cy, pane_w, card_h);
                 cv.round_box(crc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-
                 cv.text_line(
-                    pt(crc.left + s(16, dpi), cy + s(11, dpi), pane_w - s(130, dpi), s(20, dpi)),
+                    pt(crc.left + s(16, dpi), cy + s(9, dpi), pane_w - s(140, dpi), s(20, dpi)),
                     title,
                     pal.text,
                     f_card,
                     0,
                 );
                 cv.text_wrap(
-                    pt(crc.left + s(16, dpi), cy + s(33, dpi), pane_w - s(130, dpi), s(30, dpi)),
+                    pt(crc.left + s(16, dpi), cy + s(30, dpi), pane_w - s(140, dpi), s(28, dpi)),
                     desc,
                     pal.text_sec,
                     f_small,
                 );
-
                 if *installed {
-                    let st_x = crc.right - s(92, dpi);
-                    draw_status_dot(
-                        &mut cv,
-                        st_x,
-                        cy + card_h / 2,
-                        s(7, dpi),
-                        pal.status_ok,
-                    );
+                    let sx = crc.right - s(106, dpi);
+                    draw_status_dot(&mut cv, sx, cy + card_h / 2, s(7, dpi), pal.status_ok);
                     cv.text_line(
-                        pt(st_x + s(10, dpi), cy, s(72, dpi), card_h),
+                        pt(sx + s(10, dpi), cy, s(88, dpi), card_h),
                         "Installed",
                         pal.text_sec,
                         f_body,
                         0,
                     );
                 } else {
-                    let brc = pt(crc.right - s(100, dpi), cy + s(19, dpi), s(84, dpi), s(30, dpi));
+                    let brc = pt(crc.right - s(112, dpi), cy + s(17, dpi), s(96, dpi), s(30, dpi));
                     draw_fluent_button(
                         &mut cv,
                         brc,
@@ -463,7 +855,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
             if let Some((ref msg, is_err)) = data.state.status_banner {
                 cv.text_line(
-                    pt(pane_x, top_y + s(302, dpi), pane_w, s(20, dpi)),
+                    pt(pane_x, top_y + s(352, dpi), pane_w, s(20, dpi)),
                     msg,
                     if is_err { pal.status_warn } else { pal.status_ok },
                     f_small,
@@ -474,127 +866,57 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
         WizardStep::Configure => {
             cv.text_line(
                 pt(pane_x, top_y, pane_w, s(28, dpi)),
-                "Configuration",
+                "Servers & import",
                 pal.text,
                 f_page_title,
                 0,
             );
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
-                "Elevated actions apply together in a single UAC prompt.",
+                "Import WireGuard (.conf/.wg), OpenVPN (.ovpn), AmneziaWG, or .zip bundles.",
                 pal.text_sec,
                 f_body,
                 0,
             );
 
-            // Card A: Headless WARP SettingsCard
-            let card_a_y = top_y + s(62, dpi);
-            let card_a = pt(pane_x, card_a_y, pane_w, s(58, dpi));
-            cv.round_box(card_a, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-
-            let warp_disabled = !data.state.warp_service_present || data.state.warp_unlocked;
-            cv.text_line(
-                pt(card_a.left + s(16, dpi), card_a_y + s(9, dpi), pane_w - s(136, dpi), s(20, dpi)),
-                "Headless Cloudflare WARP",
-                if data.state.warp_service_present {
-                    pal.text
-                } else {
-                    pal.text_muted
-                },
-                f_card,
-                0,
-            );
-            cv.text_line(
-                pt(card_a.left + s(16, dpi), card_a_y + s(31, dpi), pane_w - s(136, dpi), s(16, dpi)),
-                if !data.state.warp_service_present {
-                    "Install Cloudflare WARP in Engines to configure."
-                } else {
-                    "Allow standard user control and disable GUI autostart."
-                },
-                pal.text_sec,
-                f_small,
-                0,
-            );
-
-            if data.state.warp_unlocked {
-                let cx = card_a.right - s(100, dpi);
-                draw_status_dot(&mut cv, cx, card_a_y + s(29, dpi), s(7, dpi), pal.status_ok);
-                cv.text_line(
-                    pt(cx + s(10, dpi), card_a_y, s(78, dpi), s(58, dpi)),
-                    "Configured",
-                    pal.text_sec,
-                    f_body,
-                    0,
-                );
-            } else if data.state.warp_service_present {
-                let sw_rc = pt(card_a.right - s(56, dpi), card_a_y + s(19, dpi), s(40, dpi), s(20, dpi));
-                draw_toggle_switch(
-                    &mut cv,
-                    sw_rc,
-                    data.state.opt_enable_headless_warp,
-                    false,
-                    data.hovered == Some(HitId::ToggleWarpHeadless),
-                    data.pressed == Some(HitId::ToggleWarpHeadless),
-                    dpi,
-                    pal,
-                );
-                if !warp_disabled {
-                    data.hits.push((card_a, HitId::ToggleWarpHeadless));
-                }
-            } else {
-                cv.text_line(
-                    pt(card_a.right - s(108, dpi), card_a_y, s(92, dpi), s(58, dpi)),
-                    "Not installed",
-                    pal.text_muted,
-                    f_small,
-                    2,
-                );
-            }
-
-            // Card B: VPN Profiles SettingsCard
-            let card_b_y = card_a.bottom + s(8, dpi);
-            let card_b = pt(pane_x, card_b_y, pane_w, s(144, dpi));
-            cv.round_box(card_b, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+            // Drop/Import Card
+            let card_imp_y = top_y + s(58, dpi);
+            let card_imp = pt(pane_x, card_imp_y, pane_w, s(126, dpi));
+            cv.round_box(card_imp, r_card, pal.card, pal.stroke, 1.0, card_sheen);
 
             cv.text_line(
-                pt(card_b.left + s(16, dpi), card_b_y + s(10, dpi), s(250, dpi), s(20, dpi)),
-                "WireGuard & AmneziaWG profiles",
+                pt(card_imp.left + s(14, dpi), card_imp_y + s(8, dpi), s(240, dpi), s(18, dpi)),
+                "Add VPN profiles",
                 pal.text,
                 f_card,
                 0,
             );
-
             let link_specs = [
-                ("Proton", HitId::LinkProton, s(46, dpi)),
-                ("Mullvad", HitId::LinkMullvad, s(52, dpi)),
-                ("IVPN", HitId::LinkIvpn, s(36, dpi)),
+                ("Proton", HitId::LinkProton, s(44, dpi)),
+                ("Mullvad", HitId::LinkMullvad, s(50, dpi)),
+                ("IVPN", HitId::LinkIvpn, s(34, dpi)),
             ];
-            let mut lx = card_b.right - s(14, dpi);
+            let mut lx = card_imp.right - s(14, dpi);
             for (lbl, lhit, lw) in link_specs.iter().rev() {
                 lx -= *lw;
-                let lrc = pt(lx, card_b_y + s(10, dpi), *lw, s(20, dpi));
-                let lcol = if data.hovered == Some(*lhit) {
-                    pal.accent_hover
-                } else {
-                    pal.accent
-                };
-                cv.text_line(lrc, lbl, lcol, f_small, 1);
+                let lrc = pt(lx, card_imp_y + s(8, dpi), *lw, s(18, dpi));
+                cv.text_line(
+                    lrc,
+                    lbl,
+                    if data.hovered == Some(*lhit) { pal.accent_hover } else { pal.accent },
+                    f_small,
+                    1,
+                );
                 data.hits.push((lrc, *lhit));
                 lx -= s(6, dpi);
             }
 
-            let drop_rc = pt(
-                card_b.left + s(14, dpi),
-                card_b_y + s(36, dpi),
-                pane_w - s(28, dpi),
-                s(62, dpi),
-            );
+            let drop_rc = pt(card_imp.left + s(14, dpi), card_imp_y + s(32, dpi), pane_w - s(28, dpi), s(56, dpi));
             let drop_hov = data.hovered == Some(HitId::DropBrowseConfs);
-            let drop_press = data.pressed == Some(HitId::DropBrowseConfs);
             cv.round_box(
                 drop_rc,
                 s(4, dpi) as f32,
-                if drop_press {
+                if data.pressed == Some(HitId::DropBrowseConfs) {
                     pal.card_pressed
                 } else if drop_hov {
                     pal.card_hover
@@ -605,7 +927,6 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 1.0,
                 0.0,
             );
-
             let icon_col = if !data.state.staged_confs.is_empty() {
                 pal.status_ok
             } else if drop_hov {
@@ -615,8 +936,8 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             };
             draw_glyph(
                 &mut cv,
-                drop_rc.left + s(26, dpi),
-                drop_rc.top + s(31, dpi),
+                drop_rc.left + s(24, dpi),
+                drop_rc.top + s(28, dpi),
                 s(18, dpi),
                 if data.state.staged_confs.is_empty() {
                     GlyphKind::Upload
@@ -626,63 +947,43 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 icon_col,
                 dpi,
             );
-
             let drop_main = if !data.state.staged_confs.is_empty() {
                 let names: Vec<String> = data
                     .state
                     .staged_confs
                     .iter()
                     .take(3)
-                    .map(|p| {
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    })
+                    .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
                     .collect();
                 let extra = if data.state.staged_confs.len() > 3 {
                     format!(" +{} more", data.state.staged_confs.len() - 3)
                 } else {
                     String::new()
                 };
-                format!(
-                    "{} staged: {}{}",
-                    data.state.staged_confs.len(),
-                    names.join(", "),
-                    extra
-                )
-            } else if data.state.existing_pool_count > 0 {
-                format!(
-                    "{} server(s) in pool — drop or click to add more",
-                    data.state.existing_pool_count
-                )
+                format!("{} staged: {}{}", data.state.staged_confs.len(), names.join(", "), extra)
             } else {
-                "Drop .conf files here, or click to browse".to_string()
+                "Drop .conf / .wg / .ovpn / .zip here, or click to browse".to_string()
             };
-            let drop_tx = drop_rc.left + s(48, dpi);
-            let drop_tw = (drop_rc.right - drop_tx) - s(14, dpi);
+            let drop_tx = drop_rc.left + s(44, dpi);
+            let drop_tw = (drop_rc.right - drop_tx) - s(12, dpi);
             cv.text_line(
-                pt(drop_tx, drop_rc.top + s(11, dpi), drop_tw, s(20, dpi)),
+                pt(drop_tx, drop_rc.top + s(9, dpi), drop_tw, s(18, dpi)),
                 &drop_main,
-                if data.state.staged_confs.is_empty() {
-                    pal.text
-                } else {
-                    pal.status_ok
-                },
+                if data.state.staged_confs.is_empty() { pal.text } else { pal.status_ok },
                 f_body,
                 0,
             );
             cv.text_line(
-                pt(drop_tx, drop_rc.top + s(32, dpi), drop_tw, s(16, dpi)),
-                "PreUp/PostUp hooks stripped · Locked in C:\\ProgramData\\LARP",
+                pt(drop_tx, drop_rc.top + s(29, dpi), drop_tw, s(16, dpi)),
+                "Scripts & hooks stripped automatically · Locked in C:\\ProgramData\\LARP",
                 pal.text_muted,
                 f_small,
                 0,
             );
             data.hits.push((drop_rc, HitId::DropBrowseConfs));
 
-            let mtu_y = drop_rc.bottom + s(12, dpi);
-            let mtu_sw = pt(card_b.right - s(56, dpi), mtu_y, s(40, dpi), s(20, dpi));
+            let opt_y = drop_rc.bottom + s(9, dpi);
+            let mtu_sw = pt(card_imp.right - s(56, dpi), opt_y, s(40, dpi), s(20, dpi));
             draw_toggle_switch(
                 &mut cv,
                 mtu_sw,
@@ -693,10 +994,10 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 dpi,
                 pal,
             );
-            let text_limit = if data.state.staged_confs.is_empty() {
+            let mtu_limit = if data.state.staged_confs.is_empty() {
                 pane_w - s(84, dpi)
             } else {
-                let clr_rc = pt(mtu_sw.left - s(64, dpi), mtu_y - s(3, dpi), s(54, dpi), s(26, dpi));
+                let clr_rc = pt(mtu_sw.left - s(64, dpi), opt_y - s(2, dpi), s(54, dpi), s(24, dpi));
                 draw_fluent_button(
                     &mut cv,
                     clr_rc,
@@ -710,66 +1011,314 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     pal,
                 );
                 data.hits.push((clr_rc, HitId::ClearConfs));
-                pane_w - s(152, dpi)
+                pane_w - s(148, dpi)
             };
             cv.text_line(
-                pt(card_b.left + s(16, dpi), mtu_y, text_limit, s(20, dpi)),
-                "Set MTU = 1280 when omitted",
+                pt(card_imp.left + s(14, dpi), opt_y, mtu_limit, s(20, dpi)),
+                "WireGuard MTU = 1280 when omitted",
+                pal.text_sec,
+                f_small,
+                0,
+            );
+            data.hits.push((
+                pt(card_imp.left + s(14, dpi), opt_y - s(3, dpi), mtu_limit + s(56, dpi), s(26, dpi)),
+                HitId::ToggleMtu1280,
+            ));
+
+            // Installed Servers List Card
+            let srv_y = card_imp.bottom + s(10, dpi);
+            let srv_card_h = s(174, dpi);
+            let srv_rc = pt(pane_x, srv_y, pane_w, srv_card_h);
+            cv.round_box(srv_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+
+            cv.text_line(
+                pt(srv_rc.left + s(14, dpi), srv_y + s(9, dpi), s(260, dpi), s(18, dpi)),
+                &format!("Installed pool ({} servers)", data.state.pool.len()),
+                pal.text,
+                f_card,
+                0,
+            );
+
+            let total_pages = ((data.state.pool.len() + SRV_PAGE_SIZE - 1) / SRV_PAGE_SIZE).max(1);
+            if total_pages > 1 {
+                let page_txt = format!("Page {}/{}", data.state.srv_page + 1, total_pages);
+                cv.text_line(
+                    pt(srv_rc.right - s(140, dpi), srv_y + s(9, dpi), s(68, dpi), s(18, dpi)),
+                    &page_txt,
+                    pal.text_muted,
+                    f_small,
+                    2,
+                );
+                let prev_rc = pt(srv_rc.right - s(66, dpi), srv_y + s(6, dpi), s(24, dpi), s(22, dpi));
+                let next_rc = pt(srv_rc.right - s(38, dpi), srv_y + s(6, dpi), s(24, dpi), s(22, dpi));
+                draw_fluent_button(
+                    &mut cv,
+                    prev_rc,
+                    "<",
+                    ButtonKind::Standard,
+                    data.hovered == Some(HitId::SrvPrevPage),
+                    data.pressed == Some(HitId::SrvPrevPage),
+                    data.state.srv_page == 0,
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                draw_fluent_button(
+                    &mut cv,
+                    next_rc,
+                    ">",
+                    ButtonKind::Standard,
+                    data.hovered == Some(HitId::SrvNextPage),
+                    data.pressed == Some(HitId::SrvNextPage),
+                    data.state.srv_page + 1 >= total_pages,
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                if data.state.srv_page > 0 {
+                    data.hits.push((prev_rc, HitId::SrvPrevPage));
+                }
+                if data.state.srv_page + 1 < total_pages {
+                    data.hits.push((next_rc, HitId::SrvNextPage));
+                }
+            }
+
+            if data.state.pool.is_empty() {
+                cv.text_line(
+                    pt(srv_rc.left + s(14, dpi), srv_y + s(74, dpi), pane_w - s(28, dpi), s(20, dpi)),
+                    "No servers installed yet. Drop configs above and click Apply.",
+                    pal.text_muted,
+                    f_body,
+                    1,
+                );
+            } else {
+                let start = data.state.srv_page * SRV_PAGE_SIZE;
+                let row_h = s(44, dpi);
+                let row_y0 = srv_y + s(34, dpi);
+                for (slot, (idx, srv)) in data
+                    .state
+                    .pool
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(SRV_PAGE_SIZE)
+                    .enumerate()
+                {
+                    let ry = row_y0 + (slot as i32) * row_h;
+                    if slot > 0 {
+                        cv.fill_rect(pt(srv_rc.left + s(12, dpi), ry, pane_w - s(24, dpi), 1), pal.divider);
+                    }
+                    let svc_ok = query_state(&srv.service_name) != SvcState::Missing;
+                    let dot_c = if svc_ok { pal.status_ok } else { pal.status_warn };
+                    draw_status_dot(&mut cv, srv_rc.left + s(20, dpi), ry + row_h / 2, s(6, dpi), dot_c);
+
+                    let rtt_txt = match data.state.pool_rtts.get(&srv.id).copied().flatten() {
+                        Some(ms) => format!(" · {ms} ms"),
+                        None if data.state.pool_rtts.contains_key(&srv.id) => " · timeout".to_string(),
+                        None => String::new(),
+                    };
+                    let title = format!("{} [{}]{}", srv.label, srv.engine.short_tag(), rtt_txt);
+                    cv.text_line(
+                        pt(srv_rc.left + s(32, dpi), ry + s(5, dpi), pane_w - s(172, dpi), s(18, dpi)),
+                        &title,
+                        pal.text,
+                        f_body,
+                        0,
+                    );
+                    cv.text_line(
+                        pt(srv_rc.left + s(32, dpi), ry + s(23, dpi), pane_w - s(172, dpi), s(16, dpi)),
+                        &format!(
+                            "{} · {}:{}",
+                            srv.country,
+                            srv.endpoint_ip,
+                            srv.endpoint_port
+                        ),
+                        pal.text_muted,
+                        f_small,
+                        0,
+                    );
+
+                    let test_rc = pt(srv_rc.right - s(132, dpi), ry + s(9, dpi), s(52, dpi), s(26, dpi));
+                    let rem_rc = pt(srv_rc.right - s(74, dpi), ry + s(9, dpi), s(60, dpi), s(26, dpi));
+                    draw_fluent_button(
+                        &mut cv,
+                        test_rc,
+                        "Test",
+                        ButtonKind::Standard,
+                        data.hovered == Some(HitId::SrvTest(idx)),
+                        data.pressed == Some(HitId::SrvTest(idx)),
+                        false,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    draw_fluent_button(
+                        &mut cv,
+                        rem_rc,
+                        "Remove",
+                        ButtonKind::Subtle,
+                        data.hovered == Some(HitId::SrvRemove(idx)),
+                        data.pressed == Some(HitId::SrvRemove(idx)),
+                        false,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    data.hits.push((test_rc, HitId::SrvTest(idx)));
+                    data.hits.push((rem_rc, HitId::SrvRemove(idx)));
+                }
+            }
+
+            if let Some((ref msg, is_err)) = data.state.status_banner {
+                cv.text_line(
+                    pt(pane_x, srv_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
+                    msg,
+                    if is_err { pal.status_warn } else { pal.status_ok },
+                    f_small,
+                    0,
+                );
+            }
+        }
+        WizardStep::Rules => {
+            cv.text_line(
+                pt(pane_x, top_y, pane_w, s(28, dpi)),
+                "Network & rules",
+                pal.text,
+                f_page_title,
+                0,
+            );
+            cv.text_line(
+                pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
+                "Startup behavior, Explorer file associations, Wi-Fi rules, and crash-safe kill switch.",
                 pal.text_sec,
                 f_body,
                 0,
             );
-            data.hits.push((
-                pt(
-                    card_b.left + s(16, dpi),
-                    mtu_y - s(4, dpi),
-                    text_limit + s(56, dpi),
-                    s(28, dpi),
+
+            let cy0 = top_y + s(58, dpi);
+            let row_h = s(38, dpi);
+            let card_r = pt(pane_x, cy0, pane_w, row_h * 6);
+            cv.round_box(card_r, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+
+            let startup_lbl = match data.state.opt_startup_mode {
+                StartupMode::Normal => "Normal Internet",
+                StartupMode::Warp => "Cloudflare WARP",
+                StartupMode::Vpn => "VPN Pool",
+                StartupMode::Last => "Last Used",
+            };
+            let target_lbl = if data.state.opt_wifi_target == Mode::Vpn {
+                "VPN Pool"
+            } else {
+                "Cloudflare WARP"
+            };
+
+            // Row 0: Autostart
+            // Row 1: Startup Mode
+            // Row 2: Global Hotkey
+            // Row 3: Explorer Associations
+            // Row 4: Strict Kill Switch (WFP)
+            // Row 5: Wi-Fi Auto-Protect + Target
+            for i in 1..6 {
+                cv.fill_rect(
+                    pt(card_r.left + 1, cy0 + (i as i32) * row_h, pane_w - 2, 1),
+                    pal.divider,
+                );
+            }
+
+            let toggles = [
+                (0, "Start LARP automatically with Windows", data.state.opt_autostart, HitId::ToggleAutostart),
+                (2, "Global hotkey (Ctrl+Alt+Shift+V)", data.state.opt_hotkey, HitId::ToggleHotkey),
+                (
+                    3,
+                    "Open .ovpn / .wg with LARP (plus .conf Explorer verb)",
+                    data.state.file_assoc_enabled,
+                    HitId::ToggleFileAssoc,
                 ),
-                HitId::ToggleMtu1280,
-            ));
+                (
+                    4,
+                    if data.state.killswitch_installed {
+                        "Strict WFP Kill Switch (dynamic crash-safe)"
+                    } else {
+                        "Strict WFP Kill Switch (1 UAC to provision)"
+                    },
+                    data.state.opt_kill_switch,
+                    HitId::ToggleKillSwitch,
+                ),
+            ];
 
-            // Card C: Everyday Preferences (2 Settings rows)
-            let card_c_y = card_b.bottom + s(8, dpi);
-            let card_c = pt(pane_x, card_c_y, pane_w, s(84, dpi));
-            cv.round_box(card_c, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-            cv.fill_rect(
-                pt(card_c.left + 1, card_c_y + s(42, dpi), pane_w - 2, 1),
-                pal.divider,
-            );
+            for (row_idx, lbl, on, hid) in toggles {
+                let ry = cy0 + (row_idx as i32) * row_h;
+                cv.text_line(
+                    pt(card_r.left + s(14, dpi), ry, pane_w - s(78, dpi), row_h),
+                    lbl,
+                    pal.text,
+                    f_body,
+                    0,
+                );
+                draw_toggle_switch(
+                    &mut cv,
+                    pt(card_r.right - s(54, dpi), ry + s(9, dpi), s(40, dpi), s(20, dpi)),
+                    on,
+                    false,
+                    data.hovered == Some(hid),
+                    data.pressed == Some(hid),
+                    dpi,
+                    pal,
+                );
+                data.hits.push((pt(card_r.left, ry, pane_w, row_h), hid));
+            }
 
-            let row1 = pt(card_c.left, card_c_y, pane_w, s(42, dpi));
+            // Row 1: Startup mode cycle button
+            let r1y = cy0 + row_h;
             cv.text_line(
-                pt(card_c.left + s(16, dpi), card_c_y, pane_w - s(84, dpi), s(42, dpi)),
-                "Start LARP when Windows signs in",
+                pt(card_r.left + s(14, dpi), r1y, pane_w - s(156, dpi), row_h),
+                "Startup network mode",
                 pal.text,
                 f_body,
                 0,
             );
-            draw_toggle_switch(
+            let sm_rc = pt(card_r.right - s(142, dpi), r1y + s(6, dpi), s(128, dpi), s(26, dpi));
+            draw_fluent_button(
                 &mut cv,
-                pt(card_c.right - s(56, dpi), card_c_y + s(11, dpi), s(40, dpi), s(20, dpi)),
-                data.state.opt_autostart,
+                sm_rc,
+                startup_lbl,
+                ButtonKind::Standard,
+                data.hovered == Some(HitId::CycleStartupMode),
+                data.pressed == Some(HitId::CycleStartupMode),
                 false,
-                data.hovered == Some(HitId::ToggleAutostart),
-                data.pressed == Some(HitId::ToggleAutostart),
                 dpi,
+                f_small,
                 pal,
             );
-            data.hits.push((row1, HitId::ToggleAutostart));
+            data.hits.push((sm_rc, HitId::CycleStartupMode));
 
-            let row2_y = card_c_y + s(42, dpi);
-            let row2 = pt(card_c.left, row2_y, pane_w, s(42, dpi));
+            // Row 5: Wi-Fi Auto-Protect + Target
+            let r5y = cy0 + 5 * row_h;
             cv.text_line(
-                pt(card_c.left + s(16, dpi), row2_y, pane_w - s(84, dpi), s(42, dpi)),
-                "Auto-protect untrusted Wi-Fi networks",
+                pt(card_r.left + s(14, dpi), r5y, pane_w - s(200, dpi), row_h),
+                "Auto-protect untrusted Wi-Fi",
                 pal.text,
                 f_body,
                 0,
             );
+            let wt_rc = pt(card_r.right - s(184, dpi), r5y + s(6, dpi), s(118, dpi), s(26, dpi));
+            draw_fluent_button(
+                &mut cv,
+                wt_rc,
+                target_lbl,
+                ButtonKind::Standard,
+                data.hovered == Some(HitId::CycleWifiTarget),
+                data.pressed == Some(HitId::CycleWifiTarget),
+                false,
+                dpi,
+                f_small,
+                pal,
+            );
+            data.hits.push((wt_rc, HitId::CycleWifiTarget));
+            let wp_sw = pt(card_r.right - s(54, dpi), r5y + s(9, dpi), s(40, dpi), s(20, dpi));
             draw_toggle_switch(
                 &mut cv,
-                pt(card_c.right - s(56, dpi), row2_y + s(11, dpi), s(40, dpi), s(20, dpi)),
+                wp_sw,
                 data.state.opt_wifi_autoprotect,
                 false,
                 data.hovered == Some(HitId::ToggleWifiProtect),
@@ -777,11 +1326,103 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 dpi,
                 pal,
             );
-            data.hits.push((row2, HitId::ToggleWifiProtect));
+            data.hits.push((pt(wp_sw.left - s(6, dpi), r5y, s(56, dpi), row_h), HitId::ToggleWifiProtect));
+
+            // Trusted Wi-Fi SSIDs card
+            let ssid_y = card_r.bottom + s(10, dpi);
+            let ssid_h = s(100, dpi);
+            let ssid_rc = pt(pane_x, ssid_y, pane_w, ssid_h);
+            cv.round_box(ssid_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+            cv.text_line(
+                pt(ssid_rc.left + s(14, dpi), ssid_y + s(8, dpi), s(260, dpi), s(18, dpi)),
+                &format!("Trusted Wi-Fi networks ({})", data.state.trusted_ssids.len()),
+                pal.text,
+                f_card,
+                0,
+            );
+
+            if data.state.trusted_ssids.is_empty() {
+                cv.text_line(
+                    pt(ssid_rc.left + s(14, dpi), ssid_y + s(46, dpi), pane_w - s(28, dpi), s(20, dpi)),
+                    "No trusted Wi-Fi networks yet (use Preferences -> Trust Current Wi-Fi when connected).",
+                    pal.text_muted,
+                    f_small,
+                    0,
+                );
+            } else {
+                let sp_pages = ((data.state.trusted_ssids.len() + 1) / 2).max(1);
+                if sp_pages > 1 {
+                    let prev_rc = pt(ssid_rc.right - s(66, dpi), ssid_y + s(6, dpi), s(24, dpi), s(20, dpi));
+                    let next_rc = pt(ssid_rc.right - s(38, dpi), ssid_y + s(6, dpi), s(24, dpi), s(20, dpi));
+                    draw_fluent_button(
+                        &mut cv,
+                        prev_rc,
+                        "<",
+                        ButtonKind::Standard,
+                        data.hovered == Some(HitId::SsidPrevPage),
+                        data.pressed == Some(HitId::SsidPrevPage),
+                        data.state.ssid_page == 0,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    draw_fluent_button(
+                        &mut cv,
+                        next_rc,
+                        ">",
+                        ButtonKind::Standard,
+                        data.hovered == Some(HitId::SsidNextPage),
+                        data.pressed == Some(HitId::SsidNextPage),
+                        data.state.ssid_page + 1 >= sp_pages,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    if data.state.ssid_page > 0 {
+                        data.hits.push((prev_rc, HitId::SsidPrevPage));
+                    }
+                    if data.state.ssid_page + 1 < sp_pages {
+                        data.hits.push((next_rc, HitId::SsidNextPage));
+                    }
+                }
+                let start = data.state.ssid_page * 2;
+                for (slot, (idx, name)) in data
+                    .state
+                    .trusted_ssids
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(2)
+                    .enumerate()
+                {
+                    let ry = ssid_y + s(32, dpi) + (slot as i32) * s(32, dpi);
+                    cv.text_line(
+                        pt(ssid_rc.left + s(16, dpi), ry, pane_w - s(104, dpi), s(28, dpi)),
+                        name,
+                        pal.text,
+                        f_body,
+                        0,
+                    );
+                    let r_rc = pt(ssid_rc.right - s(76, dpi), ry + s(2, dpi), s(62, dpi), s(24, dpi));
+                    draw_fluent_button(
+                        &mut cv,
+                        r_rc,
+                        "Remove",
+                        ButtonKind::Subtle,
+                        data.hovered == Some(HitId::SsidRemove(idx)),
+                        data.pressed == Some(HitId::SsidRemove(idx)),
+                        false,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    data.hits.push((r_rc, HitId::SsidRemove(idx)));
+                }
+            }
 
             if let Some((ref msg, is_err)) = data.state.status_banner {
                 cv.text_line(
-                    pt(pane_x, card_c.bottom + s(8, dpi), pane_w, s(18, dpi)),
+                    pt(pane_x, ssid_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
                     msg,
                     if is_err { pal.status_warn } else { pal.status_ok },
                     f_small,
@@ -793,44 +1434,31 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             draw_brand_chameleon(&mut cv, pane_x, top_y + s(3, dpi), s(42, dpi));
             cv.text_line(
                 pt(pane_x + s(56, dpi), top_y, pane_w - s(56, dpi), s(28, dpi)),
-                "Setup complete",
+                "System summary",
                 pal.text,
                 f_page_title,
                 0,
             );
             cv.text_line(
-                pt(
-                    pane_x + s(56, dpi),
-                    top_y + s(30, dpi),
-                    pane_w - s(56, dpi),
-                    s(18, dpi),
-                ),
+                pt(pane_x + s(56, dpi), top_y + s(30, dpi), pane_w - s(56, dpi), s(18, dpi)),
                 "Ready in your system tray. Left-click the tray icon to switch modes.",
                 pal.text_sec,
                 f_body,
                 0,
             );
 
-            let table_y = top_y + s(66, dpi);
-            let row_h = s(40, dpi);
+            let table_y = top_y + s(64, dpi);
+            let row_h = s(38, dpi);
             let sum_rc = pt(pane_x, table_y, pane_w, row_h * 4);
             cv.round_box(sum_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
 
-            let warp_summary = if data.state.warp_unlocked {
-                ("Headless MASQUE ready", pal.status_ok)
-            } else if data.state.warp_service_present {
-                ("Installed (unlock anytime in Preferences)", pal.status_warn)
-            } else {
-                ("Not installed", pal.text_muted)
+            let warp_summary = match data.state.warp_status {
+                WarpBackendStatus::Ready => ("Headless MASQUE ready", pal.status_ok),
+                WarpBackendStatus::Locked => ("Installed (click Unlock in Engines)", pal.status_warn),
+                WarpBackendStatus::NotInstalled => ("Not installed", pal.text_muted),
             };
             let vpn_summary = if data.state.existing_pool_count > 0 {
-                (
-                    format!(
-                        "{} server(s) ready in Smart Pool",
-                        data.state.existing_pool_count
-                    ),
-                    pal.status_ok,
-                )
+                (format!("{} server(s) in Smart Pool", data.state.existing_pool_count), pal.status_ok)
             } else if !data.state.staged_confs.is_empty() {
                 ("Importing staged profiles...".to_string(), pal.accent)
             } else {
@@ -838,104 +1466,108 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             };
 
             let rows = [
+                ("Cloudflare WARP", warp_summary.0.to_string(), warp_summary.1),
+                ("VPN Smart Pool", vpn_summary.0, vpn_summary.1),
                 (
-                    "Cloudflare WARP",
-                    warp_summary.0.to_string(),
-                    Some(warp_summary.1),
-                ),
-                ("VPN Smart Pool", vpn_summary.0, Some(vpn_summary.1)),
-                (
-                    "Start with Windows",
-                    if data.state.opt_autostart {
-                        "Enabled".to_string()
+                    "Kill Switch (WFP)",
+                    if data.state.opt_kill_switch && data.state.killswitch_installed {
+                        "Active (crash-safe dynamic)".to_string()
+                    } else if data.state.killswitch_installed {
+                        "Provisioned (off)".to_string()
                     } else {
                         "Disabled".to_string()
                     },
-                    None,
+                    if data.state.opt_kill_switch && data.state.killswitch_installed {
+                        pal.status_ok
+                    } else {
+                        pal.text_muted
+                    },
                 ),
                 (
-                    "Wi-Fi Auto-Protect",
-                    if data.state.opt_wifi_autoprotect {
-                        "Enabled".to_string()
+                    "Explorer File Handler",
+                    if data.state.file_assoc_enabled {
+                        "Registered (.ovpn / .wg / .conf)".to_string()
                     } else {
-                        "Disabled".to_string()
+                        "Not registered".to_string()
                     },
-                    None,
+                    if data.state.file_assoc_enabled { pal.status_ok } else { pal.text_muted },
                 ),
             ];
 
-            for (i, (k, v, dot_opt)) in rows.iter().enumerate() {
+            for (i, (k, v, dc)) in rows.iter().enumerate() {
                 let ry = table_y + (i as i32) * row_h;
                 if i > 0 {
                     cv.fill_rect(pt(sum_rc.left + 1, ry, pane_w - 2, 1), pal.divider);
                 }
-                cv.text_line(
-                    pt(sum_rc.left + s(16, dpi), ry, s(150, dpi), row_h),
-                    k,
-                    pal.text_sec,
-                    f_body,
-                    0,
-                );
-                let val_x = sum_rc.left + s(174, dpi);
-                let text_off = if let Some(dc) = dot_opt {
-                    draw_status_dot(&mut cv, val_x + s(4, dpi), ry + row_h / 2, s(7, dpi), *dc);
-                    s(16, dpi)
-                } else {
-                    0
-                };
-                cv.text_line(
-                    pt(
-                        val_x + text_off,
-                        ry,
-                        pane_w - s(190, dpi) - text_off,
-                        row_h,
-                    ),
-                    v,
-                    pal.text,
-                    f_body,
-                    0,
-                );
+                cv.text_line(pt(sum_rc.left + s(16, dpi), ry, s(156, dpi), row_h), k, pal.text_sec, f_body, 0);
+                let val_x = sum_rc.left + s(176, dpi);
+                draw_status_dot(&mut cv, val_x + s(4, dpi), ry + row_h / 2, s(7, dpi), *dc);
+                cv.text_line(pt(val_x + s(16, dpi), ry, pane_w - s(196, dpi), row_h), v, pal.text, f_body, 0);
             }
 
-            // Live Taskbar Icon Legend Strip (teaches first-time users what each tray state means)
-            let leg_y = sum_rc.bottom + s(12, dpi);
-            let leg_h = s(52, dpi);
-            let leg_rc = pt(pane_x, leg_y, pane_w, leg_h);
-            cv.round_box(leg_rc, r_card, pal.layer, pal.stroke, 1.0, 0.0);
+            // Diagnostics / Uninstall utility row
+            let util_y = sum_rc.bottom + s(14, dpi);
+            let u_w = (pane_w - s(16, dpi)) / 3;
+            for (idx, (lbl, hit)) in [
+                ("Copy Diagnostics", HitId::BtnCopyDiag),
+                ("Open Log File", HitId::BtnOpenLog),
+                ("Uninstall Services", HitId::BtnUninstallSvcs),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ux = pane_x + (idx as i32) * (u_w + s(8, dpi));
+                let urc = pt(ux, util_y, u_w, s(32, dpi));
+                draw_fluent_button(
+                    &mut cv,
+                    urc,
+                    lbl,
+                    ButtonKind::Standard,
+                    data.hovered == Some(*hit),
+                    data.pressed == Some(*hit),
+                    false,
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                data.hits.push((urc, *hit));
+            }
 
-            let legend = [
-                (IconState::Normal, "Direct ISP"),
+            // Tray Icon Legend Strip
+            let leg_y = util_y + s(44, dpi);
+            let leg_rc = pt(pane_x, leg_y, pane_w, s(66, dpi));
+            cv.round_box(leg_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+            cv.text_line(
+                pt(leg_rc.left + s(16, dpi), leg_y + s(7, dpi), s(260, dpi), s(16, dpi)),
+                "Taskbar icon legend",
+                pal.text_sec,
+                f_small,
+                0,
+            );
+            let states = [
+                (IconState::Normal, "Normal"),
                 (IconState::Warp, "WARP"),
-                (IconState::Vpn, "VPN Pool"),
+                (IconState::Vpn, "VPN"),
+                (IconState::VpnAwg, "AWG"),
+                (IconState::Switching, "Switch"),
                 (IconState::Error, "Alert"),
             ];
-            let col_w = (pane_w - s(24, dpi)) / 4;
-            for (idx, (ic_st, lbl)) in legend.iter().enumerate() {
-                let lx = leg_rc.left + s(14, dpi) + (idx as i32) * col_w;
-                draw_chameleon_mark(
-                    &mut cv,
-                    lx,
-                    leg_y + s(15, dpi),
-                    s(22, dpi),
-                    *ic_st,
-                    !data.state.dark,
-                );
+            let slot_w = (pane_w - s(24, dpi)) / (states.len() as i32);
+            for (idx, (st_kind, st_lbl)) in states.iter().enumerate() {
+                let sx = leg_rc.left + s(12, dpi) + (idx as i32) * slot_w;
+                draw_chameleon_mark(&mut cv, sx + (slot_w - s(20, dpi)) / 2, leg_y + s(25, dpi), s(20, dpi), *st_kind, !pal.dark);
+                cv.text_line(pt(sx, leg_y + s(46, dpi), slot_w, s(14, dpi)), st_lbl, pal.text_muted, f_small, 1);
+            }
+
+            if let Some((ref msg, is_err)) = data.state.status_banner {
                 cv.text_line(
-                    pt(lx + s(28, dpi), leg_y, col_w - s(30, dpi), leg_h),
-                    lbl,
-                    pal.text_sec,
+                    pt(pane_x, leg_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
+                    msg,
+                    if is_err { pal.status_warn } else { pal.status_ok },
                     f_small,
                     0,
                 );
             }
-
-            cv.text_line(
-                pt(pane_x, leg_rc.bottom + s(10, dpi), pane_w, s(16, dpi)),
-                "Reopen Setup anytime from the LARP tray panel.",
-                pal.text_muted,
-                f_small,
-                0,
-            );
         }
     }
 
@@ -946,19 +1578,20 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
     let btn_h = s(32, dpi);
     let btn_y = foot_y + (foot_h - btn_h) / 2;
-    let prim_w = s(116, dpi);
-    let sec_w = s(86, dpi);
+    let prim_w = s(124, dpi);
+    let sec_w = s(84, dpi);
 
     let prim_rc = pt(cw - pad_x - prim_w, btn_y, prim_w, btn_h);
     let prim_lbl = match data.state.step {
         WizardStep::Engines => "Next",
         WizardStep::Configure => {
-            if data.state.needs_uac_elevation() {
-                "Apply (1 UAC)"
+            if !data.state.staged_confs.is_empty() {
+                "Import (1 UAC)"
             } else {
-                "Apply"
+                "Next"
             }
         }
+        WizardStep::Rules => "Next",
         WizardStep::Ready => "Finish",
     };
     draw_fluent_button(
@@ -1007,7 +1640,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             );
             data.hits.push((ref_rc, HitId::BtnRefresh));
         }
-        WizardStep::Configure | WizardStep::Ready => {
+        WizardStep::Configure | WizardStep::Rules | WizardStep::Ready => {
             let back_rc = pt(pane_x, btn_y, sec_w, btn_h);
             draw_fluent_button(
                 &mut cv,
@@ -1055,6 +1688,19 @@ fn finish_wizard_and_notify(hwnd: HWND, data: &WizardWindowData) {
     }
 }
 
+fn notify_host_reload(data: &WizardWindowData) {
+    if data.notify_hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                data.notify_msg,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
     match hit {
         HitId::Step1 => {
@@ -1066,18 +1712,40 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             data.state.status_banner = None;
         }
         HitId::Step3 => {
+            data.state.step = WizardStep::Rules;
+            data.state.status_banner = None;
+        }
+        HitId::Step4 => {
             data.state.step = WizardStep::Ready;
             data.state.status_banner = None;
         }
         HitId::InstallWarp => {
-            if let Err(e) = launch_winget_install("Cloudflare.Warp") {
-                data.state.status_banner = Some((e, true));
-            } else {
+            let Ok(sid) = current_user_sid() else {
+                data.state.status_banner = Some(("Failed detecting user SID".to_string(), true));
+                return;
+            };
+            let args = format!("--install-warp --user-sid {sid}");
+            if launch_elevated_self(hwnd, &args).is_ok() {
                 data.state.installing_warp = true;
-                data.state.status_banner =
-                    Some(("Installing Cloudflare WARP via winget...".to_string(), false));
+                data.state.status_banner = Some((
+                    "Installing & taming Cloudflare WARP silently (1 UAC)...".to_string(),
+                    false,
+                ));
                 data.wiz_refresh_ticks = 0;
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
+            } else {
+                data.state.status_banner = Some(("UAC cancelled for Cloudflare WARP install.".to_string(), true));
+            }
+        }
+        HitId::UnlockWarp => {
+            let Ok(sid) = current_user_sid() else {
+                return;
+            };
+            let args = format!("--enable-warp --user-sid {sid}");
+            if launch_elevated_self(hwnd, &args).is_ok() {
+                data.state.status_banner = Some(("Unlocking headless Cloudflare WARP...".to_string(), false));
+                data.wiz_refresh_ticks = 0;
+                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 1000, None);
             }
         }
         HitId::InstallWg => {
@@ -1085,8 +1753,17 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 data.state.status_banner = Some((e, true));
             } else {
                 data.state.installing_wg = true;
-                data.state.status_banner =
-                    Some(("Installing WireGuard via winget...".to_string(), false));
+                data.state.status_banner = Some(("Installing WireGuard via winget...".to_string(), false));
+                data.wiz_refresh_ticks = 0;
+                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
+            }
+        }
+        HitId::InstallOvpn => {
+            if let Err(e) = launch_winget_install("OpenVPNTechnologies.OpenVPN") {
+                data.state.status_banner = Some((e, true));
+            } else {
+                data.state.installing_ovpn = true;
+                data.state.status_banner = Some(("Installing OpenVPN 2.6 DCO via winget...".to_string(), false));
                 data.wiz_refresh_ticks = 0;
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
             }
@@ -1096,11 +1773,6 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 hwnd,
                 "https://github.com/amnezia-vpn/amneziawg-windows-client/releases",
             );
-        }
-        HitId::ToggleWarpHeadless => {
-            if data.state.warp_service_present && !data.state.warp_unlocked {
-                data.state.opt_enable_headless_warp = !data.state.opt_enable_headless_warp;
-            }
         }
         HitId::DropBrowseConfs => {
             let picked = pick_conf_files(hwnd);
@@ -1116,13 +1788,183 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
         HitId::LinkMullvad => open_url(hwnd, "https://mullvad.net/account/wireguard-config"),
         HitId::LinkIvpn => open_url(hwnd, "https://www.ivpn.net/account/wireguard-config"),
         HitId::ToggleMtu1280 => data.state.opt_mtu_1280 = !data.state.opt_mtu_1280,
-        HitId::ToggleAutostart => data.state.opt_autostart = !data.state.opt_autostart,
+        HitId::SrvPrevPage => {
+            data.state.srv_page = data.state.srv_page.saturating_sub(1);
+        }
+        HitId::SrvNextPage => {
+            data.state.srv_page = data.state.srv_page.saturating_add(1);
+        }
+        HitId::SrvTest(idx) => {
+            if let Some(srv) = data.state.pool.get(idx).cloned() {
+                let id = srv.id.clone();
+                let lbl = srv.label.clone();
+                let rtts_arc = Arc::clone(&data.rtts_shared);
+                let hwnd_raw = hwnd.0 as isize;
+                data.state.status_banner = Some((format!("Testing latency to {lbl}..."), false));
+                std::thread::spawn(move || {
+                    let stats = probe_pool(&[srv], None, None);
+                    if let Some(st) = stats.first() {
+                        rtts_arc.lock().unwrap().insert(id, st.avg_rtt_ms);
+                    }
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut core::ffi::c_void),
+                        WM_WIZ_REFRESH,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                });
+            }
+        }
+        HitId::SrvRemove(idx) => {
+            if let Some(srv) = data.state.pool.get(idx).cloned() {
+                let pool_str = vpn_pool_path().to_string_lossy().into_owned();
+                let args = format!(
+                    "--remove {} --pool-path {}",
+                    quote_win_arg(&srv.id),
+                    quote_win_arg(&pool_str)
+                );
+                if launch_elevated_self(hwnd, &args).is_ok() {
+                    data.state.status_banner = Some((format!("Removing {}...", srv.label), false));
+                    data.step_hint_ticks = 0;
+                    let _ = SetTimer(hwnd, ID_TIMER_STEP_HINT, 800, None);
+                }
+            }
+        }
+        HitId::ToggleAutostart => {
+            let next = !data.state.opt_autostart;
+            if set_autostart(next) {
+                data.state.opt_autostart = next;
+            }
+        }
+        HitId::CycleStartupMode => {
+            let next = match data.state.opt_startup_mode {
+                StartupMode::Normal => StartupMode::Warp,
+                StartupMode::Warp => StartupMode::Vpn,
+                StartupMode::Vpn => StartupMode::Last,
+                StartupMode::Last => StartupMode::Normal,
+            };
+            let mut cfg = AppConfig::load();
+            cfg.startup_mode = next;
+            cfg.save();
+            data.state.opt_startup_mode = next;
+            notify_host_reload(data);
+        }
         HitId::ToggleWifiProtect => {
-            data.state.opt_wifi_autoprotect = !data.state.opt_wifi_autoprotect
+            let next = !data.state.opt_wifi_autoprotect;
+            let mut cfg = AppConfig::load();
+            cfg.wifi_autoprotect = next;
+            cfg.save();
+            data.state.opt_wifi_autoprotect = next;
+            notify_host_reload(data);
+        }
+        HitId::CycleWifiTarget => {
+            let next = if data.state.opt_wifi_target == Mode::Vpn {
+                Mode::Warp
+            } else {
+                Mode::Vpn
+            };
+            let mut cfg = AppConfig::load();
+            cfg.wifi_protect_mode = next;
+            cfg.save();
+            data.state.opt_wifi_target = next;
+            notify_host_reload(data);
+        }
+        HitId::ToggleHotkey => {
+            let next = !data.state.opt_hotkey;
+            let mut cfg = AppConfig::load();
+            cfg.hotkey_enabled = next;
+            cfg.save();
+            data.state.opt_hotkey = next;
+            notify_host_reload(data);
+        }
+        HitId::ToggleFileAssoc => {
+            if data.state.file_assoc_enabled {
+                unregister_file_associations();
+                data.state.file_assoc_enabled = false;
+                data.state.status_banner = Some(("Removed File Explorer handlers.".to_string(), false));
+            } else {
+                match register_file_associations(true, false) {
+                    Ok(()) => {
+                        data.state.file_assoc_enabled = true;
+                        data.state.status_banner = Some((
+                            "Registered .ovpn/.wg default & .conf right-click Import.".to_string(),
+                            false,
+                        ));
+                    }
+                    Err(e) => data.state.status_banner = Some((e, true)),
+                }
+            }
+        }
+        HitId::ToggleKillSwitch => {
+            if !data.state.killswitch_installed {
+                let Ok(sid) = current_user_sid() else {
+                    return;
+                };
+                let pool_str = vpn_pool_path().to_string_lossy().into_owned();
+                let args = format!(
+                    "--enable-killswitch --pool-path {} --user-sid {}",
+                    quote_win_arg(&pool_str),
+                    sid
+                );
+                if launch_elevated_self(hwnd, &args).is_ok() {
+                    let mut cfg = AppConfig::load();
+                    cfg.kill_switch = true;
+                    cfg.save();
+                    data.state.opt_kill_switch = true;
+                    data.state.status_banner = Some(("Provisioning WFP Kill Switch...".to_string(), false));
+                    data.wiz_refresh_ticks = 0;
+                    let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 1000, None);
+                    notify_host_reload(data);
+                }
+            } else {
+                let next = !data.state.opt_kill_switch;
+                let mut cfg = AppConfig::load();
+                cfg.kill_switch = next;
+                cfg.save();
+                data.state.opt_kill_switch = next;
+                notify_host_reload(data);
+            }
+        }
+        HitId::SsidPrevPage => data.state.ssid_page = data.state.ssid_page.saturating_sub(1),
+        HitId::SsidNextPage => data.state.ssid_page = data.state.ssid_page.saturating_add(1),
+        HitId::SsidRemove(idx) => {
+            let mut cfg = AppConfig::load();
+            if idx < cfg.trusted_ssids.len() {
+                cfg.trusted_ssids.remove(idx);
+                cfg.save();
+                data.state.trusted_ssids = cfg.trusted_ssids;
+                notify_host_reload(data);
+            }
+        }
+        HitId::BtnCopyDiag => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_COPY_DIAGNOSTICS),
+                LPARAM(0),
+            );
+            data.state.status_banner = Some(("Sanitized diagnostics copied to clipboard.".to_string(), false));
+        }
+        HitId::BtnOpenLog => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_OPEN_LOG),
+                LPARAM(0),
+            );
+        }
+        HitId::BtnUninstallSvcs => {
+            let pool_str = vpn_pool_path().to_string_lossy().into_owned();
+            let args = format!("--uninstall --pool-path {}", quote_win_arg(&pool_str));
+            if launch_elevated_self(hwnd, &args).is_ok() {
+                data.state.status_banner = Some(("Removing LARP services...".to_string(), false));
+                data.wiz_refresh_ticks = 0;
+                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 1000, None);
+            }
         }
         HitId::BtnRefresh => {
-            let theme = AppConfig::load().theme;
-            data.state.refresh_live(theme);
+            let cfg = AppConfig::load();
+            data.state.refresh_live(&cfg);
             apply_fluent_dwm_chrome(hwnd, data.state.dark, false);
         }
         HitId::BtnSkip => {
@@ -1131,7 +1973,8 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
         }
         HitId::BtnBack => match data.state.step {
             WizardStep::Configure => data.state.step = WizardStep::Engines,
-            WizardStep::Ready => data.state.step = WizardStep::Configure,
+            WizardStep::Rules => data.state.step = WizardStep::Configure,
+            WizardStep::Ready => data.state.step = WizardStep::Rules,
             WizardStep::Engines => {}
         },
         HitId::BtnPrimary => match data.state.step {
@@ -1140,26 +1983,59 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 data.state.status_banner = None;
             }
             WizardStep::Configure => {
-                if !data.state.staged_confs.is_empty()
-                    && !data.state.wg_installed
-                    && !data.state.awg_installed
-                {
-                    data.state.status_banner = Some((
-                        "Install WireGuard or AmneziaWG in Engines before importing .conf files."
-                            .to_string(),
-                        true,
-                    ));
-                    let _ = InvalidateRect(hwnd, None, false);
-                    return;
-                }
+                if data.state.staged_confs.is_empty() {
+                    data.state.step = WizardStep::Rules;
+                    data.state.status_banner = None;
+                } else {
+                    let (has_wg_like, has_ovpn) =
+                        staged_files_engine_requirements(&data.state.staged_confs);
+                    if has_wg_like && !data.state.wg_installed && !data.state.awg_installed {
+                        data.state.status_banner = Some((
+                            "Install WireGuard or AmneziaWG in Engines before importing .conf/.wg files."
+                                .to_string(),
+                            true,
+                        ));
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return;
+                    }
+                    if has_ovpn && !data.state.ovpn_installed {
+                        data.state.status_banner = Some((
+                            "Install OpenVPN 2.6 (DCO) in Engines before importing .ovpn files."
+                                .to_string(),
+                            true,
+                        ));
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return;
+                    }
 
-                let mut cfg = AppConfig::load();
-                cfg.wifi_autoprotect = data.state.opt_wifi_autoprotect;
-                cfg.setup_completed = true;
-                cfg.save();
-                let _ = set_autostart(data.state.opt_autostart);
+                    let mut auth_tmp: Option<PathBuf> = None;
+                    if staged_files_need_ovpn_auth(&data.state.staged_confs) {
+                        let hint = data
+                            .state
+                            .staged_confs
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "OpenVPN profile".to_string());
+                        let Some((u, p)) = prompt_ovpn_credentials(hwnd, &hint) else {
+                            data.state.status_banner = Some((
+                                "OpenVPN import cancelled (credentials required).".to_string(),
+                                true,
+                            ));
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        };
+                        let tmp = std::env::temp_dir()
+                            .join(format!("larp_ovpn_auth_{}.tmp", std::process::id()));
+                        if std::fs::write(&tmp, format!("{u}\n{p}\n")).is_err() {
+                            data.state.status_banner =
+                                Some(("Failed creating temporary auth file.".to_string(), true));
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
+                        }
+                        auth_tmp = Some(tmp);
+                    }
 
-                if data.state.needs_uac_elevation() {
                     let sid = match current_user_sid() {
                         Ok(s) => s,
                         Err(e) => {
@@ -1169,29 +2045,41 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                         }
                     };
                     let pool_str = vpn_pool_path().to_string_lossy().into_owned();
-                    if let Some(args) = data.state.build_batch_cli_args(&sid, &pool_str) {
+                    let auth_str = auth_tmp.as_ref().map(|p| p.to_string_lossy().into_owned());
+                    if let Some(args) = data.state.build_batch_cli_args(
+                        &sid,
+                        &pool_str,
+                        auth_str.as_deref(),
+                    ) {
                         data.pool_count_before_apply = data.state.existing_pool_count;
+                        data.pool_mtime_before_apply = pool_file_mtime();
                         match launch_elevated_self(hwnd, &args) {
                             Ok(()) => {
-                                log_line("Wizard launched single-UAC batch setup");
-                                data.state.step = WizardStep::Ready;
-                                data.state.status_banner = None;
+                                log_line("Manager launched single-UAC import");
+                                data.state.status_banner = Some((
+                                    "Importing profiles cleanly (services stay stopped until used)..."
+                                        .to_string(),
+                                    false,
+                                ));
                                 data.step_hint_ticks = 0;
-                                let _ = SetTimer(hwnd, ID_TIMER_STEP_HINT, 1000, None);
+                                let _ = SetTimer(hwnd, ID_TIMER_STEP_HINT, 800, None);
                             }
                             Err(_) => {
+                                if let Some(ref p) = auth_tmp {
+                                    let _ = std::fs::remove_file(p);
+                                }
                                 data.state.status_banner = Some((
-                                    "UAC approval was cancelled — click Apply (1 UAC) to retry."
-                                        .to_string(),
+                                    "UAC cancelled — click Import (1 UAC) to retry.".to_string(),
                                     true,
                                 ));
                             }
                         }
                     }
-                } else {
-                    data.state.step = WizardStep::Ready;
-                    data.state.status_banner = None;
                 }
+            }
+            WizardStep::Rules => {
+                data.state.step = WizardStep::Ready;
+                data.state.status_banner = None;
             }
             WizardStep::Ready => {
                 finish_wizard_and_notify(hwnd, data);
@@ -1232,12 +2120,38 @@ unsafe extern "system" fn wizard_wnd_proc(
         WM_WIZ_REFRESH => {
             if !ptr.is_null() {
                 let d = &mut *ptr;
-                let theme = AppConfig::load().theme;
-                d.state.refresh_live(theme);
-                if d.state.existing_pool_count > d.pool_count_before_apply {
+                let cfg = AppConfig::load();
+                d.state.refresh_live(&cfg);
+                d.state.pool_rtts = d.rtts_shared.lock().unwrap().clone();
+                let current_mtime = pool_file_mtime();
+                if d.state.existing_pool_count != d.pool_count_before_apply
+                    || current_mtime != d.pool_mtime_before_apply
+                {
                     d.state.staged_confs.clear();
+                    d.pool_count_before_apply = d.state.existing_pool_count;
+                    d.pool_mtime_before_apply = current_mtime;
                 }
                 apply_fluent_dwm_chrome(hwnd, d.state.dark, false);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_STAGE_MORE_FILES => {
+            if !ptr.is_null() {
+                let files = PENDING_STAGE_FILES
+                    .get_or_init(|| Mutex::new(Vec::new()))
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .collect::<Vec<_>>();
+                let added = (*ptr).state.add_staged_confs(files);
+                if added > 0 {
+                    (*ptr).state.step = WizardStep::Configure;
+                    (*ptr).state.status_banner = Some((
+                        format!("Staged {added} VPN file(s) from File Explorer."),
+                        false,
+                    ));
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1355,10 +2269,12 @@ unsafe extern "system" fn wizard_wnd_proc(
                 if added > 0 {
                     (*ptr).state.step = WizardStep::Configure;
                     (*ptr).state.status_banner =
-                        Some((format!("Staged {added} .conf file(s) via drag & drop."), false));
+                        Some((format!("Staged {added} VPN file(s) via drag & drop."), false));
                 } else {
-                    (*ptr).state.status_banner =
-                        Some(("Please drop WireGuard/AmneziaWG .conf files.".to_string(), true));
+                    (*ptr).state.status_banner = Some((
+                        "Drop .conf, .wg, .ovpn, or .zip VPN files.".to_string(),
+                        true,
+                    ));
                 }
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -1370,15 +2286,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                 if vk == VK_RETURN.0 {
                     handle_hit(hwnd, &mut *ptr, HitId::BtnPrimary);
                 } else if vk == VK_ESCAPE.0 {
-                    let d = &*ptr;
-                    if d.notify_hwnd_raw != 0 {
-                        let _ = PostMessageW(
-                            HWND(d.notify_hwnd_raw as *mut core::ffi::c_void),
-                            d.notify_msg,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+                    notify_host_reload(&*ptr);
                     let _ = DestroyWindow(hwnd);
                 } else if vk == 0x31 {
                     handle_hit(hwnd, &mut *ptr, HitId::Step1);
@@ -1386,14 +2294,16 @@ unsafe extern "system" fn wizard_wnd_proc(
                     handle_hit(hwnd, &mut *ptr, HitId::Step2);
                 } else if vk == 0x33 {
                     handle_hit(hwnd, &mut *ptr, HitId::Step3);
+                } else if vk == 0x34 {
+                    handle_hit(hwnd, &mut *ptr, HitId::Step4);
                 }
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xffff) != 0 && !ptr.is_null() {
-                let theme = AppConfig::load().theme;
-                (*ptr).state.refresh_live(theme);
+                let cfg = AppConfig::load();
+                (*ptr).state.refresh_live(&cfg);
                 apply_fluent_dwm_chrome(hwnd, (*ptr).state.dark, false);
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -1404,32 +2314,36 @@ unsafe extern "system" fn wizard_wnd_proc(
                 let d = &mut *ptr;
                 if wparam.0 == ID_TIMER_WIZ_REFRESH {
                     d.wiz_refresh_ticks = d.wiz_refresh_ticks.saturating_add(1);
-                    let theme = AppConfig::load().theme;
-                    d.state.refresh_live(theme);
+                    let cfg = AppConfig::load();
+                    d.state.refresh_live(&cfg);
                     let _ = InvalidateRect(hwnd, None, false);
-                    if (!d.state.installing_warp && !d.state.installing_wg)
+                    if (!d.state.installing_warp
+                        && !d.state.installing_wg
+                        && !d.state.installing_ovpn)
                         || d.wiz_refresh_ticks >= 60
                     {
                         let _ = KillTimer(hwnd, ID_TIMER_WIZ_REFRESH);
                     }
                 } else if wparam.0 == ID_TIMER_STEP_HINT {
                     d.step_hint_ticks = d.step_hint_ticks.saturating_add(1);
-                    let theme = AppConfig::load().theme;
-                    d.state.refresh_live(theme);
-                    if d.state.existing_pool_count > d.pool_count_before_apply {
+                    let cfg = AppConfig::load();
+                    d.state.refresh_live(&cfg);
+                    let current_mtime = pool_file_mtime();
+                    let pool_updated = d.state.existing_pool_count != d.pool_count_before_apply
+                        || current_mtime != d.pool_mtime_before_apply;
+                    if pool_updated {
                         d.state.staged_confs.clear();
+                        d.pool_count_before_apply = d.state.existing_pool_count;
+                        d.pool_mtime_before_apply = current_mtime;
+                        d.state.status_banner = Some((
+                            format!("Pool updated ({} servers).", d.state.existing_pool_count),
+                            false,
+                        ));
                     }
                     let _ = InvalidateRect(hwnd, None, false);
-                    if !d.state.needs_uac_elevation() || d.step_hint_ticks >= 25 {
+                    if pool_updated || !d.state.needs_uac_elevation() || d.step_hint_ticks >= 25 {
                         let _ = KillTimer(hwnd, ID_TIMER_STEP_HINT);
-                        if d.notify_hwnd_raw != 0 {
-                            let _ = PostMessageW(
-                                HWND(d.notify_hwnd_raw as *mut core::ffi::c_void),
-                                d.notify_msg,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
+                        notify_host_reload(d);
                     }
                 }
             }
@@ -1483,11 +2397,25 @@ unsafe fn outer_size_for_client(
     (rc.right - rc.left, rc.bottom - rc.top)
 }
 
-pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u32) {
+pub fn show_manager_tab(
+    cfg: &AppConfig,
+    tab: WizardStep,
+    staged_files: Vec<PathBuf>,
+    notify_hwnd_raw: isize,
+    notify_msg: u32,
+) {
     let existing = WIZARD_HWND.load(Ordering::SeqCst);
     if existing != 0 {
         unsafe {
             let h = HWND(existing as *mut core::ffi::c_void);
+            if !staged_files.is_empty() {
+                PENDING_STAGE_FILES
+                    .get_or_init(|| Mutex::new(Vec::new()))
+                    .lock()
+                    .unwrap()
+                    .extend(staged_files);
+                let _ = PostMessageW(h, WM_STAGE_MORE_FILES, WPARAM(0), LPARAM(0));
+            }
             let _ = ShowWindow(h, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(h);
         }
@@ -1514,11 +2442,7 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
             } else {
                 96
             };
-            if d >= 96 {
-                d
-            } else {
-                96
-            }
+            if d >= 96 { d } else { 96 }
         };
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let (win_w, win_h) = outer_size_for_client(WIZ_W_DIP, WIZ_H_DIP, style, dpi);
@@ -1527,7 +2451,17 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
         let pos_x = ((scr_w - win_w) / 2).max(20);
         let pos_y = ((scr_h - win_h) / 2).max(20);
 
-        let initial_state = WizardState::scan_system(cfg);
+        let mut initial_state = WizardState::scan_system(cfg);
+        initial_state.step = tab;
+        if !staged_files.is_empty() {
+            let added = initial_state.add_staged_confs(staged_files);
+            if added > 0 {
+                initial_state.status_banner = Some((
+                    format!("Staged {added} VPN file(s). Click Import (1 UAC) to add them."),
+                    false,
+                ));
+            }
+        }
         let pool_init = initial_state.existing_pool_count;
         let boxed = Box::into_raw(Box::new(WizardWindowData {
             state: initial_state,
@@ -1539,11 +2473,13 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
             notify_hwnd_raw,
             notify_msg,
             pool_count_before_apply: pool_init,
+            pool_mtime_before_apply: pool_file_mtime(),
             step_hint_ticks: 0,
             wiz_refresh_ticks: 0,
+            rtts_shared: Arc::new(Mutex::new(HashMap::new())),
         }));
 
-        let title = to_wide("LARP Setup");
+        let title = to_wide("LARP Manager");
         if let Ok(hwnd) = CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
@@ -1560,18 +2496,8 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
         ) {
             WIZARD_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             if !app_icon.is_invalid() {
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    WPARAM(ICON_BIG as usize),
-                    LPARAM(app_icon.0 as isize),
-                );
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    WPARAM(ICON_SMALL as usize),
-                    LPARAM(app_icon.0 as isize),
-                );
+                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(app_icon.0 as isize));
+                let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app_icon.0 as isize));
             }
             let actual_dpi = GetDpiForWindow(hwnd);
             if actual_dpi >= 96 && actual_dpi != dpi {
@@ -1590,6 +2516,10 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
     }
 }
 
+pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u32) {
+    show_manager_tab(cfg, WizardStep::Engines, Vec::new(), notify_hwnd_raw, notify_msg);
+}
+
 pub fn should_auto_open_wizard(cfg: &AppConfig, pool_len: usize, force_flag: bool) -> bool {
     force_flag || (!cfg.setup_completed && pool_len == 0 && !can_control_warp_without_admin())
 }
@@ -1602,51 +2532,68 @@ mod tests {
         WizardState {
             step: WizardStep::Engines,
             dark: true,
+            warp_status: WarpBackendStatus::Locked,
             warp_installed: true,
             warp_service_present: true,
             warp_unlocked: false,
             wg_installed: true,
+            ovpn_installed: false,
             awg_installed: false,
+            killswitch_installed: false,
+            file_assoc_enabled: false,
+            pool: Vec::new(),
             existing_pool_count: 0,
+            pool_rtts: HashMap::new(),
+            srv_page: 0,
+            ssid_page: 0,
             opt_enable_headless_warp: true,
             opt_mtu_1280: true,
             opt_autostart: true,
             opt_wifi_autoprotect: false,
+            opt_wifi_target: Mode::Warp,
+            opt_startup_mode: StartupMode::Normal,
+            opt_hotkey: false,
+            opt_kill_switch: false,
+            trusted_ssids: Vec::new(),
             staged_confs: Vec::new(),
             installing_warp: false,
             installing_wg: false,
+            installing_ovpn: false,
             status_banner: None,
         }
     }
 
     #[test]
-    fn filters_and_deduplicates_dropped_conf_files() {
+    fn filters_and_deduplicates_all_vpn_file_extensions() {
         let mut st = sample_state();
         let added = st.add_staged_confs(vec![
             PathBuf::from(r"C:\tmp\sg1.conf"),
             PathBuf::from(r"C:\tmp\notes.txt"),
             PathBuf::from(r"C:\tmp\sg1.conf"),
-            PathBuf::from(r"C:\tmp\JP.CONF"),
+            PathBuf::from(r"C:\tmp\JP.OVPN"),
+            PathBuf::from(r"C:\tmp\mullvad.wg"),
+            PathBuf::from(r"C:\tmp\bundle.zip"),
         ]);
-        assert_eq!(added, 2);
-        assert_eq!(st.staged_confs.len(), 2);
+        assert_eq!(added, 4);
+        assert_eq!(st.staged_confs.len(), 4);
     }
 
     #[test]
-    fn builds_single_uac_batch_cli_arguments() {
+    fn builds_single_uac_batch_cli_arguments_with_ovpn_auth() {
         let mut st = sample_state();
         assert!(st.needs_uac_elevation());
-        st.add_staged_confs(vec![PathBuf::from(r"C:\My Configs\sg-free.conf")]);
+        st.add_staged_confs(vec![PathBuf::from(r"C:\My Configs\jp-free.ovpn")]);
 
         let args = st
             .build_batch_cli_args(
                 "S-1-5-21-100-200-300-1001",
                 r"C:\Users\Test User\AppData\Local\LARP\vpn_pool.ini",
+                Some(r"C:\Users\Test User\AppData\Local\Temp\auth.tmp"),
             )
             .expect("uac batch expected");
         assert!(args.contains("--enable-warp"));
-        assert!(args.contains("--import \"C:\\My Configs\\sg-free.conf\""));
-        assert!(args.contains("--mtu-1280"));
+        assert!(args.contains("--import \"C:\\My Configs\\jp-free.ovpn\""));
+        assert!(args.contains("--ovpn-auth-file \"C:\\Users\\Test User\\AppData\\Local\\Temp\\auth.tmp\""));
         assert!(args.contains("--user-sid S-1-5-21-100-200-300-1001"));
     }
 
@@ -1657,7 +2604,7 @@ mod tests {
         st.opt_enable_headless_warp = false;
         assert!(!st.needs_uac_elevation());
         assert!(st
-            .build_batch_cli_args("S-1-5-21-1-2-3-1001", r"C:\pool.ini")
+            .build_batch_cli_args("S-1-5-21-1-2-3-1001", r"C:\pool.ini", None)
             .is_none());
     }
 
@@ -1682,29 +2629,29 @@ mod tests {
         st.wg_installed = true;
         st.sync_install_progress_banner();
         assert!(!st.installing_wg);
-        let (msg, is_err) = st.status_banner.as_ref().expect("banner set");
-        assert!(!is_err);
-        assert_eq!(msg, "WireGuard installed.");
-
-        // Concurrent installation transitions smoothly
-        st.wg_installed = false;
-        st.installing_warp = true;
-        st.installing_wg = true;
-        st.warp_installed = true;
-        st.sync_install_progress_banner();
-        assert!(!st.installing_warp);
-        assert!(st.installing_wg);
         assert_eq!(
             st.status_banner.as_ref().unwrap().0,
-            "Cloudflare WARP installed. Still installing WireGuard..."
+            "WireGuard installed — ready to configure."
         );
 
-        st.wg_installed = true;
+        // Concurrent OpenVPN + WARP completion
+        st.installing_warp = true;
+        st.installing_ovpn = true;
+        st.warp_installed = true;
         st.sync_install_progress_banner();
-        assert!(!st.installing_wg);
+        assert!(st
+            .status_banner
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("Remaining installs still running"));
+
+        st.ovpn_installed = true;
+        st.sync_install_progress_banner();
+        assert!(!st.installing_ovpn);
         assert_eq!(
             st.status_banner.as_ref().unwrap().0,
-            "Cloudflare WARP and WireGuard installed — click Next to configure."
+            "OpenVPN installed — ready to configure."
         );
     }
 }

@@ -1,4 +1,4 @@
-use crate::config::{to_wide, Mode, WarpEngine, APP_VERSION};
+use crate::config::{to_wide, Mode, WarpBackendStatus, APP_VERSION};
 use crate::fluent::{
     apply_fluent_dwm_chrome, draw_chameleon_mark, draw_fluent_button, draw_glyph,
     draw_indeterminate_progress, draw_nav_indicator, draw_status_dot, fluent_palette, make_font,
@@ -37,8 +37,8 @@ const ID_TIMER_COPY_FEEDBACK: usize = 202;
 const ID_TIMER_UPTIME: usize = 203;
 
 const FLY_W_DIP: i32 = 356;
-const FLY_H_WITH_VPN_DIP: i32 = 380;
-const FLY_H_NO_VPN_DIP: i32 = 340;
+const FLY_H_WITH_BAR_DIP: i32 = 380;
+const FLY_H_NO_BAR_DIP: i32 = 340;
 
 static FLYOUT_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_DISMISS_MS: AtomicU64 = AtomicU64::new(0);
@@ -54,13 +54,16 @@ pub struct FlyoutSnapshot {
     pub verified_ip: Option<String>,
     pub uptime: Option<String>,
     pub current_ssid: Option<String>,
-    pub warp_installed: bool,
-    pub warp_engine: WarpEngine,
+    pub warp_status: WarpBackendStatus,
+    pub missing_vpn_engine: bool,
     pub installed_vpn_count: usize,
     pub vpn_selection: String,
     pub active_vpn_label: Option<String>,
     pub active_vpn_rtt: Option<u32>,
     pub active_vpn_is_awg: bool,
+    pub pause_remaining: Option<String>,
+    pub kill_switch_on: bool,
+    pub ipv6_leak_warning: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +76,8 @@ enum HitFly {
     ModeVpn,
     VpnServerMenu,
     NextServer,
+    PauseMenu,
+    ResumeNow,
     Preferences,
     Exit,
 }
@@ -89,14 +94,19 @@ struct FlyoutWindowData {
     copied_feedback: bool,
     submenu_open: bool,
     vpn_btn_anchor: RECT,
+    pause_btn_anchor: RECT,
     prefs_btn_anchor: RECT,
 }
 
+fn has_quick_bar(snap: &FlyoutSnapshot) -> bool {
+    snap.installed_vpn_count > 0 || snap.active_mode == Mode::Warp || snap.pause_remaining.is_some()
+}
+
 fn flyout_height_dip(snap: &FlyoutSnapshot) -> i32 {
-    if snap.installed_vpn_count > 0 {
-        FLY_H_WITH_VPN_DIP
+    if has_quick_bar(snap) {
+        FLY_H_WITH_BAR_DIP
     } else {
-        FLY_H_NO_VPN_DIP
+        FLY_H_NO_BAR_DIP
     }
 }
 
@@ -171,11 +181,7 @@ pub fn open_flyout_force(main_hwnd: HWND) {
             } else {
                 96
             };
-            if d >= 96 {
-                d
-            } else {
-                96
-            }
+            if d >= 96 { d } else { 96 }
         };
 
         let win_w = s(FLY_W_DIP, dpi);
@@ -212,6 +218,7 @@ pub fn open_flyout_force(main_hwnd: HWND) {
             copied_feedback: false,
             submenu_open: false,
             vpn_btn_anchor: RECT::default(),
+            pause_btn_anchor: RECT::default(),
             prefs_btn_anchor: RECT::default(),
         }));
 
@@ -255,8 +262,11 @@ pub fn open_flyout_force(main_hwnd: HWND) {
 }
 
 fn format_mode_vpn_subtitle(snap: &FlyoutSnapshot) -> String {
+    if snap.missing_vpn_engine && snap.installed_vpn_count == 0 {
+        return "Engine uninstalled · Click to fix".to_string();
+    }
     if snap.installed_vpn_count == 0 {
-        return "No profiles · Click to add .conf".to_string();
+        return "No profiles · Click to add configs".to_string();
     }
     if snap.active_mode == Mode::Vpn {
         if let Some(ref lbl) = snap.active_vpn_label {
@@ -336,7 +346,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         &format!("v{APP_VERSION}"),
         pal.text_muted,
         f_small,
-        2, // DT_RIGHT
+        2,
     );
 
     // 2. Live Status Panel
@@ -347,6 +357,8 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
 
     let dot_color = if d.snap.switching {
         pal.accent
+    } else if d.snap.ipv6_leak_warning || d.snap.pause_remaining.is_some() {
+        pal.status_warn
     } else {
         match d.snap.icon_state {
             IconState::Error => pal.status_err,
@@ -392,6 +404,9 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         if let Some(ref ssid) = d.snap.current_ssid {
             parts.push(ssid.clone());
         }
+        if d.snap.ipv6_leak_warning {
+            parts.push("IPv6 leak!".to_string());
+        }
         if parts.is_empty() {
             "Ready".to_string()
         } else {
@@ -401,6 +416,8 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
 
     let sub_color = if d.copied_feedback {
         pal.status_ok
+    } else if d.snap.ipv6_leak_warning {
+        pal.status_warn
     } else if copy_hov {
         pal.accent
     } else {
@@ -454,11 +471,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
     let ver_hov = !d.snap.switching && d.hovered == Some(HitFly::Verify);
     let ver_press = !d.snap.switching && d.pressed == Some(HitFly::Verify);
     if ver_hov || ver_press {
-        let f = if ver_press {
-            pal.card_pressed
-        } else {
-            pal.card_hover
-        };
+        let f = if ver_press { pal.card_pressed } else { pal.card_hover };
         cv.round_box(ver_rc, s(4, dpi) as f32, f, pal.stroke, 1.0, 0.0);
     }
     draw_glyph(
@@ -500,12 +513,10 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         d.snap.active_mode
     };
 
-    let warp_sub = if !d.snap.warp_installed {
-        "Not installed · Click to configure"
-    } else if d.snap.warp_engine == WarpEngine::Masque {
-        "Official MASQUE · Headless"
-    } else {
-        "WireGuard fallback"
+    let warp_sub = match d.snap.warp_status {
+        WarpBackendStatus::Ready => "Official MASQUE · Headless",
+        WarpBackendStatus::Locked => "Needs 1-click unlock (UAC)",
+        WarpBackendStatus::NotInstalled => "Not installed · Click to install",
     };
     let vpn_sub = format_mode_vpn_subtitle(&d.snap);
 
@@ -542,9 +553,9 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
 
         let (fill, stroke, sheen) = if is_selected {
             (pal.card_active, pal.stroke_strong, card_sheen)
-        } else if press && !d.snap.switching {
+        } else if press {
             (pal.card_pressed, pal.stroke, 0.0)
-        } else if hov && !d.snap.switching {
+        } else if hov {
             (pal.card_hover, pal.stroke_strong, card_sheen)
         } else {
             (pal.card, pal.stroke, card_sheen)
@@ -564,7 +575,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
 
         let glyph_col = if is_selected {
             pal.accent
-        } else if hov && !d.snap.switching {
+        } else if hov {
             pal.text
         } else {
             pal.text_sec
@@ -583,33 +594,28 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             Some(("Connecting...", pal.accent))
         } else if !d.snap.switching && d.snap.active_mode == *m {
             Some(("Active", pal.text_sec))
+        } else if *m == Mode::Warp && d.snap.warp_status == WarpBackendStatus::NotInstalled {
+            Some(("Install", pal.accent))
+        } else if *m == Mode::Warp && d.snap.warp_status == WarpBackendStatus::Locked {
+            Some(("Unlock", pal.status_warn))
+        } else if *m == Mode::Vpn
+            && d.snap.missing_vpn_engine
+            && d.snap.installed_vpn_count == 0
+        {
+            Some(("Fix", pal.status_warn))
         } else {
             None
         };
-        let label_r_pad = if right_lbl.is_some() {
-            s(88, dpi)
-        } else {
-            s(14, dpi)
-        };
+        let label_r_pad = if right_lbl.is_some() { s(88, dpi) } else { s(14, dpi) };
         cv.text_line(
-            pt(
-                crc.left + s(44, dpi),
-                cy + s(9, dpi),
-                inner_w - s(44, dpi) - label_r_pad,
-                s(20, dpi),
-            ),
+            pt(crc.left + s(44, dpi), cy + s(9, dpi), inner_w - s(44, dpi) - label_r_pad, s(20, dpi)),
             title,
             pal.text,
             f_card,
             0,
         );
         cv.text_line(
-            pt(
-                crc.left + s(44, dpi),
-                cy + s(29, dpi),
-                inner_w - s(44, dpi) - label_r_pad,
-                s(17, dpi),
-            ),
+            pt(crc.left + s(44, dpi), cy + s(29, dpi), inner_w - s(44, dpi) - label_r_pad, s(17, dpi)),
             sub,
             pal.text_sec,
             f_small,
@@ -621,7 +627,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
                 tag,
                 tcol,
                 f_small,
-                2, // DT_RIGHT
+                2,
             );
         }
 
@@ -630,76 +636,143 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         }
     }
 
-    // 4. Contextual VPN Quick Bar
-    if d.snap.installed_vpn_count > 0 {
+    // 4. Contextual Quick Bar (Servers / Pause / Resume)
+    if has_quick_bar(&d.snap) {
         let bar_y = cards_y0 + 3 * (card_h + card_gap) + s(4, dpi);
         let bar_h = s(32, dpi);
-        let show_next = d.snap.active_mode == Mode::Vpn && d.snap.installed_vpn_count > 1;
-        let next_w = s(96, dpi);
-        let gap = s(8, dpi);
-        let srv_w = if show_next {
-            inner_w - next_w - gap
-        } else {
-            inner_w
-        };
-
-        let srv_rc = pt(pad, bar_y, srv_w, bar_h);
-        let srv_hov = d.hovered == Some(HitFly::VpnServerMenu);
-        let srv_press = d.pressed == Some(HitFly::VpnServerMenu);
-        cv.round_box(
-            srv_rc,
-            s(4, dpi) as f32,
-            if srv_press {
-                pal.card_pressed
-            } else if srv_hov {
-                pal.card_hover
-            } else {
-                pal.card
-            },
-            if srv_hov && !srv_press {
-                pal.stroke_strong
-            } else {
-                pal.stroke
-            },
-            1.0,
-            if pal.dark && !srv_press { 0.08 } else { 0.0 },
-        );
-        let srv_lbl = format_server_button_label(&d.snap);
-        cv.text_line(
-            pt(srv_rc.left + s(11, dpi), bar_y, srv_w - s(30, dpi), bar_h),
-            &srv_lbl,
-            pal.text,
-            f_body,
-            0,
-        );
-        draw_glyph(
-            &mut cv,
-            srv_rc.right - s(14, dpi),
-            bar_y + bar_h / 2,
-            s(10, dpi),
-            GlyphKind::ChevronDown,
-            pal.text_sec,
-            dpi,
-        );
-        d.vpn_btn_anchor = srv_rc;
-        d.hits.push((srv_rc, HitFly::VpnServerMenu));
-
-        if show_next {
-            let next_rc = pt(srv_rc.right + gap, bar_y, next_w, bar_h);
+        if let Some(ref rem) = d.snap.pause_remaining {
+            let lbl_w = inner_w - s(112, dpi);
+            let st_box = pt(pad, bar_y, lbl_w - s(6, dpi), bar_h);
+            cv.round_box(st_box, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, 0.0);
+            cv.text_line(
+                pt(st_box.left + s(10, dpi), bar_y, lbl_w - s(20, dpi), bar_h),
+                &format!("Paused · {rem} left"),
+                pal.status_warn,
+                f_body,
+                0,
+            );
+            let res_rc = pt(pad + lbl_w, bar_y, s(112, dpi), bar_h);
             draw_fluent_button(
                 &mut cv,
-                next_rc,
-                "Next server",
-                ButtonKind::Standard,
-                d.hovered == Some(HitFly::NextServer),
-                d.pressed == Some(HitFly::NextServer),
-                d.snap.switching,
+                res_rc,
+                "Resume now",
+                ButtonKind::Accent,
+                d.hovered == Some(HitFly::ResumeNow),
+                d.pressed == Some(HitFly::ResumeNow),
+                false,
                 dpi,
                 f_body,
                 pal,
             );
-            if !d.snap.switching {
+            d.hits.push((res_rc, HitFly::ResumeNow));
+        } else if d.snap.active_mode == Mode::Warp && !d.snap.switching {
+            let pause_w = s(96, dpi);
+            let info_w = inner_w - pause_w - s(6, dpi);
+            let info_rc = pt(pad, bar_y, info_w, bar_h);
+            cv.round_box(info_rc, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, 0.0);
+            cv.text_line(
+                pt(info_rc.left + s(10, dpi), bar_y, info_w - s(16, dpi), bar_h),
+                "Need banking/CAPTCHA bypass?",
+                pal.text_sec,
+                f_small,
+                0,
+            );
+            let pause_rc = pt(info_rc.right + s(6, dpi), bar_y, pause_w, bar_h);
+            d.pause_btn_anchor = pause_rc;
+            draw_fluent_button(
+                &mut cv,
+                pause_rc,
+                "Pause ▾",
+                ButtonKind::Standard,
+                d.hovered == Some(HitFly::PauseMenu),
+                d.pressed == Some(HitFly::PauseMenu),
+                false,
+                dpi,
+                f_body,
+                pal,
+            );
+            d.hits.push((pause_rc, HitFly::PauseMenu));
+        } else if d.snap.installed_vpn_count > 0 {
+            let show_pause = d.snap.active_mode == Mode::Vpn && !d.snap.switching;
+            let show_next = show_pause && d.snap.installed_vpn_count > 1;
+            let pause_w = if show_pause { s(74, dpi) } else { 0 };
+            let next_w = if show_next { s(62, dpi) } else { 0 };
+            let gap = s(6, dpi);
+            let extra_w = (if show_next { next_w + gap } else { 0 })
+                + (if show_pause { pause_w + gap } else { 0 });
+            let srv_w = inner_w - extra_w;
+
+            let srv_rc = pt(pad, bar_y, srv_w, bar_h);
+            let srv_hov = d.hovered == Some(HitFly::VpnServerMenu);
+            let srv_press = d.pressed == Some(HitFly::VpnServerMenu);
+            cv.round_box(
+                srv_rc,
+                s(4, dpi) as f32,
+                if srv_press {
+                    pal.card_pressed
+                } else if srv_hov {
+                    pal.card_hover
+                } else {
+                    pal.card
+                },
+                if srv_hov && !srv_press { pal.stroke_strong } else { pal.stroke },
+                1.0,
+                if pal.dark && !srv_press { 0.08 } else { 0.0 },
+            );
+            let srv_lbl = format_server_button_label(&d.snap);
+            cv.text_line(
+                pt(srv_rc.left + s(10, dpi), bar_y, srv_w - s(26, dpi), bar_h),
+                &srv_lbl,
+                pal.text,
+                f_body,
+                0,
+            );
+            draw_glyph(
+                &mut cv,
+                srv_rc.right - s(13, dpi),
+                bar_y + bar_h / 2,
+                s(10, dpi),
+                GlyphKind::ChevronDown,
+                pal.text_sec,
+                dpi,
+            );
+            d.vpn_btn_anchor = srv_rc;
+            d.hits.push((srv_rc, HitFly::VpnServerMenu));
+
+            let mut cur_x = srv_rc.right + gap;
+            if show_next {
+                let next_rc = pt(cur_x, bar_y, next_w, bar_h);
+                draw_fluent_button(
+                    &mut cv,
+                    next_rc,
+                    "Next",
+                    ButtonKind::Standard,
+                    d.hovered == Some(HitFly::NextServer),
+                    d.pressed == Some(HitFly::NextServer),
+                    false,
+                    dpi,
+                    f_body,
+                    pal,
+                );
                 d.hits.push((next_rc, HitFly::NextServer));
+                cur_x = next_rc.right + gap;
+            }
+            if show_pause {
+                let pause_rc = pt(cur_x, bar_y, pause_w, bar_h);
+                d.pause_btn_anchor = pause_rc;
+                draw_fluent_button(
+                    &mut cv,
+                    pause_rc,
+                    "Pause ▾",
+                    ButtonKind::Standard,
+                    d.hovered == Some(HitFly::PauseMenu),
+                    d.pressed == Some(HitFly::PauseMenu),
+                    false,
+                    dpi,
+                    f_body,
+                    pal,
+                );
+                d.hits.push((pause_rc, HitFly::PauseMenu));
             }
         }
     }
@@ -726,16 +799,11 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
     );
     d.hits.push((pref_rc, HitFly::Preferences));
 
-    let setup_rc = pt(
-        pref_rc.right + s(4, dpi),
-        foot_y + s(6, dpi),
-        s(60, dpi),
-        s(28, dpi),
-    );
+    let setup_rc = pt(pref_rc.right + s(4, dpi), foot_y + s(6, dpi), s(72, dpi), s(28, dpi));
     draw_fluent_button(
         &mut cv,
         setup_rc,
-        "Setup",
+        "Manager",
         ButtonKind::Subtle,
         d.hovered == Some(HitFly::Wizard),
         d.pressed == Some(HitFly::Wizard),
@@ -746,12 +814,17 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
     );
     d.hits.push((setup_rc, HitFly::Wizard));
 
-    let exit_rc = pt(
-        cw - pad - s(52, dpi),
-        foot_y + s(6, dpi),
-        s(52, dpi),
-        s(28, dpi),
-    );
+    if d.snap.kill_switch_on {
+        cv.text_line(
+            pt(cw - pad - s(126, dpi), foot_y + s(6, dpi), s(70, dpi), s(28, dpi)),
+            "KS Armed",
+            pal.status_ok,
+            f_small,
+            2,
+        );
+    }
+
+    let exit_rc = pt(cw - pad - s(52, dpi), foot_y + s(6, dpi), s(52, dpi), s(28, dpi));
     draw_fluent_button(
         &mut cv,
         exit_rc,
@@ -790,18 +863,33 @@ unsafe fn handle_hit(hwnd: HWND, d: &mut FlyoutWindowData, hit: HitFly) {
             let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_MODE_NORMAL), LPARAM(0));
         }
         HitFly::ModeWarp => {
-            let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_MODE_WARP), LPARAM(0));
+            if d.snap.warp_status == WarpBackendStatus::NotInstalled {
+                let _ = DestroyWindow(hwnd);
+                let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_SETUP_WIZARD), LPARAM(0));
+            } else {
+                let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_MODE_WARP), LPARAM(0));
+            }
         }
         HitFly::ModeVpn => {
             let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_MODE_VPN), LPARAM(0));
         }
         HitFly::NextServer => {
-            let _ = PostMessageW(
-                main_hwnd,
-                WM_COMMAND,
-                WPARAM(crate::ID_NEXT_VPN_SERVER),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_NEXT_VPN_SERVER), LPARAM(0));
+        }
+        HitFly::PauseMenu => {
+            d.submenu_open = true;
+            let p = anchor_screen_point(hwnd, d.pause_btn_anchor);
+            let cmd = crate::show_pause_submenu_at(hwnd, p.x, p.y);
+            d.submenu_open = false;
+            if cmd != 0 {
+                let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                let _ = SetForegroundWindow(hwnd);
+            } else if GetForegroundWindow() != hwnd {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        HitFly::ResumeNow => {
+            let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_RESUME_PAUSE), LPARAM(0));
         }
         HitFly::Verify => {
             let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_VERIFY_NOW), LPARAM(0));
@@ -814,12 +902,7 @@ unsafe fn handle_hit(hwnd: HWND, d: &mut FlyoutWindowData, hit: HitFly) {
         }
         HitFly::Wizard => {
             let _ = DestroyWindow(hwnd);
-            let _ = PostMessageW(
-                main_hwnd,
-                WM_COMMAND,
-                WPARAM(crate::ID_SETUP_WIZARD),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_SETUP_WIZARD), LPARAM(0));
         }
         HitFly::Exit => {
             let _ = DestroyWindow(hwnd);
@@ -889,13 +972,12 @@ unsafe extern "system" fn flyout_wnd_proc(
             if !ptr.is_null() {
                 let d = &mut *ptr;
                 let prev_dark = d.snap.dark;
-                let prev_vpn_vis = d.snap.installed_vpn_count > 0;
+                let prev_bar = has_quick_bar(&d.snap);
                 d.snap = crate::snapshot_for_flyout();
                 if d.snap.dark != prev_dark {
                     apply_fluent_dwm_chrome(hwnd, d.snap.dark, true);
                 }
-                let now_vpn_vis = d.snap.installed_vpn_count > 0;
-                if now_vpn_vis != prev_vpn_vis {
+                if has_quick_bar(&d.snap) != prev_bar {
                     let mut rc = RECT::default();
                     let _ = GetWindowRect(hwnd, &mut rc);
                     let w = s(FLY_W_DIP, d.dpi);

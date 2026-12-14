@@ -3,6 +3,7 @@ use crate::scm::{query_state, start_service_and_wait, stop_service_and_wait, Svc
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -106,11 +107,17 @@ fn ensure_warp_registered() -> Result<(), String> {
     Ok(())
 }
 
-pub fn connect_official_warp() -> Result<(), String> {
+pub fn connect_official_warp(cancel_gen: &AtomicU64, my_gen: u64) -> Result<(), String> {
+    if warp_cli_path().is_none() || query_state(SVC_CF_WARP) == SvcState::Missing {
+        return Err("Cloudflare WARP is not installed".to_string());
+    }
+    if cancel_gen.load(Ordering::SeqCst) != my_gen {
+        return Err("CANCELLED".to_string());
+    }
+
     start_service_and_wait(SVC_CF_WARP, Duration::from_secs(12)).map_err(|e| {
-        if e.contains("access denied") {
-            "Access denied for CloudflareWARP — click Preferences -> Enable Headless WARP once"
-                .to_string()
+        if e.contains("access denied") || e.contains("0x80070005") {
+            "WARP_LOCKED".to_string()
         } else {
             e
         }
@@ -120,6 +127,9 @@ pub fn connect_official_warp() -> Result<(), String> {
     let mut current = WarpCliState::Unknown;
     let mut status_raw = String::new();
     while ipc_start.elapsed() < Duration::from_secs(6) {
+        if cancel_gen.load(Ordering::SeqCst) != my_gen {
+            return Err("CANCELLED".to_string());
+        }
         if let Ok(out) = run_warp_cli(&["status"], Duration::from_secs(4)) {
             let st = parse_warp_status(&out);
             status_raw = out;
@@ -128,15 +138,21 @@ pub fn connect_official_warp() -> Result<(), String> {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(250));
     }
 
+    if cancel_gen.load(Ordering::SeqCst) != my_gen {
+        return Err("CANCELLED".to_string());
+    }
     if current == WarpCliState::Connected {
         return Ok(());
     }
 
     if needs_warp_registration(&status_raw) {
         ensure_warp_registered()?;
+    }
+    if cancel_gen.load(Ordering::SeqCst) != my_gen {
+        return Err("CANCELLED".to_string());
     }
 
     if current != WarpCliState::Connecting {
@@ -152,15 +168,22 @@ pub fn connect_official_warp() -> Result<(), String> {
 
     let wait_start = Instant::now();
     while wait_start.elapsed() < Duration::from_secs(20) {
+        if cancel_gen.load(Ordering::SeqCst) != my_gen {
+            return Err("CANCELLED".to_string());
+        }
         if let Ok(st) = query_warp_status() {
             if st == WarpCliState::Connected {
                 return Ok(());
             }
         }
-        if query_state(SVC_CF_WARP) == SvcState::Stopped {
+        let svc_st = query_state(SVC_CF_WARP);
+        if svc_st == SvcState::Missing {
+            return Err("Cloudflare WARP was uninstalled".to_string());
+        }
+        if svc_st == SvcState::Stopped {
             return Err("CloudflareWARP service stopped while connecting".to_string());
         }
-        std::thread::sleep(Duration::from_millis(450));
+        std::thread::sleep(Duration::from_millis(250));
     }
 
     Err("Timed out waiting for Cloudflare WARP tunnel to connect".to_string())
@@ -186,9 +209,8 @@ pub fn disconnect_and_stop_official_warp() -> Result<(), String> {
     }
 
     stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(12)).map_err(|e| {
-        if e.contains("access denied") {
-            "Access denied stopping CloudflareWARP — click Preferences -> Enable Headless WARP once"
-                .to_string()
+        if e.contains("access denied") || e.contains("0x80070005") {
+            "WARP_LOCKED".to_string()
         } else {
             e
         }

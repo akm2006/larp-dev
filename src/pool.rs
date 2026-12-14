@@ -1,8 +1,10 @@
 use crate::config::app_data_dir;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::IpHelper::{
     IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
@@ -12,6 +14,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 pub enum TunnelEngine {
     WireGuard,
     AmneziaWg,
+    OpenVpn,
 }
 
 impl TunnelEngine {
@@ -19,13 +22,23 @@ impl TunnelEngine {
         match self {
             TunnelEngine::WireGuard => "wireguard",
             TunnelEngine::AmneziaWg => "amneziawg",
+            TunnelEngine::OpenVpn => "openvpn",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "amneziawg" | "awg" => TunnelEngine::AmneziaWg,
+            "openvpn" | "ovpn" => TunnelEngine::OpenVpn,
             _ => TunnelEngine::WireGuard,
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            TunnelEngine::WireGuard => "WG",
+            TunnelEngine::AmneziaWg => "AWG",
+            TunnelEngine::OpenVpn => "OVPN",
         }
     }
 }
@@ -38,6 +51,8 @@ pub struct VpnServer {
     pub country: String,
     pub endpoint_ip: String,
     pub engine: TunnelEngine,
+    pub endpoint_port: u16,
+    pub proto_tcp: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,8 +86,30 @@ pub fn parse_vpn_pool(text: &str) -> Vec<VpnServer> {
                 TunnelEngine::from_str(parts[5])
             } else if service_name.starts_with("AmneziaWGTunnel$") {
                 TunnelEngine::AmneziaWg
+            } else if service_name.starts_with("LarpOvpnTunnel$") {
+                TunnelEngine::OpenVpn
             } else {
                 TunnelEngine::WireGuard
+            };
+            let default_port = if engine == TunnelEngine::OpenVpn {
+                1194
+            } else {
+                51820
+            };
+            let (endpoint_port, proto_tcp) = if parts.len() >= 7 && !parts[6].is_empty() {
+                if let Some((p_str, pr)) = parts[6].split_once(':') {
+                    (
+                        p_str.trim().parse::<u16>().unwrap_or(default_port),
+                        pr.trim().eq_ignore_ascii_case("tcp"),
+                    )
+                } else {
+                    (
+                        parts[6].trim().parse::<u16>().unwrap_or(default_port),
+                        false,
+                    )
+                }
+            } else {
+                (default_port, false)
             };
             out.push(VpnServer {
                 id: parts[0].to_string(),
@@ -81,6 +118,8 @@ pub fn parse_vpn_pool(text: &str) -> Vec<VpnServer> {
                 country: parts[3].to_string(),
                 endpoint_ip: parts[4].to_string(),
                 engine,
+                endpoint_port,
+                proto_tcp,
             });
         }
     }
@@ -88,16 +127,20 @@ pub fn parse_vpn_pool(text: &str) -> Vec<VpnServer> {
 }
 
 pub fn serialize_vpn_pool(servers: &[VpnServer]) -> String {
-    let mut out = String::from("# id|service_name|display_label|country|endpoint_ip|engine\n");
+    let mut out =
+        String::from("# id|service_name|display_label|country|endpoint_ip|engine|port:proto\n");
     for s in servers {
+        let proto = if s.proto_tcp { "tcp" } else { "udp" };
         out.push_str(&format!(
-            "{}|{}|{}|{}|{}|{}\n",
+            "{}|{}|{}|{}|{}|{}|{}:{}\n",
             s.id.replace('|', " "),
             s.service_name,
             s.label.replace('|', " "),
             s.country.replace('|', " "),
             s.endpoint_ip,
             s.engine.as_str(),
+            s.endpoint_port,
+            proto,
         ));
     }
     out
@@ -214,21 +257,62 @@ pub fn resolve_endpoint_ipv4(host: &str) -> Option<Ipv4Addr> {
     None
 }
 
+pub fn resolve_endpoint_addrs(host: &str, port: u16) -> Vec<SocketAddr> {
+    let trimmed = host.trim();
+    if let Ok(ip) = IpAddr::from_str(trimmed) {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    if let Ok(addrs) = (trimmed, port).to_socket_addrs() {
+        return addrs.collect();
+    }
+    Vec::new()
+}
+
+pub fn probe_tcp_rtt(host: &str, port: u16, timeout_ms: u32) -> Option<u32> {
+    let addrs = resolve_endpoint_addrs(host, port);
+    let timeout = Duration::from_millis(timeout_ms as u64);
+    for addr in addrs {
+        let t0 = Instant::now();
+        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+            return Some(t0.elapsed().as_millis().max(1) as u32);
+        }
+    }
+    None
+}
+
 /// Probes all pool endpoints concurrently (~750 ms worst-case total) and returns ranked results.
-pub fn probe_pool(servers: &[VpnServer], exclude_id: Option<&str>) -> Vec<ProbeStat> {
+pub fn probe_pool(
+    servers: &[VpnServer],
+    exclude_id: Option<&str>,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Vec<ProbeStat> {
     let handles: Vec<_> = servers
         .iter()
         .cloned()
         .map(|srv| {
             std::thread::spawn(move || {
                 let mut rtts = Vec::with_capacity(2);
-                if let Some(ip) = resolve_endpoint_ipv4(&srv.endpoint_ip) {
+                if srv.proto_tcp {
+                    if let Some(r1) = probe_tcp_rtt(&srv.endpoint_ip, srv.endpoint_port, 700) {
+                        rtts.push(r1);
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                    if let Some(r2) = probe_tcp_rtt(&srv.endpoint_ip, srv.endpoint_port, 700) {
+                        rtts.push(r2);
+                    }
+                } else if let Some(ip) = resolve_endpoint_ipv4(&srv.endpoint_ip) {
                     if let Some(r1) = ping_ipv4(ip, 700) {
                         rtts.push(r1);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(80));
                     if let Some(r2) = ping_ipv4(ip, 700) {
                         rtts.push(r2);
+                    }
+                }
+                if rtts.is_empty() && srv.engine == TunnelEngine::OpenVpn && !srv.proto_tcp {
+                    // Some OpenVPN UDP servers block ICMP but listen on a companion TCP port
+                    if let Some(r1) = probe_tcp_rtt(&srv.endpoint_ip, srv.endpoint_port, 500) {
+                        rtts.push(r1);
                     }
                 }
                 let (avg_rtt_ms, jitter_ms, score) = compute_score(&rtts);
@@ -245,6 +329,11 @@ pub fn probe_pool(servers: &[VpnServer], exclude_id: Option<&str>) -> Vec<ProbeS
 
     let mut stats = Vec::with_capacity(handles.len());
     for h in handles {
+        if let Some((gen_ref, expected)) = cancel {
+            if gen_ref.load(Ordering::SeqCst) != expected {
+                break;
+            }
+        }
         if let Ok(st) = h.join() {
             stats.push(st);
         }
@@ -257,15 +346,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_5_and_6_column_vpn_pool_lines() {
-        let raw = "# header\nsg1|WireGuardTunnel$npmsg|Singapore #1|SG|149.50.211.154\n\n\
-                   awg1|AmneziaWGTunnel$larp_awg|Custom AWG|DE|203.0.113.10|amneziawg\n";
+    fn parses_5_6_and_7_column_vpn_pool_lines() {
+        let raw = "# header\nsg1|WireGuardTunnel$larp_sg1|Singapore #1|SG|198.51.100.10\n\n\
+                   awg1|AmneziaWGTunnel$larp_awg|Custom AWG|DE|203.0.113.10|amneziawg\n\
+                   jp1|LarpOvpnTunnel$larp_jp1|JP-FREE#12|JP|203.0.113.20|openvpn|443:tcp\n";
         let list = parse_vpn_pool(raw);
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
         assert_eq!(list[0].id, "sg1");
         assert_eq!(list[0].engine, TunnelEngine::WireGuard);
+        assert_eq!(list[0].endpoint_port, 51820);
+        assert!(!list[0].proto_tcp);
         assert_eq!(list[1].id, "awg1");
         assert_eq!(list[1].engine, TunnelEngine::AmneziaWg);
+        assert_eq!(list[2].id, "jp1");
+        assert_eq!(list[2].engine, TunnelEngine::OpenVpn);
+        assert_eq!(list[2].endpoint_port, 443);
+        assert!(list[2].proto_tcp);
 
         let rt = parse_vpn_pool(&serialize_vpn_pool(&list));
         assert_eq!(rt, list);
@@ -273,15 +369,15 @@ mod tests {
 
     #[test]
     fn converts_ipv4_to_win32_network_order() {
-        let ip = Ipv4Addr::new(149, 50, 211, 154);
-        assert_eq!(ipv4_to_win32_addr(ip).to_ne_bytes(), [149, 50, 211, 154]);
+        let ip = Ipv4Addr::new(198, 51, 100, 10);
+        assert_eq!(ipv4_to_win32_addr(ip).to_ne_bytes(), [198, 51, 100, 10]);
     }
 
     #[test]
     fn resolves_ip_literals_without_network() {
         assert_eq!(
-            resolve_endpoint_ipv4("149.50.211.154"),
-            Some(Ipv4Addr::new(149, 50, 211, 154))
+            resolve_endpoint_ipv4("198.51.100.10"),
+            Some(Ipv4Addr::new(198, 51, 100, 10))
         );
         assert_eq!(resolve_endpoint_ipv4("2001:db8::1"), None);
     }
@@ -298,6 +394,8 @@ mod tests {
                     country: "SG".to_string(),
                     endpoint_ip: "1.1.1.1".to_string(),
                     engine: TunnelEngine::WireGuard,
+                    endpoint_port: 51820,
+                    proto_tcp: false,
                 },
                 avg_rtt_ms,
                 jitter_ms,

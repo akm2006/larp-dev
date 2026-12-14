@@ -1,7 +1,7 @@
 ; LARP — Lightweight Adaptive Routing Panel (Inno Setup 6 Script)
 
 #define MyAppName "LARP"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.4.0"
 #define MyAppPublisher "LARP Contributors"
 #define MyAppURL "https://github.com/akm2006/larp"
 #define MyAppExeName "larp.exe"
@@ -36,6 +36,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Start LARP automatically when Windows starts"; GroupDescription: "Additional options:"
+Name: "assoc_vpn"; Description: "Associate .ovpn / .wg VPN files with LARP (and add right-click Import for .conf)"; GroupDescription: "Additional options:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional options:"; Flags: unchecked
 
 [Files]
@@ -50,6 +51,18 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LARP"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Classes\LARP.VpnProfile"; ValueType: string; ValueData: "LARP VPN Configuration"; Flags: uninsdeletekey; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\LARP.VpnProfile\DefaultIcon"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\LARP.VpnProfile\shell\open"; ValueType: string; ValueData: "Import into LARP"; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\LARP.VpnProfile\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\.ovpn"; ValueType: string; ValueData: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\.ovpn\OpenWithProgids"; ValueType: none; ValueName: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\.wg"; ValueType: string; ValueData: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\.wg\OpenWithProgids"; ValueType: none; ValueName: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\.conf\OpenWithProgids"; ValueType: none; ValueName: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP"; ValueType: string; ValueData: "Import into LARP"; Flags: uninsdeletekey; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP"; ValueName: "Icon"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_vpn
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--wizard"; Description: "Launch LARP First-Run Setup Wizard"; Flags: nowait postinstall skipifsilent

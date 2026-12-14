@@ -12,8 +12,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SVC_CF_WARP: &str = "CloudflareWARP";
-pub const SVC_WG_WARP: &str = "WireGuardTunnel$npmwarp";
+pub const SVC_KILLSWITCH: &str = "LarpKillSwitch";
 pub const PROGRAMDATA_DIR: &str = r"C:\ProgramData\LARP";
+pub const PROGRAMDATA_SVC_EXE: &str = r"C:\ProgramData\LARP\larp-svc.exe";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -57,25 +58,10 @@ impl Mode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarpEngine {
-    Masque,
-    WireGuard,
-}
-
-impl WarpEngine {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            WarpEngine::Masque => "masque",
-            WarpEngine::WireGuard => "wireguard",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "wireguard" | "wg" => WarpEngine::WireGuard,
-            _ => WarpEngine::Masque,
-        }
-    }
+pub enum WarpBackendStatus {
+    Ready,
+    Locked,
+    NotInstalled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +130,6 @@ impl ThemeMode {
 pub struct AppConfig {
     pub startup_mode: StartupMode,
     pub last_mode: Mode,
-    pub warp_engine: WarpEngine,
     pub vpn_selection: String,
     pub theme: ThemeMode,
     pub notifications: bool,
@@ -152,6 +137,7 @@ pub struct AppConfig {
     pub wifi_protect_mode: Mode,
     pub trusted_ssids: Vec<String>,
     pub hotkey_enabled: bool,
+    pub kill_switch: bool,
     pub setup_completed: bool,
 }
 
@@ -160,7 +146,6 @@ impl Default for AppConfig {
         Self {
             startup_mode: StartupMode::Normal,
             last_mode: Mode::Normal,
-            warp_engine: WarpEngine::Masque,
             vpn_selection: "auto".to_string(),
             theme: ThemeMode::System,
             notifications: true,
@@ -168,6 +153,7 @@ impl Default for AppConfig {
             wifi_protect_mode: Mode::Warp,
             trusted_ssids: Vec::new(),
             hotkey_enabled: false,
+            kill_switch: false,
             setup_completed: false,
         }
     }
@@ -237,6 +223,19 @@ pub fn warp_cli_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+pub fn openvpn_exe_path() -> Option<PathBuf> {
+    for candidate in [
+        r"C:\Program Files\OpenVPN\bin\openvpn.exe",
+        r"C:\Program Files (x86)\OpenVPN\bin\openvpn.exe",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 impl AppConfig {
     pub fn parse(content: &str) -> Self {
         let mut cfg = Self::default();
@@ -250,7 +249,6 @@ impl AppConfig {
                 match k.trim() {
                     "startup_mode" => cfg.startup_mode = StartupMode::from_str(v),
                     "last_mode" => cfg.last_mode = Mode::from_str(v),
-                    "warp_engine" => cfg.warp_engine = WarpEngine::from_str(v),
                     "vpn_selection" => {
                         let s = v.trim();
                         if !s.is_empty() {
@@ -275,6 +273,7 @@ impl AppConfig {
                             .collect();
                     }
                     "hotkey_enabled" => cfg.hotkey_enabled = v.trim() == "1",
+                    "kill_switch" => cfg.kill_switch = v.trim() == "1",
                     "setup_completed" => {
                         saw_setup_completed = true;
                         cfg.setup_completed = v.trim() == "1";
@@ -298,10 +297,9 @@ impl AppConfig {
             .map(|s| escape_ssid(s))
             .collect();
         format!(
-            "startup_mode={}\nlast_mode={}\nwarp_engine={}\nvpn_selection={}\ntheme={}\nnotifications={}\nwifi_autoprotect={}\nwifi_protect_mode={}\ntrusted_ssids={}\nhotkey_enabled={}\nsetup_completed={}\n",
+            "startup_mode={}\nlast_mode={}\nvpn_selection={}\ntheme={}\nnotifications={}\nwifi_autoprotect={}\nwifi_protect_mode={}\ntrusted_ssids={}\nhotkey_enabled={}\nkill_switch={}\nsetup_completed={}\n",
             self.startup_mode.as_str(),
             self.last_mode.as_str(),
-            self.warp_engine.as_str(),
             self.vpn_selection,
             self.theme.as_str(),
             if self.notifications { 1 } else { 0 },
@@ -312,6 +310,7 @@ impl AppConfig {
             },
             ssids.join(","),
             if self.hotkey_enabled { 1 } else { 0 },
+            if self.kill_switch { 1 } else { 0 },
             if self.setup_completed { 1 } else { 0 }
         )
     }
@@ -552,11 +551,10 @@ mod tests {
 
     #[test]
     fn config_roundtrip_and_escaped_ssids() {
-        let v1_raw = "# v1.0 config\nstartup_mode=last\nlast_mode=vpn\nnotifications=0\n";
+        let v1_raw = "# v1.0 config\nstartup_mode=last\nlast_mode=vpn\nwarp_engine=masque\nnotifications=0\n";
         let cfg = AppConfig::parse(v1_raw);
         assert_eq!(cfg.startup_mode, StartupMode::Last);
         assert_eq!(cfg.last_mode, Mode::Vpn);
-        assert_eq!(cfg.warp_engine, WarpEngine::Masque);
         assert_eq!(cfg.vpn_selection, "auto");
         assert_eq!(cfg.theme, ThemeMode::System);
         assert!(!cfg.notifications);
@@ -564,16 +562,17 @@ mod tests {
         assert_eq!(cfg.wifi_protect_mode, Mode::Warp);
         assert!(cfg.trusted_ssids.is_empty());
         assert!(!cfg.hotkey_enabled);
+        assert!(!cfg.kill_switch);
         assert!(cfg.setup_completed);
         assert!(!AppConfig::default().setup_completed);
 
         let mut cfg2 = cfg.clone();
-        cfg2.warp_engine = WarpEngine::WireGuard;
         cfg2.vpn_selection = "jp1".to_string();
         cfg2.theme = ThemeMode::Dark;
         cfg2.wifi_autoprotect = true;
         cfg2.wifi_protect_mode = Mode::Vpn;
         cfg2.hotkey_enabled = true;
+        cfg2.kill_switch = true;
         cfg2.trusted_ssids = vec![
             "Home, Wi-Fi".to_string(),
             "Office 100%".to_string(),
