@@ -320,8 +320,9 @@ unsafe fn install_dynamic_killswitch_filters(engine: HANDLE, rules: &KillSwitchR
     add_interface_type_permits(engine, IF_TYPE_TUNNEL, "Tunnel");
 
     if rules.allow_warp {
-        // Cloudflare WARP MASQUE/WG ingress (162.159.192.0/21) & client bootstrap API (162.159.137.0/24)
+        // Cloudflare WARP MASQUE/WG ingress (162.159.192.0/21, 188.114.96.0/22) & client bootstrap API (162.159.137.0/24)
         add_v4_cidr_permit(engine, "LARP WARP Ingress V4", Ipv4Addr::new(162, 159, 192, 0), 21);
+        add_v4_cidr_permit(engine, "LARP WARP Anycast Alt V4", Ipv4Addr::new(188, 114, 96, 0), 22);
         add_v4_cidr_permit(engine, "LARP WARP ClientCfg V4", Ipv4Addr::new(162, 159, 137, 0), 24);
         add_v6_cidr_permit(
             engine,

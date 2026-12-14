@@ -772,6 +772,7 @@ pub enum GlyphKind {
     Normal,
     Warp,
     Vpn,
+    Adaptive,
     Refresh,
     ChevronDown,
     Copy,
@@ -877,6 +878,13 @@ pub unsafe fn draw_glyph(
                         (-0.76, -0.58),
                     ];
                     sd_polyline(nx, ny, &pts, true)
+                }
+                GlyphKind::Adaptive => {
+                    let stem = sd_seg(nx, ny, -0.78, 0.0, -0.05, 0.0);
+                    let top = sd_polyline(nx, ny, &[(-0.05, 0.0), (0.35, -0.56), (0.76, -0.56)], false);
+                    let mid = sd_seg(nx, ny, -0.05, 0.0, 0.76, 0.0);
+                    let bot = sd_polyline(nx, ny, &[(-0.05, 0.0), (0.35, 0.56), (0.76, 0.56)], false);
+                    stem.min(top).min(mid).min(bot)
                 }
                 GlyphKind::Refresh => {
                     let rr = 0.78;

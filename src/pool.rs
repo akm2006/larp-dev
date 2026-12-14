@@ -12,6 +12,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TunnelEngine {
+    NativeWg,
     WireGuard,
     AmneziaWg,
     OpenVpn,
@@ -20,6 +21,7 @@ pub enum TunnelEngine {
 impl TunnelEngine {
     pub fn as_str(self) -> &'static str {
         match self {
+            TunnelEngine::NativeWg => "native_wg",
             TunnelEngine::WireGuard => "wireguard",
             TunnelEngine::AmneziaWg => "amneziawg",
             TunnelEngine::OpenVpn => "openvpn",
@@ -28,6 +30,7 @@ impl TunnelEngine {
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "native_wg" | "wgnt" => TunnelEngine::NativeWg,
             "amneziawg" | "awg" => TunnelEngine::AmneziaWg,
             "openvpn" | "ovpn" => TunnelEngine::OpenVpn,
             _ => TunnelEngine::WireGuard,
@@ -36,6 +39,7 @@ impl TunnelEngine {
 
     pub fn short_tag(self) -> &'static str {
         match self {
+            TunnelEngine::NativeWg => "WG",
             TunnelEngine::WireGuard => "WG",
             TunnelEngine::AmneziaWg => "AWG",
             TunnelEngine::OpenVpn => "OVPN",
@@ -84,6 +88,8 @@ pub fn parse_vpn_pool(text: &str) -> Vec<VpnServer> {
             let service_name = parts[1].to_string();
             let engine = if parts.len() >= 6 && !parts[5].is_empty() {
                 TunnelEngine::from_str(parts[5])
+            } else if service_name.starts_with("LarpWgTunnel$") {
+                TunnelEngine::NativeWg
             } else if service_name.starts_with("AmneziaWGTunnel$") {
                 TunnelEngine::AmneziaWg
             } else if service_name.starts_with("LarpOvpnTunnel$") {

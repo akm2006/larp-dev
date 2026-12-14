@@ -12,15 +12,21 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SVC_CF_WARP: &str = "CloudflareWARP";
+pub const SVC_NATIVE_WARP: &str = "LarpWgTunnel$larp_warp";
+pub const SVC_NATIVE_WARP_SEC: &str = "LarpWgTunnel$larp_warp_sec";
+pub const SVC_MASQUE_WARP: &str = "LarpMasqueTunnel$warp";
 pub const SVC_KILLSWITCH: &str = "LarpKillSwitch";
 pub const PROGRAMDATA_DIR: &str = r"C:\ProgramData\LARP";
 pub const PROGRAMDATA_SVC_EXE: &str = r"C:\ProgramData\LARP\larp-svc.exe";
+pub const PROGRAMDATA_WG_DLL: &str = r"C:\ProgramData\LARP\wireguard.dll";
+pub const PROGRAMDATA_WINTUN_DLL: &str = r"C:\ProgramData\LARP\wintun.dll";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     Warp,
     Vpn,
+    Adaptive,
 }
 
 impl Mode {
@@ -29,6 +35,7 @@ impl Mode {
             Mode::Normal => "normal",
             Mode::Warp => "warp",
             Mode::Vpn => "vpn",
+            Mode::Adaptive => "adaptive",
         }
     }
 
@@ -36,6 +43,7 @@ impl Mode {
         match s.trim().to_ascii_lowercase().as_str() {
             "warp" => Mode::Warp,
             "vpn" => Mode::Vpn,
+            "adaptive" | "tri" => Mode::Adaptive,
             _ => Mode::Normal,
         }
     }
@@ -45,6 +53,7 @@ impl Mode {
             Mode::Normal => "Normal Internet",
             Mode::Warp => "Cloudflare WARP",
             Mode::Vpn => "VPN Pool",
+            Mode::Adaptive => "Adaptive Tri-Plane",
         }
     }
 
@@ -53,6 +62,53 @@ impl Mode {
             Mode::Normal => "Normal",
             Mode::Warp => "WARP",
             Mode::Vpn => "VPN",
+            Mode::Adaptive => "Adaptive",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpTransport {
+    Auto,
+    KernelWg,
+    Masque443,
+    OfficialSvc,
+}
+
+impl WarpTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WarpTransport::Auto => "auto",
+            WarpTransport::KernelWg => "kernel_wg",
+            WarpTransport::Masque443 => "masque_443",
+            WarpTransport::OfficialSvc => "official",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "kernel_wg" | "wg" | "wgnt" => WarpTransport::KernelWg,
+            "masque_443" | "masque" => WarpTransport::Masque443,
+            "official" => WarpTransport::OfficialSvc,
+            _ => WarpTransport::Auto,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            WarpTransport::Auto => "Auto (WG -> :443)",
+            WarpTransport::KernelWg => "Kernel WGNT",
+            WarpTransport::Masque443 => "MASQUE :443",
+            WarpTransport::OfficialSvc => "Official Svc",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            WarpTransport::Auto => WarpTransport::KernelWg,
+            WarpTransport::KernelWg => WarpTransport::Masque443,
+            WarpTransport::Masque443 => WarpTransport::OfficialSvc,
+            WarpTransport::OfficialSvc => WarpTransport::Auto,
         }
     }
 }
@@ -69,6 +125,7 @@ pub enum StartupMode {
     Normal,
     Warp,
     Vpn,
+    Adaptive,
     Last,
 }
 
@@ -78,6 +135,7 @@ impl StartupMode {
             StartupMode::Normal => "normal",
             StartupMode::Warp => "warp",
             StartupMode::Vpn => "vpn",
+            StartupMode::Adaptive => "adaptive",
             StartupMode::Last => "last",
         }
     }
@@ -86,6 +144,7 @@ impl StartupMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "warp" => StartupMode::Warp,
             "vpn" => StartupMode::Vpn,
+            "adaptive" => StartupMode::Adaptive,
             "last" => StartupMode::Last,
             _ => StartupMode::Normal,
         }
@@ -96,6 +155,7 @@ impl StartupMode {
             StartupMode::Normal => Mode::Normal,
             StartupMode::Warp => Mode::Warp,
             StartupMode::Vpn => Mode::Vpn,
+            StartupMode::Adaptive => Mode::Adaptive,
             StartupMode::Last => last_mode,
         }
     }
@@ -138,6 +198,7 @@ pub struct AppConfig {
     pub trusted_ssids: Vec<String>,
     pub hotkey_enabled: bool,
     pub kill_switch: bool,
+    pub warp_transport: WarpTransport,
     pub setup_completed: bool,
 }
 
@@ -154,6 +215,7 @@ impl Default for AppConfig {
             trusted_ssids: Vec::new(),
             hotkey_enabled: false,
             kill_switch: false,
+            warp_transport: WarpTransport::Auto,
             setup_completed: false,
         }
     }
@@ -236,6 +298,34 @@ pub fn openvpn_exe_path() -> Option<PathBuf> {
     None
 }
 
+fn find_bundled_driver_dll(name: &str) -> Option<PathBuf> {
+    let pd = PathBuf::from(PROGRAMDATA_DIR).join(name);
+    if pd.is_file() {
+        return Some(pd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("drivers").join("amd64").join(name);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+            let flat = dir.join(name);
+            if flat.is_file() {
+                return Some(flat);
+            }
+        }
+    }
+    None
+}
+
+pub fn wireguard_dll_path() -> Option<PathBuf> {
+    find_bundled_driver_dll("wireguard.dll")
+}
+
+pub fn wintun_dll_path() -> Option<PathBuf> {
+    find_bundled_driver_dll("wintun.dll")
+}
+
 impl AppConfig {
     pub fn parse(content: &str) -> Self {
         let mut cfg = Self::default();
@@ -274,6 +364,7 @@ impl AppConfig {
                     }
                     "hotkey_enabled" => cfg.hotkey_enabled = v.trim() == "1",
                     "kill_switch" => cfg.kill_switch = v.trim() == "1",
+                    "warp_transport" => cfg.warp_transport = WarpTransport::from_str(v),
                     "setup_completed" => {
                         saw_setup_completed = true;
                         cfg.setup_completed = v.trim() == "1";
@@ -297,7 +388,7 @@ impl AppConfig {
             .map(|s| escape_ssid(s))
             .collect();
         format!(
-            "startup_mode={}\nlast_mode={}\nvpn_selection={}\ntheme={}\nnotifications={}\nwifi_autoprotect={}\nwifi_protect_mode={}\ntrusted_ssids={}\nhotkey_enabled={}\nkill_switch={}\nsetup_completed={}\n",
+            "startup_mode={}\nlast_mode={}\nvpn_selection={}\ntheme={}\nnotifications={}\nwifi_autoprotect={}\nwifi_protect_mode={}\ntrusted_ssids={}\nhotkey_enabled={}\nkill_switch={}\nwarp_transport={}\nsetup_completed={}\n",
             self.startup_mode.as_str(),
             self.last_mode.as_str(),
             self.vpn_selection,
@@ -311,6 +402,7 @@ impl AppConfig {
             ssids.join(","),
             if self.hotkey_enabled { 1 } else { 0 },
             if self.kill_switch { 1 } else { 0 },
+            self.warp_transport.as_str(),
             if self.setup_completed { 1 } else { 0 }
         )
     }

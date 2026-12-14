@@ -1,7 +1,7 @@
 ; LARP — Lightweight Adaptive Routing Panel (Inno Setup 6 Script)
 
 #define MyAppName "LARP"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "LARP Contributors"
 #define MyAppURL "https://github.com/akm2006/larp"
 #define MyAppExeName "larp.exe"
@@ -41,6 +41,10 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\drivers\amd64\wireguard.dll"; DestDir: "{app}\drivers\amd64"; Flags: ignoreversion
+Source: "..\drivers\amd64\wintun.dll"; DestDir: "{app}\drivers\amd64"; Flags: ignoreversion
+Source: "..\drivers\WIREGUARD-PREBUILT-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\drivers\WINTUN-PREBUILT-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 

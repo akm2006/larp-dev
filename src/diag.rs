@@ -1,8 +1,10 @@
 use crate::config::{
     amneziawg_exe_path, config_path, log_path, openvpn_exe_path, to_wide, warp_cli_path,
-    wireguard_exe_path, AppConfig, Mode, APP_VERSION, SVC_CF_WARP, SVC_KILLSWITCH,
+    wireguard_dll_path, wireguard_exe_path, wintun_dll_path, AppConfig, Mode, APP_VERSION,
+    SVC_CF_WARP, SVC_KILLSWITCH, SVC_MASQUE_WARP, SVC_NATIVE_WARP,
 };
 use crate::pool::VpnServer;
+use crate::rules::AdaptiveConfig;
 use crate::scm::{query_state, SvcState};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -174,23 +176,36 @@ pub fn build_diagnostics_report(
 
     let win_build = read_windows_build_string();
     let cf_svc = query_state(SVC_CF_WARP);
+    let native_warp_svc = query_state(SVC_NATIVE_WARP);
+    let masque_svc = query_state(SVC_MASQUE_WARP);
     let ks_svc = query_state(SVC_KILLSWITCH);
+    let wg_dll_ok = wireguard_dll_path().is_some();
+    let wt_dll_ok = wintun_dll_path().is_some();
     let wg_ok = wireguard_exe_path().is_some();
     let awg_ok = amneziawg_exe_path().is_some();
     let ovpn_ok = openvpn_exe_path().is_some();
     let warp_cli_ok = warp_cli_path().is_some();
+    let ad = AdaptiveConfig::load();
 
     let mut report = String::new();
     report.push_str("=== LARP Diagnostics (Privacy-Sanitized) ===\n");
     report.push_str(&format!("LARP Version : {APP_VERSION}\n"));
     report.push_str(&format!("Windows Build: {win_build}\n"));
     report.push_str(&format!(
-        "Active Mode  : {:?} (active_vpn={:?})\n",
-        active_mode, active_vpn_id
+        "Active Mode  : {:?} (active_vpn={:?}, warp_transport={:?})\n",
+        active_mode, active_vpn_id, cfg.warp_transport
     ));
     report.push_str(&format!("Status Line  : {status_line}\n"));
     report.push_str(&format!(
-        "Backends     : CloudflareWARP={cf_svc:?}, warp-cli={warp_cli_ok}, wireguard={wg_ok}, openvpn={ovpn_ok}, amneziawg={awg_ok}, killswitch={ks_svc:?}\n"
+        "Adaptive Mode: enabled={} default={} dpi={} packs={} custom_rules={}\n",
+        ad.enabled,
+        ad.default_plane.as_str(),
+        ad.dpi_shield_on_direct,
+        ad.enabled_packs.len(),
+        ad.custom_rules.len()
+    ));
+    report.push_str(&format!(
+        "Backends     : NativeWARP={native_warp_svc:?}, Masque443={masque_svc:?}, wg_dll={wg_dll_ok}, wintun_dll={wt_dll_ok}, CloudflareWARP={cf_svc:?}, warp-cli={warp_cli_ok}, wireguard={wg_ok}, openvpn={ovpn_ok}, amneziawg={awg_ok}, killswitch={ks_svc:?}\n"
     ));
 
     report.push_str("\n--- Pool Summary (endpoints omitted) ---\n");

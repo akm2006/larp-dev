@@ -1,11 +1,15 @@
+use crate::adaptive::restore_system_pac;
 use crate::config::{
     amneziawg_exe_path, app_data_dir, local_timestamp, openvpn_exe_path, set_autostart, to_wide,
-    warp_cli_path, wireguard_exe_path, WarpBackendStatus, APP_VERSION, PROGRAMDATA_DIR,
-    PROGRAMDATA_SVC_EXE, SVC_CF_WARP, SVC_KILLSWITCH,
+    warp_cli_path, wireguard_dll_path, wireguard_exe_path, wintun_dll_path, WarpBackendStatus,
+    APP_VERSION, PROGRAMDATA_DIR, PROGRAMDATA_SVC_EXE, PROGRAMDATA_WG_DLL,
+    PROGRAMDATA_WINTUN_DLL, SVC_CF_WARP, SVC_KILLSWITCH, SVC_MASQUE_WARP, SVC_NATIVE_WARP,
+    SVC_NATIVE_WARP_SEC,
 };
 use crate::killswitch::{
     killswitch_state_path, run_killswitch_service, serialize_killswitch_state, KillSwitchRules,
 };
+use crate::masque::run_masque_service;
 use crate::ovpn_svc::{is_valid_tunnel_name, run_ovpn_service};
 use crate::pool::{
     load_vpn_pool_from, resolve_endpoint_addrs, save_vpn_pool_to, vpn_pool_path, TunnelEngine,
@@ -16,6 +20,10 @@ use crate::scm::{
     grant_user_service_control_sddl, query_state, set_service_sddl, stop_service_and_wait,
     SvcState,
 };
+use crate::warp_native::{
+    is_native_warp_provisioned, provision_native_warp, rescan_native_warp_endpoint,
+};
+use crate::wgnt::run_wg_service;
 use std::fs;
 use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
@@ -1014,12 +1022,12 @@ pub fn launch_winget_install(package_id: &str) -> Result<(), String> {
     }
 }
 
-pub fn can_control_warp_without_admin() -> bool {
+fn can_control_service_without_admin(svc_name: &str) -> bool {
     unsafe {
         let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
             return false;
         };
-        let wide = to_wide(SVC_CF_WARP);
+        let wide = to_wide(svc_name);
         let ok = match OpenServiceW(
             scm,
             PCWSTR(wide.as_ptr()),
@@ -1036,14 +1044,35 @@ pub fn can_control_warp_without_admin() -> bool {
     }
 }
 
-pub fn warp_backend_status() -> WarpBackendStatus {
-    if warp_cli_path().is_none() || query_state(SVC_CF_WARP) == SvcState::Missing {
-        WarpBackendStatus::NotInstalled
-    } else if can_control_warp_without_admin() {
-        WarpBackendStatus::Ready
-    } else {
-        WarpBackendStatus::Locked
+pub fn can_control_warp_without_admin() -> bool {
+    if is_native_warp_provisioned()
+        && wireguard_dll_path().is_some()
+        && query_state(SVC_NATIVE_WARP) != SvcState::Missing
+    {
+        return can_control_service_without_admin(SVC_NATIVE_WARP);
     }
+    can_control_service_without_admin(SVC_CF_WARP)
+}
+
+pub fn warp_backend_status() -> WarpBackendStatus {
+    if is_native_warp_provisioned()
+        && wireguard_dll_path().is_some()
+        && query_state(SVC_NATIVE_WARP) != SvcState::Missing
+    {
+        return if can_control_service_without_admin(SVC_NATIVE_WARP) {
+            WarpBackendStatus::Ready
+        } else {
+            WarpBackendStatus::Locked
+        };
+    }
+    if warp_cli_path().is_some() && query_state(SVC_CF_WARP) != SvcState::Missing {
+        return if can_control_service_without_admin(SVC_CF_WARP) {
+            WarpBackendStatus::Ready
+        } else {
+            WarpBackendStatus::Locked
+        };
+    }
+    WarpBackendStatus::NotInstalled
 }
 
 pub fn has_flag(flag: &str) -> bool {
@@ -1111,17 +1140,29 @@ fn ensure_locked_programdata_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Copies the running exe into ACL-locked `C:\ProgramData\LARP\larp-svc.exe` so LOCALSYSTEM services never run from user-writable AppData.
+fn sync_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
+    if src == dst {
+        return Ok(());
+    }
+    let tmp = dst.with_extension("sync.tmp");
+    fs::copy(src, &tmp).map_err(|e| format!("Failed staging {}: {e}", dst.display()))?;
+    if fs::rename(&tmp, dst).is_err() {
+        fs::copy(src, dst).map_err(|e| format!("Failed updating {}: {e}", dst.display()))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+/// Copies the running exe + embedded driver DLLs into ACL-locked `C:\ProgramData\LARP` so LOCALSYSTEM services never load user-writable binaries.
 fn sync_locked_service_host_binary(_pd_dir: &Path) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let dst = PathBuf::from(PROGRAMDATA_SVC_EXE);
-    if cur != dst {
-        let tmp = dst.with_extension("exe.tmp");
-        fs::copy(&cur, &tmp).map_err(|e| format!("Failed staging larp-svc.exe: {e}"))?;
-        if fs::rename(&tmp, &dst).is_err() {
-            let _ = fs::copy(&cur, &dst).map_err(|e| format!("Failed updating larp-svc.exe: {e}"))?;
-            let _ = fs::remove_file(&tmp);
-        }
+    sync_file_atomically(&cur, &dst)?;
+    if let Some(wg_dll) = wireguard_dll_path() {
+        sync_file_atomically(&wg_dll, Path::new(PROGRAMDATA_WG_DLL))?;
+    }
+    if let Some(wt_dll) = wintun_dll_path() {
+        sync_file_atomically(&wt_dll, Path::new(PROGRAMDATA_WINTUN_DLL))?;
     }
     Ok(dst)
 }
@@ -1208,6 +1249,7 @@ fn collect_conf_files(inputs: &[String]) -> Result<(Vec<PathBuf>, Vec<TempExtrac
 
 fn service_name_for(engine: TunnelEngine, tunnel_name: &str) -> String {
     match engine {
+        TunnelEngine::NativeWg => format!("LarpWgTunnel${tunnel_name}"),
         TunnelEngine::WireGuard => format!("WireGuardTunnel${tunnel_name}"),
         TunnelEngine::AmneziaWg => format!("AmneziaWGTunnel${tunnel_name}"),
         TunnelEngine::OpenVpn => format!("LarpOvpnTunnel${tunnel_name}"),
@@ -1216,6 +1258,9 @@ fn service_name_for(engine: TunnelEngine, tunnel_name: &str) -> String {
 
 fn exe_for(engine: TunnelEngine) -> Result<PathBuf, String> {
     match engine {
+        TunnelEngine::NativeWg => wireguard_dll_path().ok_or_else(|| {
+            "Bundled wireguard.dll is missing from LARP installation".to_string()
+        }),
         TunnelEngine::WireGuard => wireguard_exe_path().ok_or_else(|| {
             "WireGuard for Windows (C:\\Program Files\\WireGuard\\wireguard.exe) is not installed"
                 .to_string()
@@ -1294,7 +1339,7 @@ pub fn run_import(
             return Err(format!("Generated tunnel id '{tunnel_name}' invalid"));
         }
 
-        let (parsed, service_name) = if is_ovpn {
+        let (mut parsed, service_name) = if is_ovpn {
             let _ = exe_for(TunnelEngine::OpenVpn)?;
             let svc_host = sync_locked_service_host_binary(&pd_dir)?;
             let auth_dst = pd_dir.join(format!("{tunnel_name}.auth"));
@@ -1327,27 +1372,56 @@ pub fn run_import(
             )?;
             (parsed, svc_name)
         } else {
-            let parsed = sanitize_wireguard_conf(&raw, stem, force_mtu_1280)?;
-            let exe = exe_for(parsed.engine)?;
-            let svc_name = service_name_for(parsed.engine, &tunnel_name);
+            let mut parsed = sanitize_wireguard_conf(&raw, stem, force_mtu_1280)?;
+            if parsed.engine == TunnelEngine::WireGuard && wireguard_dll_path().is_some() {
+                parsed.engine = TunnelEngine::NativeWg;
+            }
             let conf_dst = pd_dir.join(format!("{tunnel_name}.conf"));
-            if query_state(&svc_name) != SvcState::Missing {
+            if parsed.engine == TunnelEngine::NativeWg {
+                let svc_host = sync_locked_service_host_binary(&pd_dir)?;
+                let svc_name = service_name_for(TunnelEngine::NativeWg, &tunnel_name);
+                let svc_sec = format!("{svc_name}_sec");
                 let _ = stop_service_and_wait(&svc_name, Duration::from_secs(8));
-                let _ = run_hidden(&exe, &["/uninstalltunnelservice", &tunnel_name]);
+                let _ = stop_service_and_wait(&svc_sec, Duration::from_secs(8));
+                fs::write(&conf_dst, &parsed.sanitized_text)
+                    .map_err(|e| format!("Failed writing {}: {e}", conf_dst.display()))?;
+                let bin_cmd = format!("\"{}\" --wg-service {tunnel_name}", svc_host.display());
+                let bin_sec = format!("\"{}\" --wg-service-sec {tunnel_name}", svc_host.display());
+                create_or_update_demand_service(
+                    &svc_name,
+                    &format!("LARP WireGuardNT ({})", parsed.label),
+                    &bin_cmd,
+                    user_sid,
+                )?;
+                create_or_update_demand_service(
+                    &svc_sec,
+                    &format!("LARP Adaptive WireGuardNT ({})", parsed.label),
+                    &bin_sec,
+                    user_sid,
+                )?;
+                (parsed, svc_name)
+            } else {
+                let exe = exe_for(parsed.engine)?;
+                let svc_name = service_name_for(parsed.engine, &tunnel_name);
+                if query_state(&svc_name) != SvcState::Missing {
+                    let _ = stop_service_and_wait(&svc_name, Duration::from_secs(8));
+                    let _ = run_hidden(&exe, &["/uninstalltunnelservice", &tunnel_name]);
+                }
+                fs::write(&conf_dst, &parsed.sanitized_text)
+                    .map_err(|e| format!("Failed writing {}: {e}", conf_dst.display()))?;
+                let conf_str = conf_dst.to_string_lossy().into_owned();
+                run_hidden(&exe, &["/installtunnelservice", &conf_str])?;
+                let _ = run_hidden(Path::new("sc.exe"), &["config", &svc_name, "start=", "demand"]);
+                if let Err(e) = stop_service_and_wait(&svc_name, Duration::from_secs(12)) {
+                    append_setup_log(&format!("Warning stopping newly imported {svc_name}: {e}"));
+                }
+                let base_sddl = get_service_sddl(&svc_name)?;
+                let new_sddl = grant_user_service_control_sddl(&base_sddl, user_sid)?;
+                set_service_sddl(&svc_name, &new_sddl)?;
+                (parsed, svc_name)
             }
-            fs::write(&conf_dst, &parsed.sanitized_text)
-                .map_err(|e| format!("Failed writing {}: {e}", conf_dst.display()))?;
-            let conf_str = conf_dst.to_string_lossy().into_owned();
-            run_hidden(&exe, &["/installtunnelservice", &conf_str])?;
-            let _ = run_hidden(Path::new("sc.exe"), &["config", &svc_name, "start=", "demand"]);
-            if let Err(e) = stop_service_and_wait(&svc_name, Duration::from_secs(12)) {
-                append_setup_log(&format!("Warning stopping newly imported {svc_name}: {e}"));
-            }
-            let base_sddl = get_service_sddl(&svc_name)?;
-            let new_sddl = grant_user_service_control_sddl(&base_sddl, user_sid)?;
-            set_service_sddl(&svc_name, &new_sddl)?;
-            (parsed, svc_name)
         };
+        let _ = &mut parsed;
 
         imported_services.push(service_name.clone());
         let entry = VpnServer {
@@ -1400,6 +1474,12 @@ pub fn run_remove(id: &str, pool_path: &Path) -> Result<(), String> {
                 let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn")));
                 let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.auth")));
                 let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn.log")));
+            }
+            TunnelEngine::NativeWg => {
+                let _ = stop_service_and_wait(&format!("{}_sec", srv.service_name), Duration::from_secs(8));
+                let _ = delete_service_if_exists(&srv.service_name);
+                let _ = delete_service_if_exists(&format!("{}_sec", srv.service_name));
+                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.conf")));
             }
             TunnelEngine::WireGuard | TunnelEngine::AmneziaWg => {
                 if let Ok(exe) = exe_for(srv.engine) {
@@ -1668,6 +1748,51 @@ pub fn run_disable_warp() -> Result<(), String> {
     Ok(())
 }
 
+pub fn run_provision_warp(user_sid: &str, license_key: Option<&str>) -> Result<(), String> {
+    if !is_valid_user_sid(user_sid) {
+        return Err(format!("Invalid user SID: {user_sid}"));
+    }
+    let pd_dir = ensure_locked_programdata_dir()?;
+    let svc_host = sync_locked_service_host_binary(&pd_dir)?;
+    if !Path::new(PROGRAMDATA_WG_DLL).is_file() {
+        return Err("wireguard.dll missing — cannot provision native WireGuardNT WARP".to_string());
+    }
+    let _acc = provision_native_warp(license_key)?;
+
+    let wg_cmd = format!("\"{}\" --wg-service larp_warp", svc_host.display());
+    let wg_sec_cmd = format!("\"{}\" --wg-service-sec larp_warp", svc_host.display());
+    create_or_update_demand_service(
+        SVC_NATIVE_WARP,
+        "LARP Native Cloudflare WARP (WireGuardNT)",
+        &wg_cmd,
+        user_sid,
+    )?;
+    create_or_update_demand_service(
+        SVC_NATIVE_WARP_SEC,
+        "LARP Adaptive Cloudflare WARP",
+        &wg_sec_cmd,
+        user_sid,
+    )?;
+    if Path::new(PROGRAMDATA_WINTUN_DLL).is_file() {
+        let mq_cmd = format!("\"{}\" --masque-service", svc_host.display());
+        create_or_update_demand_service(
+            SVC_MASQUE_WARP,
+            "LARP Native Cloudflare WARP (MASQUE :443)",
+            &mq_cmd,
+            user_sid,
+        )?;
+    }
+    append_setup_log(&format!("Provisioned Native WARP + MASQUE :443 for {user_sid}"));
+    notify_running_tray_reload();
+    Ok(())
+}
+
+pub fn run_rescan_warp() -> Result<(), String> {
+    let _ = rescan_native_warp_endpoint()?;
+    notify_running_tray_reload();
+    Ok(())
+}
+
 pub fn run_enable_killswitch(user_sid: &str, pool_path: &Path) -> Result<(), String> {
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
@@ -1706,6 +1831,11 @@ pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
                     TunnelEngine::OpenVpn => {
                         let _ = delete_service_if_exists(&srv.service_name);
                     }
+                    TunnelEngine::NativeWg => {
+                        let _ = stop_service_and_wait(&format!("{}_sec", srv.service_name), Duration::from_secs(8));
+                        let _ = delete_service_if_exists(&srv.service_name);
+                        let _ = delete_service_if_exists(&format!("{}_sec", srv.service_name));
+                    }
                     TunnelEngine::WireGuard | TunnelEngine::AmneziaWg => {
                         if let Ok(exe) = exe_for(srv.engine) {
                             let _ = run_hidden(&exe, &["/uninstalltunnelservice", tunnel_name]);
@@ -1715,7 +1845,14 @@ pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
             }
         }
     }
+    let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6));
+    let _ = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(6));
+    let _ = stop_service_and_wait(SVC_MASQUE_WARP, Duration::from_secs(6));
+    let _ = delete_service_if_exists(SVC_NATIVE_WARP);
+    let _ = delete_service_if_exists(SVC_NATIVE_WARP_SEC);
+    let _ = delete_service_if_exists(SVC_MASQUE_WARP);
     let _ = delete_service_if_exists(SVC_KILLSWITCH);
+    restore_system_pac();
     if PathBuf::from(PROGRAMDATA_DIR).join(WARP_SDDL_BACKUP).exists() {
         let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(8));
         let _ = run_disable_warp();
@@ -2006,6 +2143,9 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut rename_pair: Option<(String, String)> = None;
     let mut enable_warp = false;
     let mut install_warp = false;
+    let mut provision_warp = false;
+    let mut warp_license: Option<String> = None;
+    let mut rescan_warp = false;
     let mut disable_warp = false;
     let mut enable_killswitch = false;
     let mut disable_killswitch = false;
@@ -2014,6 +2154,9 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut show_wizard = false;
     let mut show_flyout = false;
     let mut ovpn_service: Option<String> = None;
+    let mut wg_service: Option<String> = None;
+    let mut wg_service_sec: Option<String> = None;
+    let mut masque_service = false;
     let mut killswitch_service = false;
     let mut ovpn_auth_file: Option<PathBuf> = None;
     let mut user_sid: Option<String> = None;
@@ -2030,20 +2173,40 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
                     continue;
                 }
             }
+            "--wg-service" => {
+                if let Some(name) = args.get(i + 1) {
+                    wg_service = Some(name.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--wg-service-sec" => {
+                if let Some(name) = args.get(i + 1) {
+                    wg_service_sec = Some(name.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--masque-service" => masque_service = true,
             "--killswitch-service" => killswitch_service = true,
             "--version" | "-V" => {
-                println!("larp {APP_VERSION}");
+                use std::io::Write;
+                let _ = writeln!(std::io::stdout(), "larp {APP_VERSION}");
                 return Some(CliStartupAction::Exit(0));
             }
             "--help" | "-h" => {
-                println!(
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stdout(),
                     "LARP {APP_VERSION} — Lightweight Adaptive Routing Panel\n\
                      Usage:\n  larp.exe                              Start tray app\n  \
                      larp.exe <profile.ovpn|.conf|.zip>    Open & stage VPN file(s)\n  \
                      larp.exe --wizard                     Open LARP Manager\n  \
                      larp.exe --import <path>...           Import .conf/.wg/.ovpn/.zip\n  \
                      larp.exe --remove <id>                Remove an imported tunnel\n  \
-                     larp.exe --install-warp               Install & tame Cloudflare WARP\n  \
+                     larp.exe --provision-warp             Self-enroll zero-bloat Native WARP\n  \
+                     larp.exe --rescan-warp                Re-scan fastest Cloudflare Anycast IP\n  \
+                     larp.exe --install-warp               Install & tame official Cloudflare WARP\n  \
                      larp.exe --enable-warp                Grant non-admin control of CloudflareWARP\n  \
                      larp.exe --disable-warp               Restore CloudflareWARP permissions\n  \
                      larp.exe --enable-killswitch          Provision dynamic WFP kill switch service\n  \
@@ -2112,6 +2275,15 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             }
             "--mtu-1280" => force_mtu = true,
             "--enable-warp" => enable_warp = true,
+            "--provision-warp" => provision_warp = true,
+            "--warp-license" => {
+                if let Some(v) = args.get(i + 1) {
+                    warp_license = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--rescan-warp" => rescan_warp = true,
             "--install-warp" => install_warp = true,
             "--disable-warp" => disable_warp = true,
             "--enable-killswitch" => enable_killswitch = true,
@@ -2130,6 +2302,15 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
 
     if let Some(ref tunnel_name) = ovpn_service {
         return Some(CliStartupAction::Exit(run_ovpn_service(tunnel_name)));
+    }
+    if let Some(ref tunnel_name) = wg_service {
+        return Some(CliStartupAction::Exit(run_wg_service(tunnel_name, false)));
+    }
+    if let Some(ref tunnel_name) = wg_service_sec {
+        return Some(CliStartupAction::Exit(run_wg_service(tunnel_name, true)));
+    }
+    if masque_service {
+        return Some(CliStartupAction::Exit(run_masque_service()));
     }
     if killswitch_service {
         return Some(CliStartupAction::Exit(run_killswitch_service()));
@@ -2211,6 +2392,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let res: Result<(), String> = if !import_paths.is_empty()
         || enable_warp
         || install_warp
+        || provision_warp
         || enable_killswitch
     {
         let Some(ref sid) = resolved_sid else {
@@ -2218,7 +2400,9 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             return Some(CliStartupAction::Exit(1));
         };
         let mut combined = Ok(());
-        if install_warp {
+        if provision_warp {
+            combined = run_provision_warp(sid, warp_license.as_deref());
+        } else if install_warp {
             combined = run_install_warp(sid);
         } else if enable_warp {
             combined = run_enable_warp(sid);
@@ -2236,6 +2420,8 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             combined = run_enable_killswitch(sid, &resolved_pool);
         }
         combined
+    } else if rescan_warp {
+        run_rescan_warp()
     } else if let Some(ref id) = remove_id {
         run_remove(id, &resolved_pool)
     } else if let Some((ref id, ref lbl)) = rename_pair {

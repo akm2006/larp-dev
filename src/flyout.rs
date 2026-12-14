@@ -64,16 +64,21 @@ pub struct FlyoutSnapshot {
     pub pause_remaining: Option<String>,
     pub kill_switch_on: bool,
     pub ipv6_leak_warning: bool,
+    pub adaptive_enabled: bool,
+    pub adaptive_summary: String,
+    pub warp_transport_tag: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitFly {
     Wizard,
+    OpenAdaptive,
     Verify,
     CopyIp,
     ModeNormal,
     ModeWarp,
     ModeVpn,
+    ModeAdaptive,
     VpnServerMenu,
     NextServer,
     PauseMenu,
@@ -99,14 +104,22 @@ struct FlyoutWindowData {
 }
 
 fn has_quick_bar(snap: &FlyoutSnapshot) -> bool {
-    snap.installed_vpn_count > 0 || snap.active_mode == Mode::Warp || snap.pause_remaining.is_some()
+    snap.installed_vpn_count > 0
+        || snap.active_mode == Mode::Warp
+        || snap.active_mode == Mode::Adaptive
+        || snap.pause_remaining.is_some()
 }
 
 fn flyout_height_dip(snap: &FlyoutSnapshot) -> i32 {
-    if has_quick_bar(snap) {
+    let base = if has_quick_bar(snap) {
         FLY_H_WITH_BAR_DIP
     } else {
         FLY_H_NO_BAR_DIP
+    };
+    if snap.adaptive_enabled {
+        base + 60
+    } else {
+        base
     }
 }
 
@@ -364,6 +377,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             IconState::Error => pal.status_err,
             IconState::Warp => pal.status_warp,
             IconState::Vpn | IconState::VpnAwg => pal.status_ok,
+            IconState::Adaptive => pal.accent,
             IconState::Switching => pal.accent,
             IconState::Normal => pal.text_muted,
         }
@@ -514,13 +528,13 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
     };
 
     let warp_sub = match d.snap.warp_status {
-        WarpBackendStatus::Ready => "Official MASQUE · Headless",
+        WarpBackendStatus::Ready => d.snap.warp_transport_tag.as_str(),
         WarpBackendStatus::Locked => "Needs 1-click unlock (UAC)",
-        WarpBackendStatus::NotInstalled => "Not installed · Click to install",
+        WarpBackendStatus::NotInstalled => "Click to set up (zero MSI)",
     };
     let vpn_sub = format_mode_vpn_subtitle(&d.snap);
 
-    let mode_specs = [
+    let mut mode_specs = vec![
         (
             Mode::Normal,
             "Normal Internet",
@@ -543,6 +557,15 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             HitFly::ModeVpn,
         ),
     ];
+    if d.snap.adaptive_enabled {
+        mode_specs.push((
+            Mode::Adaptive,
+            "Adaptive Tri-Plane",
+            d.snap.adaptive_summary.as_str(),
+            GlyphKind::Adaptive,
+            HitFly::ModeAdaptive,
+        ));
+    }
 
     for (idx, (m, title, sub, glyph, hit_id)) in mode_specs.iter().enumerate() {
         let cy = cards_y0 + (idx as i32) * (card_h + card_gap);
@@ -636,9 +659,10 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         }
     }
 
-    // 4. Contextual Quick Bar (Servers / Pause / Resume)
+    // 4. Contextual Quick Bar (Servers / Pause / Resume / Adaptive)
+    let card_count = mode_specs.len() as i32;
     if has_quick_bar(&d.snap) {
-        let bar_y = cards_y0 + 3 * (card_h + card_gap) + s(4, dpi);
+        let bar_y = cards_y0 + card_count * (card_h + card_gap) + s(4, dpi);
         let bar_h = s(32, dpi);
         if let Some(ref rem) = d.snap.pause_remaining {
             let lbl_w = inner_w - s(112, dpi);
@@ -665,6 +689,32 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
                 pal,
             );
             d.hits.push((res_rc, HitFly::ResumeNow));
+        } else if d.snap.active_mode == Mode::Adaptive && !d.snap.switching {
+            let cfg_w = s(106, dpi);
+            let info_w = inner_w - cfg_w - s(6, dpi);
+            let info_rc = pt(pad, bar_y, info_w, bar_h);
+            cv.round_box(info_rc, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, 0.0);
+            cv.text_line(
+                pt(info_rc.left + s(10, dpi), bar_y, info_w - s(16, dpi), bar_h),
+                "Tri-Plane rules active",
+                pal.text_sec,
+                f_small,
+                0,
+            );
+            let cfg_rc = pt(info_rc.right + s(6, dpi), bar_y, cfg_w, bar_h);
+            draw_fluent_button(
+                &mut cv,
+                cfg_rc,
+                "Edit Rules",
+                ButtonKind::Standard,
+                d.hovered == Some(HitFly::OpenAdaptive),
+                d.pressed == Some(HitFly::OpenAdaptive),
+                false,
+                dpi,
+                f_small,
+                pal,
+            );
+            d.hits.push((cfg_rc, HitFly::OpenAdaptive));
         } else if d.snap.active_mode == Mode::Warp && !d.snap.switching {
             let pause_w = s(96, dpi);
             let info_w = inner_w - pause_w - s(6, dpi);
@@ -822,6 +872,21 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             f_small,
             2,
         );
+    } else if !d.snap.adaptive_enabled {
+        let ad_rc = pt(setup_rc.right + s(4, dpi), foot_y + s(6, dpi), s(88, dpi), s(28, dpi));
+        draw_fluent_button(
+            &mut cv,
+            ad_rc,
+            "Adaptive: Off",
+            ButtonKind::Subtle,
+            d.hovered == Some(HitFly::OpenAdaptive),
+            d.pressed == Some(HitFly::OpenAdaptive),
+            false,
+            dpi,
+            f_small,
+            pal,
+        );
+        d.hits.push((ad_rc, HitFly::OpenAdaptive));
     }
 
     let exit_rc = pt(cw - pad - s(52, dpi), foot_y + s(6, dpi), s(52, dpi), s(28, dpi));
@@ -872,6 +937,13 @@ unsafe fn handle_hit(hwnd: HWND, d: &mut FlyoutWindowData, hit: HitFly) {
         }
         HitFly::ModeVpn => {
             let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_MODE_VPN), LPARAM(0));
+        }
+        HitFly::ModeAdaptive => {
+            let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_MODE_ADAPTIVE), LPARAM(0));
+        }
+        HitFly::OpenAdaptive => {
+            let _ = DestroyWindow(hwnd);
+            let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_OPEN_ADAPTIVE_TAB), LPARAM(0));
         }
         HitFly::NextServer => {
             let _ = PostMessageW(main_hwnd, WM_COMMAND, WPARAM(crate::ID_NEXT_VPN_SERVER), LPARAM(0));
@@ -972,16 +1044,17 @@ unsafe extern "system" fn flyout_wnd_proc(
             if !ptr.is_null() {
                 let d = &mut *ptr;
                 let prev_dark = d.snap.dark;
-                let prev_bar = has_quick_bar(&d.snap);
+                let prev_h = flyout_height_dip(&d.snap);
                 d.snap = crate::snapshot_for_flyout();
                 if d.snap.dark != prev_dark {
                     apply_fluent_dwm_chrome(hwnd, d.snap.dark, true);
                 }
-                if has_quick_bar(&d.snap) != prev_bar {
+                let next_h = flyout_height_dip(&d.snap);
+                if next_h != prev_h {
                     let mut rc = RECT::default();
                     let _ = GetWindowRect(hwnd, &mut rc);
                     let w = s(FLY_W_DIP, d.dpi);
-                    let h = s(flyout_height_dip(&d.snap), d.dpi);
+                    let h = s(next_h, d.dpi);
                     let _ =
                         SetWindowPos(hwnd, HWND_TOPMOST, rc.left, rc.bottom - h, w, h, SWP_NOACTIVATE);
                 }
