@@ -698,7 +698,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             );
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
-                "Official OS tunnel drivers managed by LARP. Engines stay idle (0 MB) in Normal mode.",
+                "Install only the engines your VPN configs use — engines stay idle (0 MB) in Normal mode.",
                 pal.text_sec,
                 f_body,
                 0,
@@ -785,15 +785,15 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
             let rest = [
                 (
-                    "WireGuard for Windows",
-                    "Kernel-mode WireGuardNT driver for .conf / .wg profiles (Proton, Mullvad, IVPN).",
+                    "WireGuard for Windows (Recommended)",
+                    "Fast kernel-mode WireGuardNT driver for .conf / .wg profiles (Proton, Mullvad, IVPN).",
                     data.state.wg_installed,
                     HitId::InstallWg,
                     "Install",
                 ),
                 (
-                    "OpenVPN 2.6 (DCO)",
-                    "Official OpenVPN Community + DCO kernel driver for .ovpn profiles.",
+                    "OpenVPN 2.6 DCO (Optional)",
+                    "Only needed if you import .ovpn files — skip if you use WireGuard .conf.",
                     data.state.ovpn_installed,
                     HitId::InstallOvpn,
                     "Install",
@@ -1230,7 +1230,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 (2, "Global hotkey (Ctrl+Alt+Shift+V)", data.state.opt_hotkey, HitId::ToggleHotkey),
                 (
                     3,
-                    "Open .ovpn / .wg with LARP (plus .conf Explorer verb)",
+                    "Open .ovpn / .wg / .conf VPN files with LARP",
                     data.state.file_assoc_enabled,
                     HitId::ToggleFileAssoc,
                 ),
@@ -1883,11 +1883,11 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 data.state.file_assoc_enabled = false;
                 data.state.status_banner = Some(("Removed File Explorer handlers.".to_string(), false));
             } else {
-                match register_file_associations(true, false) {
+                match register_file_associations(true, true) {
                     Ok(()) => {
                         data.state.file_assoc_enabled = true;
                         data.state.status_banner = Some((
-                            "Registered .ovpn/.wg default & .conf right-click Import.".to_string(),
+                            "Registered .ovpn / .wg / .conf Explorer handlers.".to_string(),
                             false,
                         ));
                     }

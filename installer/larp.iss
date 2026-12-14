@@ -36,7 +36,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Start LARP automatically when Windows starts"; GroupDescription: "Additional options:"
-Name: "assoc_vpn"; Description: "Associate .ovpn / .wg VPN files with LARP (and add right-click Import for .conf)"; GroupDescription: "Additional options:"
+Name: "assoc_vpn"; Description: "Open .ovpn, .wg, and unassociated .conf VPN files with LARP"; GroupDescription: "Additional options:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional options:"; Flags: unchecked
 
 [Files]
@@ -60,6 +60,7 @@ Root: HKCU; Subkey: "Software\Classes\.ovpn\OpenWithProgids"; ValueType: none; V
 Root: HKCU; Subkey: "Software\Classes\.wg"; ValueType: string; ValueData: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
 Root: HKCU; Subkey: "Software\Classes\.wg\OpenWithProgids"; ValueType: none; ValueName: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
 Root: HKCU; Subkey: "Software\Classes\.conf\OpenWithProgids"; ValueType: none; ValueName: "LARP.VpnProfile"; Flags: uninsdeletevalue; Tasks: assoc_vpn
+Root: HKCU; Subkey: "Software\Classes\.conf"; ValueType: string; ValueData: "LARP.VpnProfile"; Flags: uninsdeletevalue; Check: IsConfUnowned; Tasks: assoc_vpn
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP"; ValueType: string; ValueData: "Import into LARP"; Flags: uninsdeletekey; Tasks: assoc_vpn
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP"; ValueName: "Icon"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: assoc_vpn
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.conf\shell\ImportToLARP\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assoc_vpn
@@ -78,4 +79,21 @@ Type: files; Name: "{localappdata}\LARP\larp.log.old"
 function HasManagedSystemServices(): Boolean;
 begin
   Result := DirExists(ExpandConstant('{commonappdata}\LARP'));
+end;
+
+function IsConfUnowned(): Boolean;
+var
+  ProgId: String;
+begin
+  Result := True;
+  if RegQueryStringValue(HKCR, '.conf', '', ProgId) then
+  begin
+    if (ProgId <> '') and (CompareText(ProgId, 'LARP.VpnProfile') <> 0) then
+      Result := False;
+  end;
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.conf\UserChoice', 'ProgId', ProgId) then
+  begin
+    if (ProgId <> '') and (CompareText(ProgId, 'LARP.VpnProfile') <> 0) then
+      Result := False;
+  end;
 end;

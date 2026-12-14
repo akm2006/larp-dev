@@ -29,8 +29,9 @@ use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKE
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
-    REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
@@ -1784,7 +1785,67 @@ fn set_hkcu_empty_reg_none(subkey: &str, value_name: &str) -> Result<(), String>
     }
 }
 
-/// Registers per-user File Explorer handlers (HKCU, zero UAC): defaults `.ovpn`/`.wg` & adds "Import into LARP" / OpenWith for `.conf`.
+fn read_reg_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let wsub = to_wide(subkey);
+        if RegOpenKeyExW(root, PCWSTR(wsub.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let wname = value_name.map(to_wide);
+        let name_ptr = wname
+            .as_ref()
+            .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut len = 0u32;
+        let ok = RegQueryValueExW(hkey, name_ptr, None, Some(&mut ty), None, Some(&mut len)).is_ok();
+        if !ok || len < 2 || len > 4096 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize / 2) + 1];
+        let mut actual = (buf.len() * 2) as u32;
+        let res = RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut actual),
+        );
+        let _ = RegCloseKey(hkey);
+        if res.is_err() {
+            return None;
+        }
+        let u16_len = (actual as usize / 2).min(buf.len());
+        let nul_pos = buf[..u16_len].iter().position(|&c| c == 0).unwrap_or(u16_len);
+        let s = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+pub fn is_extension_unowned(ext: &str) -> bool {
+    let uc_key = format!(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice"
+    );
+    if let Some(prog_id) = read_reg_sz(HKEY_CURRENT_USER, &uc_key, Some("ProgId")) {
+        if !prog_id.eq_ignore_ascii_case("LARP.VpnProfile") {
+            return false;
+        }
+    }
+    if let Some(hkcr_prog_id) = read_reg_sz(HKEY_CLASSES_ROOT, ext, None) {
+        if !hkcr_prog_id.eq_ignore_ascii_case("LARP.VpnProfile") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Registers per-user File Explorer handlers (HKCU, zero UAC): defaults `.ovpn`/`.wg` and unowned `.conf`, plus "Import into LARP" / OpenWith.
 pub fn register_file_associations(claim_ovpn_wg: bool, claim_conf_default: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let exe_str = exe.to_string_lossy().into_owned();
@@ -1821,7 +1882,7 @@ pub fn register_file_associations(claim_ovpn_wg: bool, claim_conf_default: bool)
         r"Software\Classes\.conf\OpenWithProgids",
         "LARP.VpnProfile",
     )?;
-    if claim_conf_default {
+    if claim_conf_default || is_extension_unowned(".conf") {
         set_hkcu_sz(r"Software\Classes\.conf", None, "LARP.VpnProfile")?;
     }
     set_hkcu_sz(
@@ -1856,6 +1917,26 @@ pub fn unregister_file_associations() {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(w.as_ptr()));
         }
         for ext in [".ovpn", ".wg", ".conf"] {
+            let ext_key = format!(r"Software\Classes\{ext}");
+            if read_reg_sz(HKEY_CURRENT_USER, &ext_key, None)
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case("LARP.VpnProfile"))
+            {
+                let wext = to_wide(&ext_key);
+                let mut hkey = HKEY::default();
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(wext.as_ptr()),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+                .is_ok()
+                {
+                    let _ = RegDeleteValueW(hkey, PCWSTR::null());
+                    let _ = RegCloseKey(hkey);
+                }
+            }
             let ow = to_wide(&format!(r"Software\Classes\{ext}\OpenWithProgids"));
             let mut hkey = HKEY::default();
             if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(ow.as_ptr()), 0, KEY_SET_VALUE, &mut hkey)
@@ -1967,9 +2048,21 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
                      larp.exe --disable-warp               Restore CloudflareWARP permissions\n  \
                      larp.exe --enable-killswitch          Provision dynamic WFP kill switch service\n  \
                      larp.exe --disable-killswitch         Remove WFP kill switch service\n  \
+                     larp.exe --register-assoc             Register .ovpn/.wg/.conf Explorer handlers\n  \
                      larp.exe --uninstall                  Remove LARP-managed services & autostart\n\
                      Options:\n  --user-sid <SID>  --pool-path <file>  --mtu-1280  --ovpn-auth-file <file>"
                 );
+                return Some(CliStartupAction::Exit(0));
+            }
+            "--register-assoc" => {
+                let code = match register_file_associations(true, false) {
+                    Ok(()) => 0,
+                    Err(_) => 1,
+                };
+                return Some(CliStartupAction::Exit(code));
+            }
+            "--unregister-assoc" => {
+                unregister_file_associations();
                 return Some(CliStartupAction::Exit(0));
             }
             "--wizard" => show_wizard = true,
