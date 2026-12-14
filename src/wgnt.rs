@@ -156,7 +156,7 @@ impl WireGuardApi {
 
             let create_adapter = load_sym(module, b"WireGuardCreateAdapter\0")?;
             let close_adapter = load_sym(module, b"WireGuardCloseAdapter\0")?;
-            let get_adapter_luid = load_sym(module, b"WireGuardGetAdapterLuid\0")?;
+            let get_adapter_luid = load_sym(module, b"WireGuardGetAdapterLUID\0")?;
             let set_adapter_state = load_sym(module, b"WireGuardSetAdapterState\0")?;
             let set_configuration = load_sym(module, b"WireGuardSetConfiguration\0")?;
 
@@ -1050,5 +1050,24 @@ mod tests {
         assert_eq!(cfg.allowed_ips.len(), 2);
         assert_eq!(cfg.endpoint_raw, "198.51.100.10:2408");
         assert_eq!(cfg.persistent_keepalive, 25);
+    }
+
+    #[test]
+    fn wireguard_dll_exports_match_exact_case() {
+        let required = [
+            "WireGuardCreateAdapter",
+            "WireGuardCloseAdapter",
+            "WireGuardGetAdapterLUID",
+            "WireGuardSetAdapterState",
+            "WireGuardSetConfiguration",
+        ];
+        let dll = Path::new("drivers/amd64/wireguard.dll");
+        if dll.is_file() {
+            let bytes = fs::read(dll).expect("read wireguard.dll");
+            let ascii = String::from_utf8_lossy(&bytes);
+            for sym in required {
+                assert!(ascii.contains(sym), "missing exact export {sym} in wireguard.dll");
+            }
+        }
     }
 }

@@ -1752,6 +1752,9 @@ pub fn run_provision_warp(user_sid: &str, license_key: Option<&str>) -> Result<(
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
     }
+    let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(8));
+    let _ = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8));
+    let _ = stop_service_and_wait(SVC_MASQUE_WARP, Duration::from_secs(8));
     let pd_dir = ensure_locked_programdata_dir()?;
     let svc_host = sync_locked_service_host_binary(&pd_dir)?;
     if !Path::new(PROGRAMDATA_WG_DLL).is_file() {

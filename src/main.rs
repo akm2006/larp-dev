@@ -35,7 +35,7 @@ use probe::{
     check_captive_portal, check_ipv6_leak, check_vpn_trace_ok, flush_windows_dns_cache,
     probe_ipify, probe_ipify_v6, probe_trace, PortalStatus,
 };
-use rules::AdaptiveConfig;
+use rules::{AdaptiveConfig, AdaptivePlane, BUILTIN_PACKS};
 use scm::{
     query_state, register_network_watcher, spawn_service_watcher, start_service_and_wait,
     stop_service_and_wait, SvcState, SVC_STATE_DELETED,
@@ -874,35 +874,73 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
 
     let pool_snapshot = ctx.state.lock().unwrap().vpn_pool.clone();
     if expected == Mode::Adaptive {
-        let router_ok = ctx.adaptive_router.lock().unwrap().is_some();
+        let lanes = ctx
+            .adaptive_router
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| r.active_lanes());
         let acfg = AdaptiveConfig::load();
+        let needs_warp = acfg.default_plane == AdaptivePlane::Warp
+            || acfg.custom_rules.iter().any(|r| r.plane == AdaptivePlane::Warp)
+            || BUILTIN_PACKS
+                .iter()
+                .any(|p| acfg.is_pack_enabled(p.id) && p.plane == AdaptivePlane::Warp);
+        let needs_vpn = acfg.default_plane == AdaptivePlane::Vpn
+            || acfg.custom_rules.iter().any(|r| r.plane == AdaptivePlane::Vpn)
+            || BUILTIN_PACKS
+                .iter()
+                .any(|p| acfg.is_pack_enabled(p.id) && p.plane == AdaptivePlane::Vpn);
         let now_hm = local_hhmm();
         let mut st = ctx.state.lock().unwrap();
         st.switching = false;
         st.ipv6_leak_warning = false;
-        if router_ok {
-            ctx.self_heal_attempts.store(0, Ordering::SeqCst);
-            st.active_mode = Mode::Adaptive;
-            st.icon_state = IconState::Adaptive;
-            if st.connected_since.is_none() {
-                st.connected_since = Some(Instant::now());
+        match lanes {
+            Some((warp_ok, vpn_ok))
+                if (!needs_warp || warp_ok) && (!needs_vpn || vpn_ok || warp_ok) =>
+            {
+                ctx.self_heal_attempts.store(0, Ordering::SeqCst);
+                st.active_mode = Mode::Adaptive;
+                st.icon_state = IconState::Adaptive;
+                if st.connected_since.is_none() {
+                    st.connected_since = Some(Instant::now());
+                }
+                let lane_tag = match (warp_ok, vpn_ok) {
+                    (true, true) => "WARP+VPN",
+                    (true, false) => "WARP+Direct",
+                    (false, true) => "VPN+Direct",
+                    (false, false) => "Direct only",
+                };
+                let sum = format!(
+                    "{} ({lane_tag}) · {}p/{}r",
+                    acfg.default_plane.short_label(),
+                    acfg.enabled_packs.len(),
+                    acfg.custom_rules.len()
+                );
+                st.status_line = format!("Adaptive · {sum} · {now_hm}");
+                st.tooltip = format!("LARP — Adaptive Tri-Plane ({sum})");
+                log_line(&format!("Verified Adaptive: {sum}"));
             }
-            let sum = format!(
-                "{} · {} packs · {} rules",
-                acfg.default_plane.short_label(),
-                acfg.enabled_packs.len(),
-                acfg.custom_rules.len()
-            );
-            st.status_line = format!("Adaptive · {sum} · {now_hm}");
-            st.tooltip = format!("LARP — Adaptive Tri-Plane ({sum})");
-            log_line(&format!("Verified Adaptive: {sum}"));
-        } else {
-            st.active_mode = detect_live_mode(&pool_snapshot).0;
-            st.connected_since = None;
-            st.icon_state = IconState::Error;
-            st.status_line = "Adaptive router stopped".to_string();
-            st.tooltip = "LARP — Adaptive router stopped".to_string();
-            log_line("Verification warning for Adaptive: router not running");
+            Some((warp_ok, _)) => {
+                st.active_mode = Mode::Adaptive;
+                st.connected_since = None;
+                st.icon_state = IconState::Error;
+                st.status_line = if !warp_ok {
+                    "Adaptive: WARP tunnel offline — re-run Setup Native".to_string()
+                } else {
+                    "Adaptive: VPN lane offline — import .conf or Setup Native".to_string()
+                };
+                st.tooltip = "LARP — Adaptive lane offline".to_string();
+                log_line("Verification warning for Adaptive: required tunnel lane offline");
+            }
+            None => {
+                st.active_mode = detect_live_mode(&pool_snapshot).0;
+                st.connected_since = None;
+                st.icon_state = IconState::Error;
+                st.status_line = "Adaptive router stopped".to_string();
+                st.tooltip = "LARP — Adaptive router stopped".to_string();
+                log_line("Verification warning for Adaptive: router not running");
+            }
         }
         drop(st);
         notify_ui(ctx);
@@ -1670,9 +1708,9 @@ fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
                 let acfg = AdaptiveConfig::load();
                 let mut warp_adapter: Option<String> = None;
                 if query_state(SVC_NATIVE_WARP_SEC) != SvcState::Missing {
-                    if start_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(10)).is_ok()
-                    {
-                        warp_adapter = Some("LARP-larp_warp-sec".to_string());
+                    match start_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(10)) {
+                        Ok(()) => warp_adapter = Some("LARP-larp_warp-sec".to_string()),
+                        Err(e) => log_line(&format!("Adaptive WARP secondary start failed: {e}")),
                     }
                 }
 
@@ -1695,13 +1733,33 @@ fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
                 let mut vpn_adapter: Option<String> = None;
                 if let Some(srv) = picked_vpn {
                     let sec_svc = format!("{}_sec", srv.service_name);
-                    if start_service_and_wait(&sec_svc, Duration::from_secs(10)).is_ok() {
-                        vpn_adapter = Some(format!("LARP-larp_{}-sec", srv.id));
-                        ctx.state.lock().unwrap().active_vpn_id = Some(srv.id.clone());
+                    match start_service_and_wait(&sec_svc, Duration::from_secs(10)) {
+                        Ok(()) => {
+                            vpn_adapter = Some(format!("LARP-larp_{}-sec", srv.id));
+                            ctx.state.lock().unwrap().active_vpn_id = Some(srv.id.clone());
+                        }
+                        Err(e) => log_line(&format!("Adaptive VPN secondary {sec_svc} start failed: {e}")),
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(400));
+                // Wait up to 2.5s for NDIS FriendlyName + non-zero IfIndex registration.
+                for _ in 0..17 {
+                    if is_cancelled(ctx, my_gen) {
+                        let _ = stop_all_tunnels(None, &pool);
+                        return;
+                    }
+                    let w_ready = warp_adapter
+                        .as_deref()
+                        .is_none_or(|n| wgnt::adapter_if_index_by_name(n).is_some_and(|(v4, _)| v4 != 0));
+                    let v_ready = vpn_adapter
+                        .as_deref()
+                        .is_none_or(|n| wgnt::adapter_if_index_by_name(n).is_some_and(|(v4, _)| v4 != 0));
+                    if w_ready && v_ready {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+
                 if is_cancelled(ctx, my_gen) {
                     let _ = stop_all_tunnels(None, &pool);
                     return;
@@ -1709,10 +1767,13 @@ fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
                 match adaptive::AdaptiveRouter::start(acfg, warp_adapter, vpn_adapter) {
                     Ok(router) => {
                         let port = router.port;
+                        let (warp_ok, vpn_ok) = router.active_lanes();
                         adaptive::enable_system_pac(port);
                         *ctx.adaptive_router.lock().unwrap() = Some(router);
                         flush_windows_dns_cache();
-                        log_line(&format!("Adaptive Tri-Plane router active on 127.0.0.1:{port}"));
+                        log_line(&format!(
+                            "Adaptive Tri-Plane router active on 127.0.0.1:{port}; lanes: warp={warp_ok}, vpn={vpn_ok}"
+                        ));
                     }
                     Err(e) => {
                         let _ = stop_all_tunnels(None, &pool);

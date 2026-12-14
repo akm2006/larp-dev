@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::windows::io::FromRawSocket;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -137,27 +137,29 @@ fn resolve_via_interface(host: &str, port: u16, if_v4: Option<u32>) -> Vec<Socke
         return vec![SocketAddr::new(ip, port)];
     }
     if let Some(idx) = if_v4.filter(|&i| i != 0) {
-        let tx_id = NEXT_DNS_TXID.fetch_add(1, Ordering::Relaxed);
-        if let Some(q) = build_dns_a_query(host, tx_id, 1) {
-            if let Ok(udp) = UdpSocket::bind("0.0.0.0:0") {
-                unsafe {
-                    use std::os::windows::io::AsRawSocket;
-                    let raw = SOCKET(udp.as_raw_socket() as usize);
-                    let val = idx.to_be();
-                    let _ = setsockopt(
-                        raw,
-                        IPPROTO_IP.0,
-                        IP_UNICAST_IF,
-                        Some(&val.to_ne_bytes()),
-                    );
-                }
-                let _ = udp.set_read_timeout(Some(Duration::from_millis(1200)));
-                let _ = udp.set_write_timeout(Some(Duration::from_millis(800)));
-                if udp.send_to(&q, "1.1.1.1:53").is_ok() {
-                    let mut resp = [0u8; 512];
-                    if let Ok((n, _)) = udp.recv_from(&mut resp) {
-                        if let Some(ip) = parse_dns_first_ip(&resp[..n], tx_id) {
-                            return vec![SocketAddr::new(ip, port)];
+        for _ in 0..2 {
+            let tx_id = NEXT_DNS_TXID.fetch_add(1, Ordering::Relaxed);
+            if let Some(q) = build_dns_a_query(host, tx_id, 1) {
+                if let Ok(udp) = UdpSocket::bind("0.0.0.0:0") {
+                    unsafe {
+                        use std::os::windows::io::AsRawSocket;
+                        let raw = SOCKET(udp.as_raw_socket() as usize);
+                        let val = idx.to_be();
+                        let _ = setsockopt(
+                            raw,
+                            IPPROTO_IP.0,
+                            IP_UNICAST_IF,
+                            Some(&val.to_ne_bytes()),
+                        );
+                    }
+                    let _ = udp.set_read_timeout(Some(Duration::from_millis(1000)));
+                    let _ = udp.set_write_timeout(Some(Duration::from_millis(800)));
+                    if udp.send_to(&q, "1.1.1.1:53").is_ok() {
+                        let mut resp = [0u8; 512];
+                        if let Ok((n, _)) = udp.recv_from(&mut resp) {
+                            if let Some(ip) = parse_dns_first_ip(&resp[..n], tx_id) {
+                                return vec![SocketAddr::new(ip, port)];
+                            }
                         }
                     }
                 }
@@ -348,7 +350,7 @@ fn write_hkcu_internet_str(name: &str, value: Option<&str>) {
     }
 }
 
-pub fn enable_system_pac(port: u16) {
+pub fn enable_system_pac_rev(port: u16, rev: u64) {
     let bp = pac_backup_path();
     if !bp.is_file() {
         let prev = read_hkcu_internet_str("AutoConfigURL").unwrap_or_default();
@@ -358,8 +360,12 @@ pub fn enable_system_pac(port: u16) {
             let _ = fs::write(&bp, "");
         }
     }
-    let url = format!("http://127.0.0.1:{port}/proxy.pac");
+    let url = format!("http://127.0.0.1:{port}/proxy.pac?v={rev}");
     write_hkcu_internet_str("AutoConfigURL", Some(&url));
+}
+
+pub fn enable_system_pac(port: u16) {
+    enable_system_pac_rev(port, 1);
 }
 
 pub fn restore_system_pac() {
@@ -405,6 +411,7 @@ pub struct AdaptiveRouter {
     stop: Arc<AtomicBool>,
     rules: Arc<RwLock<AdaptiveConfig>>,
     adapters: Arc<RwLock<AdaptiveAdapters>>,
+    pac_rev: AtomicU64,
     join: Option<JoinHandle<()>>,
 }
 
@@ -447,6 +454,7 @@ impl AdaptiveRouter {
             stop,
             rules,
             adapters,
+            pac_rev: AtomicU64::new(1),
             join: Some(join),
         })
     }
@@ -455,6 +463,13 @@ impl AdaptiveRouter {
         if let Ok(mut w) = self.rules.write() {
             *w = cfg;
         }
+        let rev = self.pac_rev.fetch_add(1, Ordering::SeqCst) + 1;
+        enable_system_pac_rev(self.port, rev);
+    }
+
+    pub fn active_lanes(&self) -> (bool, bool) {
+        let ad = self.adapters.read().unwrap();
+        (ad.warp_if.is_some(), ad.vpn_if.is_some())
     }
 
     pub fn refresh_adapters(&self, warp_adapter_name: Option<&str>, vpn_adapter_name: Option<&str>) {
@@ -532,17 +547,24 @@ fn handle_client(
         let cfg = rules.read().unwrap();
         resolve_domain_plane(host, &cfg)
     };
-    let (if_v4, if_v6) = {
+    let (if_v4, if_v6, missing_lane) = {
         let ad = adapters.read().unwrap();
         match plane {
-            AdaptivePlane::Warp => ad.warp_if.map_or((None, None), |(v4, v6)| (Some(v4), Some(v6))),
-            AdaptivePlane::Vpn => ad
-                .vpn_if
-                .or(ad.warp_if)
-                .map_or((None, None), |(v4, v6)| (Some(v4), Some(v6))),
-            AdaptivePlane::Direct | AdaptivePlane::DpiDirect => (None, None),
+            AdaptivePlane::Warp => match ad.warp_if {
+                Some((v4, v6)) => (Some(v4), Some(v6), false),
+                None => (None, None, true),
+            },
+            AdaptivePlane::Vpn => match ad.vpn_if.or(ad.warp_if) {
+                Some((v4, v6)) => (Some(v4), Some(v6), false),
+                None => (None, None, true),
+            },
+            AdaptivePlane::Direct | AdaptivePlane::DpiDirect => (None, None, false),
         }
     };
+    if missing_lane {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        return;
+    }
 
     let Ok(remote) = dial_tcp_on_interface(host, port, if_v4, if_v6) else {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
