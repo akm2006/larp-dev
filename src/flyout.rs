@@ -406,7 +406,11 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
     let sub_line = if d.copied_feedback {
         "Public IP copied to clipboard".to_string()
     } else if d.snap.switching {
-        "Updating tunnel & verifying route...".to_string()
+        "Updating tunnel and checking the route…".to_string()
+    } else if d.snap.icon_state == IconState::Error {
+        "Open Manager or press R to check again".to_string()
+    } else if d.snap.active_mode == Mode::Adaptive {
+        d.snap.adaptive_summary.clone()
     } else {
         let mut parts = Vec::new();
         if let Some(ref ip) = d.snap.verified_ip {
@@ -696,7 +700,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             cv.round_box(info_rc, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, 0.0);
             cv.text_line(
                 pt(info_rc.left + s(10, dpi), bar_y, info_w - s(16, dpi), bar_h),
-                "Tri-Plane rules active",
+                if d.snap.icon_state == IconState::Error { "Check lane setup" } else { "Adaptive rules active" },
                 pal.text_sec,
                 f_small,
                 0,
@@ -705,7 +709,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             draw_fluent_button(
                 &mut cv,
                 cfg_rc,
-                "Edit Rules",
+                if d.snap.icon_state == IconState::Error { "Open Manager" } else { "Edit Rules" },
                 ButtonKind::Standard,
                 d.hovered == Some(HitFly::OpenAdaptive),
                 d.pressed == Some(HitFly::OpenAdaptive),
@@ -1190,6 +1194,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                         0x31 => handle_hit(hwnd, d, HitFly::ModeNormal),
                         0x32 => handle_hit(hwnd, d, HitFly::ModeWarp),
                         0x33 => handle_hit(hwnd, d, HitFly::ModeVpn),
+                        0x34 if d.snap.adaptive_enabled => handle_hit(hwnd, d, HitFly::ModeAdaptive),
                         0x52 => handle_hit(hwnd, d, HitFly::Verify),
                         x if x == VK_F5.0 => handle_hit(hwnd, d, HitFly::Verify),
                         0x4E if d.snap.active_mode == Mode::Vpn && d.snap.installed_vpn_count > 1 => {

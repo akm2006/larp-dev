@@ -311,6 +311,24 @@ impl AdaptiveConfig {
         }
     }
 
+    fn lane_assignments(&self, plane: AdaptivePlane) -> usize {
+        usize::from(self.default_plane == plane)
+            + self.custom_rules.iter().filter(|rule| rule.plane == plane).count()
+            + BUILTIN_PACKS.iter()
+                .filter(|pack| self.is_pack_enabled(pack.id) && pack.plane == plane)
+                .count()
+    }
+
+    pub fn needs_lane(&self, plane: AdaptivePlane) -> bool {
+        self.lane_assignments(plane) != 0
+    }
+
+    pub fn adds_lane_assignments(&self, previous: &Self, plane: AdaptivePlane) -> bool {
+        self.enabled
+            && self.lane_assignments(plane)
+                > if previous.enabled { previous.lane_assignments(plane) } else { 0 }
+    }
+
     pub fn is_pack_enabled(&self, id: &str) -> bool {
         self.enabled_packs.iter().any(|p| p == id)
     }
@@ -393,15 +411,15 @@ impl AdaptiveConfig {
         }
     }
 
-    pub fn save(&self) {
-        let _ = fs::write(adaptive_rules_path(), self.serialize());
+    pub fn save(&self) -> Result<(), String> {
+        crate::setup::replace_protected_file(&adaptive_rules_path(), self.serialize().as_bytes())
     }
 }
 
 pub fn is_local_or_private_host(host: &str) -> bool {
     let h = host.trim().trim_matches('[').trim_matches(']').to_ascii_lowercase();
     if h.is_empty()
-        || !h.contains('.')
+        || (!h.contains('.') && !h.contains(':'))
         || h == "localhost"
         || h.ends_with(".localhost")
         || h.ends_with(".local")
@@ -482,59 +500,61 @@ pub fn resolve_domain_plane(host: &str, cfg: &AdaptiveConfig) -> AdaptivePlane {
 
 /// Generates a non-blocking Windows/Chromium/Firefox PAC script routing matched traffic to LARP's splicer and returning `DIRECT` with 0 hops for Direct rules.
 pub fn generate_pac_script(cfg: &AdaptiveConfig, proxy_port: u16) -> String {
-    let mut direct_domains = Vec::new();
-    let mut proxied_domains = Vec::new();
+    let mut pack_rules: Vec<_> = BUILTIN_PACKS
+        .iter()
+        .filter(|pack| cfg.is_pack_enabled(pack.id))
+        .flat_map(|pack| pack.domains.iter().map(move |&domain| (domain, pack.plane)))
+        .collect();
+    pack_rules.sort_by_key(|(domain, _)| std::cmp::Reverse(domain.len()));
+    let mut custom: Vec<_> = cfg.custom_rules.iter().collect();
+    custom.sort_by_key(|rule| std::cmp::Reverse(rule.pattern.len()));
 
-    for pack in BUILTIN_PACKS {
-        if !cfg.is_pack_enabled(pack.id) {
-            continue;
-        }
-        for &d in pack.domains {
-            if pack.plane == AdaptivePlane::Direct {
-                direct_domains.push(d);
-            } else {
-                proxied_domains.push(d);
-            }
-        }
-    }
-
-    let mut sorted_custom = cfg.custom_rules.clone();
-    sorted_custom.sort_by(|a, b| b.pattern.len().cmp(&a.pattern.len()));
-
-    let default_is_direct = cfg.default_plane == AdaptivePlane::Direct && !cfg.dpi_shield_on_direct;
-    let proxy_token = format!("PROXY 127.0.0.1:{proxy_port}; DIRECT");
-
+    let proxy = format!("PROXY 127.0.0.1:{proxy_port}");
     let mut js = String::with_capacity(2048);
-    js.push_str("function _m(h, d) { return h === d || (h.length > d.length && h.slice(-d.length - 1) === '.' + d); }\n");
-    js.push_str("function FindProxyForURL(url, host) {\n");
-    js.push_str("  var h = (host || '').toLowerCase();\n");
-    js.push_str("  if (!h || isPlainHostName(h) || /^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|::1$|fe80:|fc|fd)/i.test(h)) return 'DIRECT';\n");
-    // Specific custom rules checked first (longest suffix first) before packs
-    for r in &sorted_custom {
-        let act = if r.plane == AdaptivePlane::Direct {
-            "DIRECT"
-        } else {
-            &proxy_token
-        };
-        js.push_str(&format!("  if (_m(h, '{}')) return '{}';\n", r.pattern, act));
+    js.push_str(concat!(
+        "function _m(h, d) { return h === d || (h.length > d.length && h.slice(-d.length - 1) === '.' + d); }\n",
+        "function FindProxyForURL(url, host) {\n",
+        "  var h = (host || '').toLowerCase().replace(/^\\[|\\]$|\\.+$/g, '');\n",
+        "  if (!h || (h.indexOf(':') < 0 && isPlainHostName(h))) return 'DIRECT';\n",
+        "  if (_m(h, 'localhost') || /(?:\\.local|\\.home\\.arpa|\\.lan)$/.test(h)) return 'DIRECT';\n",
+        "  if (/^(?:0\\.0\\.0\\.0|255\\.255\\.255\\.255|(?:(?:127|10)\\.|192\\.168\\.|169\\.254\\.|172\\.(?:1[6-9]|2[0-9]|3[01])\\.|100\\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.)[0-9.]+)$/.test(h)) return 'DIRECT';\n",
+        "  if (/^(?:::1?|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*)$/.test(h)) return 'DIRECT';\n",
+    ));
+    for (pattern, plane) in custom
+        .into_iter()
+        .map(|rule| (rule.pattern.as_str(), rule.plane))
+        .chain(pack_rules)
+    {
+        let action = if plane == AdaptivePlane::Direct { "DIRECT" } else { &proxy };
+        js.push_str(&format!("  if (_m(h, '{pattern}')) return '{action}';\n"));
     }
-    for d in &direct_domains {
-        js.push_str(&format!("  if (_m(h, '{d}')) return 'DIRECT';\n"));
-    }
-    for d in &proxied_domains {
-        js.push_str(&format!("  if (_m(h, '{d}')) return '{proxy_token}';\n"));
-    }
-    if default_is_direct {
-        js.push_str("  return 'DIRECT';\n}\n");
+
+    let default = if cfg.default_plane == AdaptivePlane::Direct && !cfg.dpi_shield_on_direct {
+        "DIRECT"
     } else {
-        js.push_str(&format!("  return '{proxy_token}';\n}}\n"));
-    }
+        &proxy
+    };
+    js.push_str(&format!("  return '{default}';\n}}\n"));
     js
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_new_tunnel_assignments_and_allows_existing_rules_to_be_repaired() {
+        let current = AdaptiveConfig { enabled: true, default_plane: AdaptivePlane::Vpn, ..Default::default() };
+        let mut next = current.clone();
+        next.custom_rules.push(DomainRule { pattern: "example.org".into(), plane: AdaptivePlane::Vpn });
+        assert!(next.adds_lane_assignments(&current, AdaptivePlane::Vpn));
+        next.default_plane = AdaptivePlane::Direct;
+        next.custom_rules.clear();
+        assert!(!next.adds_lane_assignments(&current, AdaptivePlane::Vpn));
+        let disabled = AdaptiveConfig { enabled: false, ..current.clone() };
+        assert!(current.adds_lane_assignments(&disabled, AdaptivePlane::Vpn));
+        assert!(!disabled.adds_lane_assignments(&current, AdaptivePlane::Vpn));
+    }
 
     #[test]
     fn resolves_local_banking_custom_and_default_lanes() {
@@ -590,7 +610,9 @@ mod tests {
         assert_eq!(parsed, cfg);
 
         let pac = generate_pac_script(&cfg, 45678);
-        assert!(pac.contains("PROXY 127.0.0.1:45678; DIRECT"));
+        assert!(pac.contains("PROXY 127.0.0.1:45678"));
+        assert!(!pac.contains("; DIRECT"));
+        assert_eq!(resolve_domain_plane("2606:4700:4700::1111", &AdaptiveConfig::default()), AdaptivePlane::Warp);
         assert!(pac.contains("hdfcbank.com"));
         assert!(pac.contains("openai.com"));
     }

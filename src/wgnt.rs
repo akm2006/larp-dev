@@ -21,7 +21,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
-    ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IN6_ADDR, IN_ADDR, IPPROTO_TCP, SOCKADDR_IN,
+    ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC, IN6_ADDR, IN_ADDR, IPPROTO_TCP, IpDadStatePreferred, SOCKADDR_IN,
     SOCKADDR_IN6, SOCKADDR_INET,
 };
 use windows::Win32::System::LibraryLoader::{
@@ -355,9 +355,8 @@ pub fn parse_wg_conf(text: &str) -> Result<NativeWgConfig, String> {
         mtu,
         peer_public_key: peer_pub.ok_or_else(|| "Missing Peer PublicKey".to_string())?,
         preshared_key: psk,
-        endpoint_raw: if endpoint.is_empty() {
-            return Err("Missing Peer Endpoint".to_string());
-        } else {
+        endpoint_raw: {
+            crate::setup::extract_endpoint_host_port(&endpoint)?;
             endpoint
         },
         allowed_ips,
@@ -629,6 +628,8 @@ fn configure_luid_ip_and_routes(
             InitializeUnicastIpAddressEntry(&mut row);
             row.InterfaceLuid = luid;
             row.OnLinkPrefixLength = addr.prefix;
+            row.DadState = IpDadStatePreferred;
+            row.SkipAsSource = secondary.into();
             match addr.addr {
                 IpAddr::V4(v4) => {
                     has_v4 = true;
@@ -643,7 +644,10 @@ fn configure_luid_ip_and_routes(
                     row.Address.Ipv6.sin6_addr = ipv6_to_in6_addr(v6);
                 }
             }
-            let _ = CreateUnicastIpAddressEntry(&row);
+            let status = CreateUnicastIpAddressEntry(&row);
+            if status != NO_ERROR {
+                return Err(format!("Tunnel address setup failed: Windows error {}", status.0));
+            }
         }
 
         let metric = if secondary { 500 } else { 0 };
@@ -728,18 +732,31 @@ fn configure_luid_ip_and_routes(
             r.DestinationPrefix = make_prefix_dest(aip.addr, aip.prefix);
             r.NextHop.si_family = if aip.addr.is_ipv4() { AF_INET } else { AF_INET6 };
             r.Metric = if secondary { 500 } else { 0 };
-            let _ = CreateIpForwardEntry2(&r);
+            let status = CreateIpForwardEntry2(&r);
+            // Windows may already have added the exact connected route.
+            if status != NO_ERROR && status.0 != 5010 {
+                if let Some(bypass) = bypass_row.as_ref() {
+                    let _ = DeleteIpForwardEntry2(bypass);
+                }
+                return Err(format!("Tunnel route setup failed: Windows error {}", status.0));
+            }
         }
 
         Ok(bypass_row)
     }
 }
 
-/// Resolves IPv4 & IPv6 interface indices for an active adapter by FriendlyName (e.g. `LARP-larp_warp_sec`).
-pub fn adapter_if_index_by_name(friendly_name: &str) -> Option<(u32, u32)> {
+/// Source addresses and interface indexes for an Adaptive tunnel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdapterBinding {
+    pub v4: Option<(u32, Ipv4Addr)>,
+    pub v6: Option<(u32, Ipv6Addr)>,
+}
+
+pub fn adapter_binding_by_name(friendly_name: &str) -> Option<AdapterBinding> {
     unsafe {
         let mut size: u32 = 16384;
-        let mut buf = vec![0u8; size as usize];
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         let ret = GetAdaptersAddresses(
             AF_UNSPEC.0 as u32,
             GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
@@ -748,7 +765,7 @@ pub fn adapter_if_index_by_name(friendly_name: &str) -> Option<(u32, u32)> {
             &mut size,
         );
         if ret == 111 /* ERROR_BUFFER_OVERFLOW */ {
-            buf.resize(size as usize, 0);
+            buf.resize((size as usize).div_ceil(8), 0);
             let ret2 = GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
                 GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
@@ -769,9 +786,35 @@ pub fn adapter_if_index_by_name(friendly_name: &str) -> Option<(u32, u32)> {
             if !cur.FriendlyName.0.is_null() {
                 let name = cur.FriendlyName.to_string().unwrap_or_default();
                 if name.eq_ignore_ascii_case(friendly_name) {
-                    let v4 = cur.Anonymous1.Anonymous.IfIndex;
-                    let v6 = cur.Ipv6IfIndex;
-                    return Some((v4, v6));
+                    let if_v4 = cur.Anonymous1.Anonymous.IfIndex;
+                    let if_v6 = cur.Ipv6IfIndex;
+                    let mut binding = AdapterBinding::default();
+                    let mut address = cur.FirstUnicastAddress;
+                    while let Some(entry) = address.as_ref() {
+                        let socket = entry.Address.lpSockaddr;
+                        if entry.DadState == IpDadStatePreferred && !socket.is_null() {
+                            let len = entry.Address.iSockaddrLength as usize;
+                            match (*socket).sa_family {
+                                AF_INET if if_v4 != 0 && len >= size_of::<SOCKADDR_IN>() => {
+                                    let addr = (*socket.cast::<SOCKADDR_IN>()).sin_addr;
+                                    let ip = Ipv4Addr::from(addr.S_un.S_addr.to_ne_bytes());
+                                    if !ip.is_unspecified() && !ip.is_link_local() {
+                                        binding.v4 = Some((if_v4, ip));
+                                    }
+                                }
+                                AF_INET6 if if_v6 != 0 && len >= size_of::<SOCKADDR_IN6>() => {
+                                    let addr = (*socket.cast::<SOCKADDR_IN6>()).sin6_addr;
+                                    let ip = Ipv6Addr::from(addr.u.Byte);
+                                    if !ip.is_unspecified() && !ip.is_unicast_link_local() {
+                                        binding.v6 = Some((if_v6, ip));
+                                    }
+                                }
+                                _ => (),
+                            }
+                        }
+                        address = entry.Next;
+                    }
+                    return (binding.v4.is_some() || binding.v6.is_some()).then_some(binding);
                 }
             }
             ptr = cur.Next;
@@ -892,12 +935,15 @@ unsafe extern "system" fn wg_service_main(_argc: u32, _argv: *mut PWSTR) {
         }
     };
 
-    let endpoint: SocketAddr = match cfg
-        .endpoint_raw
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-    {
+    let resolved = cfg.endpoint_raw.to_socket_addrs().ok().and_then(|mut addrs| {
+        let first = addrs.next()?;
+        if tunnel_name == "larp_warp" && first.is_ipv6() {
+            addrs.find(SocketAddr::is_ipv4).or(Some(first))
+        } else {
+            Some(first)
+        }
+    });
+    let endpoint: SocketAddr = match resolved {
         Some(sa) => sa,
         None => {
             append_wg_log(&format!("Failed resolving endpoint {}", cfg.endpoint_raw));

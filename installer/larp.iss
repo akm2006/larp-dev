@@ -72,17 +72,47 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.conf\shell\ImportT
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--wizard"; Description: "Launch LARP First-Run Setup Wizard"; Flags: nowait postinstall skipifsilent
 
-[UninstallRun]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall --pool-path ""{localappdata}\LARP\vpn_pool.ini"""; Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Check: HasManagedSystemServices; RunOnceId: "LarpCleanupServices"
-
 [UninstallDelete]
 Type: files; Name: "{localappdata}\LARP\larp.log"
 Type: files; Name: "{localappdata}\LARP\larp.log.old"
 
 [Code]
+function LarpServiceExists(const ServiceName: String): Boolean;
+var
+  ExitCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\sc.exe'), 'query "' + ServiceName + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+end;
+
 function HasManagedSystemServices(): Boolean;
 begin
-  Result := DirExists(ExpandConstant('{commonappdata}\LARP'));
+  Result := FileExists(ExpandConstant('{localappdata}\LARP\vpn_pool.ini')) or
+    DirExists(ExpandConstant('{commonappdata}\LARP')) or
+    LarpServiceExists('LarpWgTunnel$larp_warp') or
+    LarpServiceExists('LarpWgTunnel$larp_warp_sec') or
+    LarpServiceExists('LarpMasqueTunnel$warp') or
+    LarpServiceExists('LarpKillSwitch');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ExitCode: Integer;
+  Started: Boolean;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  if not HasManagedSystemServices() then
+    Exit;
+  Started := ShellExec('runas', ExpandConstant('{app}\{#MyAppExeName}'),
+    '--uninstall --pool-path "' + ExpandConstant('{localappdata}\LARP\vpn_pool.ini') + '"',
+    '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  if (not Started) or (ExitCode <> 0) then
+  begin
+    SuppressibleMsgBox('Windows could not complete LARP service cleanup. Close LARP and retry uninstall with administrator approval.',
+      mbError, MB_OK, IDOK);
+    Abort;
+  end;
 end;
 
 function IsConfUnowned(): Boolean;

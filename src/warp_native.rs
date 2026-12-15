@@ -6,8 +6,8 @@ use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rand_core::{OsRng, RngCore};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -286,6 +286,31 @@ pub fn pem_spki_to_der_b64(pem: &str) -> Result<String, String> {
     Ok(encode_base64(&der))
 }
 
+fn wireguard_endpoint(json: &str) -> String {
+    const DEFAULT_ENDPOINT: &str = "engage.cloudflareclient.com:2408";
+    const ENDPOINT_SCOPE: Option<&str> = Some("\"endpoint\"");
+    if let Some(text) = extract_json_str(json, ENDPOINT_SCOPE, "host") {
+        if let Ok((host, port)) = crate::setup::extract_endpoint_host_port(&text) {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            if host.ends_with(".cloudflareclient.com") && host.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
+            }) {
+                return format!("{host}:{port}");
+            }
+        }
+    }
+    if let Some(text) = extract_json_str(json, ENDPOINT_SCOPE, "v4") {
+        if let Ok(mut endpoint) = text.parse::<SocketAddrV4>() {
+            if endpoint.port() == 0 { endpoint.set_port(2408); }
+            return endpoint.to_string();
+        }
+        if let Ok(address) = text.parse::<Ipv4Addr>() {
+            return SocketAddrV4::new(address, 2408).to_string();
+        }
+    }
+    DEFAULT_ENDPOINT.to_owned()
+}
+
 fn enroll_single_device(
     pub_key_b64: &str,
     key_type: &str,
@@ -338,15 +363,19 @@ fn enroll_single_device(
 
     let peer_pub = extract_json_str(&resp, Some("\"peers\""), "public_key")
         .ok_or_else(|| "Cloudflare response missing peer public_key".to_string())?;
-    let ep_v4 = extract_json_str(&resp, Some("\"endpoint\""), "v4")
-        .unwrap_or_else(|| "162.159.192.1:2408".to_string());
+    let endpoint = if tunnel_type == "wireguard" {
+        wireguard_endpoint(&resp)
+    } else {
+        extract_json_str(&resp, Some("\"endpoint\""), "v4")
+            .unwrap_or_else(|| "162.159.198.2:443".to_string())
+    };
     let addr_v4 = extract_json_str(&resp, Some("\"addresses\""), "v4")
         .unwrap_or_else(|| "172.16.0.2".to_string());
     let addr_v6 = extract_json_str(&resp, Some("\"addresses\""), "v6").unwrap_or_default();
     let lic_out = extract_json_str(&resp, Some("\"account\""), "license")
         .unwrap_or_else(|| license.unwrap_or("").to_string());
 
-    Ok((id, token, peer_pub, ep_v4, addr_v4, addr_v6, lic_out))
+    Ok((id, token, peer_pub, endpoint, addr_v4, addr_v6, lic_out))
 }
 
 fn strip_port_from_ep(ep: &str) -> &str {
@@ -504,15 +533,12 @@ pub fn provision_native_warp(license_key: Option<&str>) -> Result<WarpAccount, S
     let wg_priv_b64 = encode_base64(&wg_sec.to_bytes());
     let wg_pub_b64 = encode_base64(X25519Public::from(&wg_sec).as_bytes());
 
-    let (wg_id, wg_tok, wg_peer_pub, _api_ep_v4, wg_v4, wg_v6, lic_out) =
+    let (wg_id, wg_tok, wg_peer_pub, api_ep_v4, wg_v4, wg_v6, lic_out) =
         enroll_single_device(&wg_pub_b64, "curve25519", "wireguard", license_key)?;
 
-    // 2. Scan best Anycast edge for lowest latency on WireGuard UDP 2408
-    let (best_ep, best_rtt) = scan_best_warp_endpoint();
-    append_warp_log(&format!(
-        "Anycast edge scan selected {best_ep} (rtt={:?} ms)",
-        best_rtt
-    ));
+    // Prefer the endpoint assigned with the WireGuard credentials. ICMP
+    // latency to an arbitrary anycast IP cannot verify WireGuard reachability.
+    let best_ep = api_ep_v4;
 
     // 3. NIST P-256 ECDSA MASQUE enrollment (independent device so both WG & MASQUE stay permanently valid)
     let p256_sk = SigningKey::random(&mut OsRng);
@@ -572,10 +598,7 @@ pub fn provision_native_warp(license_key: Option<&str>) -> Result<WarpAccount, S
         license: lic_out,
     };
 
-    fs::write(warp_account_path(), serialize_warp_account(&acc))
-        .map_err(|e| format!("Failed writing warp_account.ini: {e}"))?;
-    fs::write(warp_wg_conf_path(), build_warp_wg_conf(&acc))
-        .map_err(|e| format!("Failed writing larp_warp.conf: {e}"))?;
+    write_warp_account_and_config(&acc)?;
     Ok(acc)
 }
 
@@ -589,23 +612,58 @@ pub fn rescan_native_warp_endpoint() -> Result<(String, Option<u32>), String> {
         return Err("Missing native WARP keypair".to_string());
     }
     let (best_ep, rtt) = scan_best_warp_endpoint();
+    if rtt.is_none() {
+        return Err("No edge responded to the scan. Kept the saved WARP endpoint.".to_string());
+    }
     acc.wg_endpoint = best_ep.clone();
-    fs::write(&path, serialize_warp_account(&acc))
-        .map_err(|e| format!("Failed updating warp_account.ini: {e}"))?;
-    fs::write(warp_wg_conf_path(), build_warp_wg_conf(&acc))
-        .map_err(|e| format!("Failed updating larp_warp.conf: {e}"))?;
+    write_warp_account_and_config(&acc)?;
     append_warp_log(&format!("Rescanned native WARP endpoint -> {best_ep} ({rtt:?} ms)"));
     Ok((best_ep, rtt))
 }
 
+fn write_warp_account_and_config(acc: &WarpAccount) -> Result<(), String> {
+    let account = warp_account_path();
+    let conf = warp_wg_conf_path();
+    let previous_conf = match fs::read(&conf) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Could not read previous WARP configuration: {error}")),
+    };
+    crate::setup::replace_protected_file(&conf, build_warp_wg_conf(acc).as_bytes())?;
+    if let Err(error) = crate::setup::replace_protected_file(&account, serialize_warp_account(acc).as_bytes()) {
+        let restore = match previous_conf {
+            Some(bytes) => crate::setup::replace_protected_file(&conf, &bytes),
+            None => fs::remove_file(conf).map_err(|error| error.to_string()),
+        };
+        return match restore {
+            Ok(()) => Err(error),
+            Err(restore_error) => Err(format!("{error}. Could not restore prior WARP configuration: {restore_error}")),
+        };
+    }
+    Ok(())
+}
+
 pub fn is_native_warp_provisioned() -> bool {
-    Path::new(PROGRAMDATA_DIR).join("larp_warp.conf").is_file()
-        && Path::new(PROGRAMDATA_DIR).join("warp_account.ini").is_file()
+    use crate::config::{SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC};
+    use crate::scm::{query_state, SvcState};
+
+    [SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC].into_iter()
+        .all(|service| query_state(service) != SvcState::Missing)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_provider_wireguard_host_and_never_uses_port_zero() {
+        let advertised = r#"{"endpoint":{"v4":"162.159.193.5:0","host":"engage.cloudflareclient.com:2408"}}"#;
+        assert_eq!(wireguard_endpoint(advertised), "engage.cloudflareclient.com:2408");
+        let no_host = r#"{"endpoint":{"v4":"162.159.193.5:0"}}"#;
+        assert_eq!(wireguard_endpoint(no_host), "162.159.193.5:2408");
+        let nonstandard = r#"{"endpoint":{"host":"engage.cloudflareclient.com:500"}}"#;
+        assert_eq!(wireguard_endpoint(nonstandard), "engage.cloudflareclient.com:500");
+    }
 
     #[test]
     fn extracts_nested_cloudflare_json_fields() {

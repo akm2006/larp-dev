@@ -17,13 +17,14 @@ use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 
 const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
 const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
+const SERVICE_MARKED_FOR_DELETE: u32 = 1072;
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-    NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW, QueryServiceObjectSecurity,
+    NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceObjectSecurity, QUERY_SERVICE_CONFIGW,
     QueryServiceStatus, SetServiceObjectSecurity, StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
     SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP,
-    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_RUNNING,
-    SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_NOTIFY_STOPPED, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_DELETE_PENDING, SERVICE_NOTIFY_RUNNING,
+    SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_NOTIFY_STOPPED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
     SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
     SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS,
 };
@@ -295,6 +296,7 @@ struct WatchCtx {
     msg_id: u32,
     tag: usize,
     last_state: u32,
+    notification_status: Option<u32>,
 }
 
 unsafe extern "system" fn scm_notify_callback(param: *const core::ffi::c_void) {
@@ -302,15 +304,51 @@ unsafe extern "system" fn scm_notify_callback(param: *const core::ffi::c_void) {
         return;
     }
     let notify = &*(param as *const SERVICE_NOTIFY_2W);
-    if notify.dwNotificationStatus != 0 || notify.pContext.is_null() {
+    if notify.pContext.is_null() {
         return;
     }
     let ctx = &mut *(notify.pContext as *mut WatchCtx);
-    let new_state = notify.ServiceStatus.dwCurrentState.0;
+    let status = notify.dwNotificationStatus;
+    ctx.notification_status = Some(status);
+    let deleting = status == SERVICE_MARKED_FOR_DELETE
+        || (status == 0 && notify.dwNotificationTriggered & SERVICE_NOTIFY_DELETE_PENDING.0 != 0);
+    if status != 0 && !deleting {
+        return;
+    }
+    let new_state = if deleting { SVC_STATE_DELETED } else { notify.ServiceStatus.dwCurrentState.0 };
     if new_state != ctx.last_state {
         ctx.last_state = new_state;
         let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
         let _ = PostMessageW(hwnd, ctx.msg_id, WPARAM(ctx.tag), LPARAM(new_state as isize));
+    }
+}
+
+/// Verifies an existing service points to `expected_bin_path` and runs under `LocalSystem`.
+pub fn service_matches_expected(service_name: &str, expected_bin_path: &str) -> bool {
+    unsafe {
+        let Ok(scm_raw) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let scm = ScHandle(scm_raw);
+        let w_name = to_wide(service_name);
+        let Ok(svc_raw) = OpenServiceW(scm.0, PCWSTR(w_name.as_ptr()), SERVICE_QUERY_CONFIG) else {
+            return false;
+        };
+        let svc = ScHandle(svc_raw);
+        let mut needed = 0;
+        let _ = QueryServiceConfigW(svc.0, None, 0, &mut needed);
+        if needed == 0 || needed > 8192 {
+            return false;
+        }
+        let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        if QueryServiceConfigW(svc.0, Some(config), needed, &mut needed).is_err() {
+            return false;
+        }
+        let existing_command = (*config).lpBinaryPathName.to_string().unwrap_or_default();
+        let account = (*config).lpServiceStartName.to_string().unwrap_or_default();
+        existing_command.eq_ignore_ascii_case(expected_bin_path)
+            && account.eq_ignore_ascii_case("LocalSystem")
     }
 }
 
@@ -359,10 +397,28 @@ pub fn create_or_update_demand_service(
                         OpenServiceW(
                             scm.0,
                             PCWSTR(w_name.as_ptr()),
-                            SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS,
+                            SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG,
                         )
                         .map_err(|e2| format_win32_err("OpenService(CHANGE_CONFIG)", service_name, &e2))?,
                     );
+                    let mut needed = 0;
+                    let _ = QueryServiceConfigW(existing.0, None, 0, &mut needed);
+                    if needed == 0 || needed > 8192 {
+                        return Err(format!("Could not determine the existing service identity for {service_name}"));
+                    }
+                    let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+                    let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+                    QueryServiceConfigW(existing.0, Some(config), needed, &mut needed)
+                        .map_err(|e| format_win32_err("QueryServiceConfig", service_name, &e))?;
+                    let existing_command = (*config).lpBinaryPathName.to_string()
+                        .map_err(|e| format!("Invalid existing service command: {e}"))?;
+                    let account = (*config).lpServiceStartName.to_string()
+                        .map_err(|e| format!("Invalid existing service account: {e}"))?;
+                    if !existing_command.eq_ignore_ascii_case(bin_path)
+                        || !account.eq_ignore_ascii_case("LocalSystem")
+                    {
+                        return Err(format!("Existing service {service_name} has an unexpected image or account"));
+                    }
                     ChangeServiceConfigW(
                         existing.0,
                         SERVICE_WIN32_OWN_PROCESS,
@@ -392,10 +448,6 @@ pub fn create_or_update_demand_service(
 
 /// Stops and deletes a Windows service if it exists.
 pub fn delete_service_if_exists(service_name: &str) -> Result<(), String> {
-    if query_state(service_name) == SvcState::Missing {
-        return Ok(());
-    }
-    let _ = stop_service_and_wait(service_name, Duration::from_secs(10));
     unsafe {
         let scm = ScHandle(
             OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
@@ -403,10 +455,13 @@ pub fn delete_service_if_exists(service_name: &str) -> Result<(), String> {
         );
         let w_name = to_wide(service_name);
         const DELETE_ACCESS: u32 = 0x0001_0000;
-        let Ok(svc_raw) = OpenServiceW(scm.0, PCWSTR(w_name.as_ptr()), DELETE_ACCESS) else {
-            return Ok(());
+        let svc_raw = match OpenServiceW(scm.0, PCWSTR(w_name.as_ptr()), DELETE_ACCESS) {
+            Ok(service) => service,
+            Err(error) if matches!(error.code().0 as u32, 0x80070424 | 0x80070430) => return Ok(()),
+            Err(error) => return Err(format_win32_err("OpenService(DELETE)", service_name, &error)),
         };
         let svc = ScHandle(svc_raw);
+        stop_service_and_wait(service_name, Duration::from_secs(10))?;
         let res = DeleteService(svc.0)
             .map_err(|e| format_win32_err("DeleteService", service_name, &e));
         // Ignore ERROR_SERVICE_MARKED_FOR_DELETE (0x80070430)
@@ -435,6 +490,7 @@ pub fn spawn_service_watcher(
             msg_id,
             tag,
             last_state: 0,
+            notification_status: None,
         });
 
         while !shutdown.load(Ordering::Relaxed) {
@@ -485,22 +541,24 @@ pub fn spawn_service_watcher(
                 let cur = status.dwCurrentState.0;
                 ctx.last_state = cur;
 
-                let mask = if cur == SERVICE_RUNNING.0 {
+                let transition = if cur == SERVICE_RUNNING.0 {
                     SERVICE_NOTIFY_STOPPED
                 } else {
                     SERVICE_NOTIFY_RUNNING
                 };
+                let mask = transition | SERVICE_NOTIFY_DELETE_PENDING;
+                ctx.notification_status = None;
 
-                let mut notify = SERVICE_NOTIFY_2W {
+                let notify = SERVICE_NOTIFY_2W {
                     dwVersion: SERVICE_NOTIFY_STATUS_CHANGE,
                     pfnNotifyCallback: Some(scm_notify_callback),
                     pContext: &mut *ctx as *mut WatchCtx as *mut core::ffi::c_void,
                     ..Default::default()
                 };
 
-                let rc = NotifyServiceStatusChangeW(svc_raw, mask, &mut notify);
+                let rc = NotifyServiceStatusChangeW(svc_raw, mask, &notify);
                 if rc != 0 {
-                    if query_state(&service_name) == SvcState::Missing {
+                    if rc == SERVICE_MARKED_FOR_DELETE || query_state(&service_name) == SvcState::Missing {
                         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
                         let _ = PostMessageW(
                             hwnd,
@@ -516,7 +574,20 @@ pub fn spawn_service_watcher(
                     std::thread::sleep(Duration::from_secs(2));
                     break;
                 }
-                SleepEx(INFINITE, true);
+                while ctx.notification_status.is_none() {
+                    SleepEx(INFINITE, true);
+                }
+                if ctx.last_state == SVC_STATE_DELETED {
+                    // Exit the watcher so its service handle cannot keep a
+                    // stopped, delete-pending tunnel registered with SCM.
+                    if let Some(ref fl) = active_flag {
+                        fl.store(false, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                if ctx.notification_status.is_some_and(|status| status != 0) {
+                    break;
+                }
             }
         }
         if let Some(ref fl) = active_flag {
@@ -606,5 +677,13 @@ mod tests {
         let sid = "S-1-5-21-111-222-333-1001";
         let out = grant_user_service_control_sddl(base, sid).unwrap();
         assert!(out.starts_with("D:PAI(A;;LCRPWPLORC;;;S-1-5-21-111-222-333-1001)(A;;"));
+    }
+
+    #[test]
+    fn validates_service_identity_returns_false_when_missing() {
+        assert!(!service_matches_expected(
+            "LarpNonExistentAuditService_99999",
+            r#""C:\ProgramData\LARP\larp-svc.exe" --wg-service larp_test"#
+        ));
     }
 }

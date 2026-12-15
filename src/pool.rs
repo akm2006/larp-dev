@@ -168,13 +168,9 @@ pub fn save_vpn_pool_to(path: &Path, servers: &[VpnServer]) -> Result<(), String
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating pool dir {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension("ini.tmp");
     let text = serialize_vpn_pool(servers);
-    fs::write(&tmp, &text).map_err(|e| format!("Failed writing pool temp file: {e}"))?;
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, &text).map_err(|e| format!("Failed writing pool file: {e}"))?;
-        let _ = fs::remove_file(&tmp);
-    }
+    crate::setup::replace_protected_file(path, text.as_bytes())?;
+
     Ok(())
 }
 

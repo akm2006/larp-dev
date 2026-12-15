@@ -10,7 +10,7 @@ use crate::fluent::{
     pt, pt_in_rect, s, ButtonKind, DibCanvas, GlyphKind,
 };
 use crate::icons::IconState;
-use crate::pool::{load_vpn_pool, probe_pool, vpn_pool_path, VpnServer};
+use crate::pool::{load_vpn_pool, probe_pool, vpn_pool_path, TunnelEngine, VpnServer};
 use crate::rules::{
     normalize_domain_pattern, AdaptiveConfig, AdaptivePlane, AdaptivePreset, DomainRule,
     BUILTIN_PACKS,
@@ -18,7 +18,7 @@ use crate::rules::{
 use crate::scm::{query_state, SvcState};
 use crate::setup::{
     are_file_associations_registered, can_control_warp_without_admin, current_user_sid,
-    launch_elevated_self, launch_winget_install, open_url, pick_conf_files, quote_win_arg,
+    launch_elevated_self, launch_tracked_setup, launch_winget_install, open_url, pick_conf_files, quote_win_arg, SetupProcess,
     register_file_associations, staged_files_engine_requirements, staged_files_need_ovpn_auth,
     unregister_file_associations, warp_backend_status,
 };
@@ -82,6 +82,8 @@ enum HitId {
     Step4,
     ProvisionWarp,
     RescanWarp,
+    RenewWarp,
+    UpgradeNativePool,
     CycleWarpTransport,
     InstallWarp,
     UnlockWarp,
@@ -128,11 +130,14 @@ enum HitId {
     BtnRefresh,
     BtnBack,
     BtnPrimary,
+    BtnClose,
+    BtnImport,
 }
 
 #[derive(Clone, Debug)]
 pub struct WizardState {
     pub step: WizardStep,
+    pub is_first_run: bool,
     pub dark: bool,
     pub warp_status: WarpBackendStatus,
     pub native_warp_provisioned: bool,
@@ -191,6 +196,7 @@ impl WizardState {
 
         Self {
             step: WizardStep::Engines,
+            is_first_run: !cfg.setup_completed,
             dark,
             warp_status,
             native_warp_provisioned,
@@ -380,7 +386,17 @@ struct WizardWindowData {
     pool_mtime_before_apply: Option<std::time::SystemTime>,
     step_hint_ticks: u32,
     wiz_refresh_ticks: u32,
+    native_setup: Option<(SetupProcess, HitId)>,
     rtts_shared: Arc<Mutex<HashMap<String, Option<u32>>>>,
+}
+
+fn data_setup_status(data: &WizardWindowData) -> Option<(Result<u32, String>, HitId)> {
+    let (process, hit) = data.native_setup.as_ref()?;
+    match process.exit_code() {
+        Ok(None) => None,
+        Ok(Some(exit)) => Some((Ok(exit), *hit)),
+        Err(error) => Some((Err(error), *hit)),
+    }
 }
 
 pub fn refresh_theme_if_open() {
@@ -1001,9 +1017,9 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 data.hits.push((tr_rc, HitId::CycleWarpTransport));
 
                 let desc = if data.state.native_warp_provisioned {
-                    "Native kernel WireGuardNT + :443 MASQUE fallback (~5 MB RAM active)."
+                    "Built-in WireGuardNT is registered. Verify the connection from the tray."
                 } else if data.state.warp_status == WarpBackendStatus::Ready {
-                    "Legacy CloudflareWARP ready. Optional: switch to zero-MSI Native (~5 MB)."
+                    "The official WARP service is available. Built-in WARP is optional."
                 } else if data.state.warp_status == WarpBackendStatus::Locked {
                     "Legacy WARP installed (locked), or enroll Native WARP with zero MSI."
                 } else {
@@ -1022,7 +1038,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     draw_status_dot(&mut cv, sx, btn_y + s(13, dpi), s(7, dpi), pal.status_ok);
                     cv.text_line(
                         pt(sx + s(10, dpi), btn_y, s(190, dpi), s(26, dpi)),
-                        "Native Ready (~5 MB)",
+                        "Native registered",
                         pal.status_ok,
                         f_small,
                         0,
@@ -1031,7 +1047,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     draw_fluent_button(
                         &mut cv,
                         scan_rc,
-                        "Scan Best Edge",
+                        "Scan Edges",
                         ButtonKind::Standard,
                         data.hovered == Some(HitId::RescanWarp),
                         data.pressed == Some(HitId::RescanWarp),
@@ -1041,6 +1057,13 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                         pal,
                     );
                     data.hits.push((scan_rc, HitId::RescanWarp));
+                    let renew_rc = pt(scan_rc.left - s(95, dpi), btn_y, s(86, dpi), s(26, dpi));
+                    draw_fluent_button(
+                        &mut cv, renew_rc, "Re-enroll", ButtonKind::Standard,
+                        data.hovered == Some(HitId::RenewWarp), data.pressed == Some(HitId::RenewWarp),
+                        data.native_setup.is_some(), dpi, f_small, pal,
+                    );
+                    data.hits.push((renew_rc, HitId::RenewWarp));
                 } else {
                     let prov_rc = pt(crc.left + s(16, dpi), btn_y, s(156, dpi), s(26, dpi));
                     draw_fluent_button(
@@ -1236,14 +1259,16 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 );
             }
 
-            if let Some((ref msg, is_err)) = data.state.status_banner {
-                cv.text_line(
-                    pt(pane_x, top_y + s(340, dpi), pane_w, s(20, dpi)),
-                    msg,
-                    if is_err { pal.status_warn } else { pal.status_ok },
-                    f_small,
-                    0,
-                );
+            if data.state.is_first_run {
+                if let Some((ref msg, is_err)) = data.state.status_banner {
+                    cv.text_line(
+                        pt(pane_x, top_y + s(340, dpi), pane_w, s(20, dpi)),
+                        msg,
+                        if is_err { pal.status_warn } else { pal.status_ok },
+                        f_small,
+                        0,
+                    );
+                }
             }
         }
         WizardStep::Adaptive => {
@@ -1267,20 +1292,54 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             );
             data.hits.push((msw, HitId::ToggleAdaptiveEnabled));
 
+            let profiles = &data.state.pool;
+            let native_vpn = vpn_lane_configured(profiles);
+            let warp_missing = data.state.adaptive.needs_lane(AdaptivePlane::Warp) && !data.state.native_warp_provisioned;
+            let vpn_missing = data.state.adaptive.needs_lane(AdaptivePlane::Vpn) && !native_vpn;
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
-                if data.state.adaptive.enabled {
-                    "Run Direct, WARP & VPN simultaneously by website — zero manual switching."
+                if !data.state.adaptive.enabled {
+                    "Adaptive is off. Pick a preset or turn it on."
+                } else if vpn_missing {
+                    "VPN rules need a native profile. Set up the VPN lane below."
+                } else if warp_missing {
+                    "WARP rules need native WARP. Set up the WARP lane below."
                 } else {
-                    "Currently OFF — pick a preset below or toggle ON to use Tri-Plane mode."
+                    "Route websites in browsers that use the Windows proxy."
                 },
-                pal.text_sec,
+                if data.state.adaptive.enabled && (vpn_missing || warp_missing) { pal.status_warn } else { pal.text_sec },
                 f_body,
                 0,
             );
 
+            let legacy_vpn = profiles.iter().any(|entry| entry.engine == TunnelEngine::WireGuard);
+            let (vpn_label, vpn_action) = if native_vpn {
+                ("VPN configured", HitId::Step2)
+            } else if legacy_vpn && data.state.wg_dll_bundled {
+                ("Upgrade for VPN lane", HitId::UpgradeNativePool)
+            } else {
+                ("Import VPN profile", HitId::Step2)
+            };
+            let lane_y = top_y + s(51, dpi);
+            let lane_gap = s(8, dpi);
+            let lane_w = (pane_w - 2 * lane_gap) / 3;
+            let warp_label = if data.state.native_warp_provisioned { "WARP configured" } else { "Set up WARP lane" };
+            let direct = pt(pane_x, lane_y, lane_w, s(24, dpi));
+            cv.round_box(direct, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+            cv.text_line(pt(direct.left + s(8, dpi), lane_y, lane_w - s(16, dpi), s(24, dpi)),
+                "Direct available", pal.text_sec, f_small, 0);
+            for (index, label, action) in [
+                (1, warp_label, HitId::Step1),
+                (2, vpn_label, vpn_action),
+            ] {
+                let rc = pt(pane_x + index * (lane_w + lane_gap), lane_y, lane_w, s(24, dpi));
+                draw_fluent_button(&mut cv, rc, label, ButtonKind::Standard,
+                    data.hovered == Some(action), data.pressed == Some(action), data.native_setup.is_some(), dpi, f_small, pal);
+                data.hits.push((rc, action));
+            }
+
             // Preset Segmented Bar (Off | Privacy-First | Speed-First | Custom Only)
-            let pre_y = top_y + s(56, dpi);
+            let pre_y = top_y + s(82, dpi);
             let pre_gap = s(8, dpi);
             let pre_w = (pane_w - 3 * pre_gap) / 4;
             let pre_h = s(28, dpi);
@@ -1368,7 +1427,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             let pack_y0 = p_hdr_y + s(20, dpi);
             let p_gap = s(6, dpi);
             let p_col_w = (pane_w - p_gap) / 2;
-            let p_row_h = s(28, dpi);
+            let p_row_h = s(24, dpi);
             for (idx, pack) in BUILTIN_PACKS.iter().enumerate() {
                 let col = (idx % 2) as i32;
                 let row = (idx / 2) as i32;
@@ -1403,14 +1462,14 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     AdaptivePlane::Vpn => pal.accent,
                 };
                 cv.text_line(
-                    pt(px + s(28, dpi), py, p_col_w - s(80, dpi), p_row_h),
+                    pt(px + s(28, dpi), py, p_col_w - s(92, dpi), p_row_h),
                     pack.name,
                     pal.text,
                     f_small,
                     0,
                 );
                 cv.text_line(
-                    pt(px + p_col_w - s(50, dpi), py, s(42, dpi), p_row_h),
+                    pt(px + p_col_w - s(62, dpi), py, s(54, dpi), p_row_h),
                     pack.plane.short_label(),
                     lane_col,
                     f_small,
@@ -1420,7 +1479,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             }
 
             // Custom Rules Card
-            let cust_y = pack_y0 + 4 * (p_row_h + s(5, dpi)) + s(4, dpi);
+            let cust_y = pack_y0 + BUILTIN_PACKS.len().div_ceil(2) as i32 * (p_row_h + s(5, dpi)) + s(4, dpi);
             let cust_h = s(100, dpi);
             let cust_rc = pt(pane_x, cust_y, pane_w, cust_h);
             cv.round_box(cust_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
@@ -1484,14 +1543,16 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 }
             }
 
-            if let Some((ref msg, is_err)) = data.state.status_banner {
-                cv.text_line(
-                    pt(pane_x, cust_rc.bottom + s(6, dpi), pane_w, s(18, dpi)),
-                    msg,
-                    if is_err { pal.status_warn } else { pal.status_ok },
-                    f_small,
-                    0,
-                );
+            if data.state.is_first_run {
+                if let Some((ref msg, is_err)) = data.state.status_banner {
+                    cv.text_line(
+                        pt(pane_x, cust_rc.bottom + s(6, dpi), pane_w, s(18, dpi)),
+                        msg,
+                        if is_err { pal.status_warn } else { pal.status_ok },
+                        f_small,
+                        0,
+                    );
+                }
             }
         }
         WizardStep::Configure => {
@@ -1800,14 +1861,16 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 }
             }
 
-            if let Some((ref msg, is_err)) = data.state.status_banner {
-                cv.text_line(
-                    pt(pane_x, srv_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
-                    msg,
-                    if is_err { pal.status_warn } else { pal.status_ok },
-                    f_small,
-                    0,
-                );
+            if data.state.is_first_run {
+                if let Some((ref msg, is_err)) = data.state.status_banner {
+                    cv.text_line(
+                        pt(pane_x, srv_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
+                        msg,
+                        if is_err { pal.status_warn } else { pal.status_ok },
+                        f_small,
+                        0,
+                    );
+                }
             }
         }
         WizardStep::Rules => {
@@ -2052,14 +2115,16 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 }
             }
 
-            if let Some((ref msg, is_err)) = data.state.status_banner {
-                cv.text_line(
-                    pt(pane_x, ssid_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
-                    msg,
-                    if is_err { pal.status_warn } else { pal.status_ok },
-                    f_small,
-                    0,
-                );
+            if data.state.is_first_run {
+                if let Some((ref msg, is_err)) = data.state.status_banner {
+                    cv.text_line(
+                        pt(pane_x, ssid_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
+                        msg,
+                        if is_err { pal.status_warn } else { pal.status_ok },
+                        f_small,
+                        0,
+                    );
+                }
             }
         }
         WizardStep::Ready => {
@@ -2085,7 +2150,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             cv.round_box(sum_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
 
             let warp_summary = if data.state.native_warp_provisioned {
-                ("Native WGNT + MASQUE :443 ready", pal.status_ok)
+                ("Native WARP services configured", pal.status_ok)
             } else {
                 match data.state.warp_status {
                     WarpBackendStatus::Ready => ("Official service ready", pal.status_ok),
@@ -2196,14 +2261,16 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 cv.text_line(pt(sx, leg_y + s(46, dpi), slot_w, s(14, dpi)), st_lbl, pal.text_muted, f_small, 1);
             }
 
-            if let Some((ref msg, is_err)) = data.state.status_banner {
-                cv.text_line(
-                    pt(pane_x, leg_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
-                    msg,
-                    if is_err { pal.status_warn } else { pal.status_ok },
-                    f_small,
-                    0,
-                );
+            if data.state.is_first_run {
+                if let Some((ref msg, is_err)) = data.state.status_banner {
+                    cv.text_line(
+                        pt(pane_x, leg_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
+                        msg,
+                        if is_err { pal.status_warn } else { pal.status_ok },
+                        f_small,
+                        0,
+                    );
+                }
             }
         }
     }
@@ -2219,6 +2286,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
     let sec_w = s(84, dpi);
 
     let prim_rc = pt(cw - pad_x - prim_w, btn_y, prim_w, btn_h);
+    if data.state.is_first_run {
     let prim_lbl = match data.state.step {
         WizardStep::Engines | WizardStep::Adaptive => "Next",
         WizardStep::Configure => {
@@ -2294,6 +2362,29 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             data.hits.push((back_rc, HitId::BtnBack));
         }
     }
+    } else {
+        let close_rc = pt(cw - pad_x - prim_w, btn_y, prim_w, btn_h);
+        draw_fluent_button(&mut cv, close_rc, "Done", ButtonKind::Accent,
+            data.hovered == Some(HitId::BtnClose), data.pressed == Some(HitId::BtnClose), false, dpi, f_card, pal);
+        data.hits.push((close_rc, HitId::BtnClose));
+        let refresh_rc = pt(close_rc.left - s(8, dpi) - sec_w, btn_y, sec_w, btn_h);
+        draw_fluent_button(&mut cv, refresh_rc, "Refresh", ButtonKind::Standard,
+            data.hovered == Some(HitId::BtnRefresh), data.pressed == Some(HitId::BtnRefresh), false, dpi, f_body, pal);
+        data.hits.push((refresh_rc, HitId::BtnRefresh));
+        let mut leftmost_btn_x = refresh_rc.left;
+        if data.state.step == WizardStep::Configure && !data.state.staged_confs.is_empty() {
+            let import_rc = pt(refresh_rc.left - s(8, dpi) - s(116, dpi), btn_y, s(116, dpi), btn_h);
+            draw_fluent_button(&mut cv, import_rc, "Import (1 UAC)", ButtonKind::Accent,
+                data.hovered == Some(HitId::BtnImport), data.pressed == Some(HitId::BtnImport), false, dpi, f_small, pal);
+            data.hits.push((import_rc, HitId::BtnImport));
+            leftmost_btn_x = import_rc.left;
+        }
+        if let Some((message, is_error)) = &data.state.status_banner {
+            let status_color = if *is_error { pal.status_warn } else { pal.status_ok };
+            let msg_w = (leftmost_btn_x - pane_x - s(12, dpi)).max(s(40, dpi));
+            cv.text_line(pt(pane_x, btn_y, msg_w, btn_h), message, status_color, f_small, 0);
+        }
+    }
 
     cv.present_and_drop(hdc);
     let _ = DeleteObject(f_brand);
@@ -2338,6 +2429,122 @@ fn notify_host_reload(data: &WizardWindowData) {
     }
 }
 
+unsafe fn trigger_staged_import(hwnd: HWND, data: &mut WizardWindowData) {
+    let (has_wg_like, has_ovpn) = staged_files_engine_requirements(&data.state.staged_confs);
+    if has_wg_like
+        && !data.state.wg_dll_bundled
+        && !data.state.wg_installed
+        && !data.state.awg_installed
+    {
+        data.state.status_banner = Some((
+            "WireGuard engine missing — install WireGuard or AmneziaWG in Engines.".to_string(),
+            true,
+        ));
+        return;
+    }
+    if has_ovpn && !data.state.ovpn_installed {
+        data.state.status_banner = Some((
+            "Install OpenVPN 2.6 (DCO) in Engines before importing .ovpn files.".to_string(),
+            true,
+        ));
+        return;
+    }
+
+    let mut auth_tmp: Option<PathBuf> = None;
+    if staged_files_need_ovpn_auth(&data.state.staged_confs) {
+        let hint = data
+            .state
+            .staged_confs
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "OpenVPN profile".to_string());
+        let Some((u, p)) = prompt_ovpn_credentials(hwnd, &hint) else {
+            data.state.status_banner = Some((
+                "OpenVPN import cancelled (credentials required).".to_string(),
+                true,
+            ));
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!("larp_ovpn_auth_{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, format!("{u}\n{p}\n")).is_err() {
+            data.state.status_banner =
+                Some(("Failed creating temporary auth file.".to_string(), true));
+            return;
+        }
+        auth_tmp = Some(tmp);
+    }
+
+    let sid = match current_user_sid() {
+        Ok(s) => s,
+        Err(e) => {
+            data.state.status_banner = Some((e, true));
+            return;
+        }
+    };
+    let pool_str = vpn_pool_path().to_string_lossy().into_owned();
+    let auth_str = auth_tmp.as_ref().map(|p| p.to_string_lossy().into_owned());
+    if let Some(args) = data
+        .state
+        .build_batch_cli_args(&sid, &pool_str, auth_str.as_deref())
+    {
+        data.pool_count_before_apply = data.state.existing_pool_count;
+        data.pool_mtime_before_apply = pool_file_mtime();
+        match launch_elevated_self(hwnd, &args) {
+            Ok(()) => {
+                log_line("Manager launched single-UAC import");
+                data.state.status_banner = Some((
+                    "Importing profiles cleanly (services stay stopped until used)...".to_string(),
+                    false,
+                ));
+                data.step_hint_ticks = 0;
+                let _ = SetTimer(hwnd, ID_TIMER_STEP_HINT, 800, None);
+            }
+            Err(_) => {
+                if let Some(ref p) = auth_tmp {
+                    let _ = std::fs::remove_file(p);
+                }
+                data.state.status_banner = Some((
+                    "UAC cancelled — click Import (1 UAC) to retry.".to_string(),
+                    true,
+                ));
+            }
+        }
+    }
+}
+
+fn vpn_lane_configured(pool: &[VpnServer]) -> bool {
+    crate::selected_adaptive_vpn(pool, &AppConfig::load().vpn_selection).is_some()
+}
+
+fn save_adaptive_edit(data: &mut WizardWindowData, next: AdaptiveConfig) -> bool {
+    let previous = &data.state.adaptive;
+    let unavailable = if next.adds_lane_assignments(previous, AdaptivePlane::Vpn)
+        && !vpn_lane_configured(&load_vpn_pool())
+    {
+        Some("Set up a native VPN profile first.")
+    } else if next.adds_lane_assignments(previous, AdaptivePlane::Warp)
+        && !is_native_warp_provisioned()
+    {
+        Some("Set up native WARP first.")
+    } else {
+        None
+    };
+    if let Some(message) = unavailable {
+        data.state.status_banner = Some((message.into(), true));
+        return false;
+    }
+    if let Err(error) = next.save() {
+        crate::config::log_line(&format!("Could not save Adaptive rules: {error}"));
+        data.state.status_banner = Some(("Could not save Adaptive rules.".into(), true));
+        return false;
+    }
+    data.state.adaptive = next;
+    data.state.status_banner = None;
+    notify_host_reload(data);
+    true
+}
+
 unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
     match hit {
         HitId::Step1 => {
@@ -2360,29 +2567,29 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             data.state.step = WizardStep::Ready;
             data.state.status_banner = None;
         }
-        HitId::ProvisionWarp => {
+        HitId::ProvisionWarp | HitId::RescanWarp | HitId::RenewWarp | HitId::UpgradeNativePool => {
+            if data.native_setup.is_some() { return; }
             let Ok(sid) = current_user_sid() else {
-                data.state.status_banner = Some(("Failed detecting user SID".to_string(), true));
+                data.state.status_banner = Some(("Could not identify your Windows account.".into(), true));
                 return;
             };
-            let args = format!("--provision-warp --user-sid {sid}");
-            if launch_elevated_self(hwnd, &args).is_ok() {
-                data.state.status_banner = Some((
-                    "Enrolling Native WARP + scanning fastest Anycast edge (1 UAC)...".to_string(),
-                    false,
-                ));
-                data.wiz_refresh_ticks = 0;
-                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 1000, None);
-            } else {
-                data.state.status_banner = Some(("UAC cancelled for Native WARP setup.".to_string(), true));
-            }
-        }
-        HitId::RescanWarp => {
-            let _ = crate::warp_native::rescan_native_warp_endpoint();
-            let res = launch_elevated_self(hwnd, "--rescan-warp");
-            if res.is_ok() {
-                data.state.status_banner = Some(("Anycast edge scan updated.".to_string(), false));
-                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 1200, None);
+            let (args, progress) = match hit {
+                HitId::ProvisionWarp => (format!("--provision-warp --user-sid {sid}"), "Setting up Native WARP…"),
+                HitId::RescanWarp => ("--rescan-warp".to_owned(), "Scanning WARP endpoints…"),
+                HitId::RenewWarp => (format!("--renew-native-warp --user-sid {sid}"), "Renewing Native WARP enrollment…"),
+                _ => {
+                    let pool = quote_win_arg(&vpn_pool_path().to_string_lossy());
+                    (format!("--upgrade-native-pool --user-sid {sid} --pool-path {pool}"), "Upgrading WireGuard profiles…")
+                }
+            };
+            match launch_tracked_setup(hwnd, &args) {
+                Ok(process) => {
+                    data.native_setup = Some((process, hit));
+                    data.state.status_banner = Some((progress.into(), false));
+                    data.wiz_refresh_ticks = 0;
+                    let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 750, None);
+                }
+                Err(error) => data.state.status_banner = Some((format!("Setup did not start. {error}"), true)),
             }
         }
         HitId::CycleWarpTransport => {
@@ -2395,83 +2602,88 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             notify_host_reload(data);
         }
         HitId::ToggleAdaptiveEnabled => {
-            data.state.adaptive.enabled = !data.state.adaptive.enabled;
-            data.state.adaptive.save();
-            notify_host_reload(data);
+            let mut next = data.state.adaptive.clone();
+            next.enabled = !next.enabled;
+            save_adaptive_edit(data, next);
         }
-        HitId::PresetOff => {
-            data.state.adaptive.apply_preset(AdaptivePreset::Off);
-            data.state.adaptive.save();
-            notify_host_reload(data);
-        }
-        HitId::PresetPrivacy => {
-            data.state.adaptive.apply_preset(AdaptivePreset::PrivacyFirst);
-            data.state.adaptive.save();
-            notify_host_reload(data);
-        }
-        HitId::PresetSpeed => {
-            data.state.adaptive.apply_preset(AdaptivePreset::SpeedFirst);
-            data.state.adaptive.save();
-            notify_host_reload(data);
-        }
-        HitId::PresetCustom => {
-            data.state.adaptive.apply_preset(AdaptivePreset::CustomOnly);
-            data.state.adaptive.save();
-            notify_host_reload(data);
+        HitId::PresetOff | HitId::PresetPrivacy | HitId::PresetSpeed | HitId::PresetCustom => {
+            let preset = match hit {
+                HitId::PresetOff => AdaptivePreset::Off,
+                HitId::PresetPrivacy => AdaptivePreset::PrivacyFirst,
+                HitId::PresetSpeed => AdaptivePreset::SpeedFirst,
+                _ => AdaptivePreset::CustomOnly,
+            };
+            let mut next = data.state.adaptive.clone();
+            next.apply_preset(preset);
+            save_adaptive_edit(data, next);
         }
         HitId::CycleDefaultPlane => {
-            data.state.adaptive.default_plane = data.state.adaptive.default_plane.next();
-            data.state.adaptive.save();
-            notify_host_reload(data);
+            let mut next = data.state.adaptive.clone();
+            next.default_plane = next.default_plane.next();
+            // Keep the cycle usable without suggesting an unavailable
+            // tunnel. Explicit VPN rules and packs receive a setup message.
+            for _ in 0..2 {
+                match next.default_plane {
+                    AdaptivePlane::Warp if !is_native_warp_provisioned() => (),
+                    AdaptivePlane::Vpn if !vpn_lane_configured(&load_vpn_pool()) => (),
+                    _ => break,
+                }
+                next.default_plane = next.default_plane.next();
+            }
+            save_adaptive_edit(data, next);
         }
         HitId::ToggleDpiShield => {
-            data.state.adaptive.dpi_shield_on_direct = !data.state.adaptive.dpi_shield_on_direct;
-            data.state.adaptive.save();
-            notify_host_reload(data);
+            let mut next = data.state.adaptive.clone();
+            next.dpi_shield_on_direct = !next.dpi_shield_on_direct;
+            save_adaptive_edit(data, next);
         }
         HitId::TogglePack(idx) => {
             if let Some(pack) = BUILTIN_PACKS.get(idx) {
-                data.state.adaptive.toggle_pack(pack.id);
-                if !data.state.adaptive.enabled {
-                    data.state.adaptive.enabled = true;
-                }
-                data.state.adaptive.save();
-                notify_host_reload(data);
+                let mut next = data.state.adaptive.clone();
+                next.toggle_pack(pack.id);
+                next.enabled = true;
+                save_adaptive_edit(data, next);
             }
         }
         HitId::AddCustomRule => {
             if let Some((pat, plane)) = prompt_custom_rule(hwnd) {
-                if let Some(existing) = data.state.adaptive.custom_rules.iter_mut().find(|r| r.pattern == pat) {
+                let mut next = data.state.adaptive.clone();
+                if let Some(existing) = next.custom_rules.iter_mut().find(|rule| rule.pattern == pat) {
                     existing.plane = plane;
                 } else {
-                    data.state.adaptive.custom_rules.push(DomainRule { pattern: pat.clone(), plane });
+                    next.custom_rules.push(DomainRule { pattern: pat.clone(), plane });
                 }
-                if !data.state.adaptive.enabled {
-                    data.state.adaptive.enabled = true;
+                next.enabled = true;
+                if save_adaptive_edit(data, next) {
+                    data.state.status_banner = Some((format!("Saved rule: {pat} → {}", plane.short_label()), false));
                 }
-                data.state.adaptive.save();
-                data.state.status_banner = Some((format!("Added rule: {pat} -> {}", plane.short_label()), false));
-                notify_host_reload(data);
             }
         }
         HitId::CustomPrevPage => data.state.custom_page = data.state.custom_page.saturating_sub(1),
         HitId::CustomNextPage => data.state.custom_page = data.state.custom_page.saturating_add(1),
         HitId::CustomCyclePlane(idx) => {
-            if let Some(r) = data.state.adaptive.custom_rules.get_mut(idx) {
-                r.plane = r.plane.next();
-                data.state.adaptive.save();
-                notify_host_reload(data);
+            let mut next = data.state.adaptive.clone();
+            if let Some(rule) = next.custom_rules.get_mut(idx) {
+                rule.plane = rule.plane.next();
+                for _ in 0..2 {
+                    match rule.plane {
+                        AdaptivePlane::Warp if !is_native_warp_provisioned() => (),
+                        AdaptivePlane::Vpn if !vpn_lane_configured(&load_vpn_pool()) => (),
+                        _ => break,
+                    }
+                    rule.plane = rule.plane.next();
+                }
+                save_adaptive_edit(data, next);
             }
         }
         HitId::CustomRemove(idx) => {
-            if idx < data.state.adaptive.custom_rules.len() {
-                data.state.adaptive.custom_rules.remove(idx);
-                let max_cp = (data.state.adaptive.custom_rules.len() + 1) / 2;
-                if data.state.custom_page >= max_cp && max_cp > 0 {
-                    data.state.custom_page = max_cp - 1;
+            let mut next = data.state.adaptive.clone();
+            if idx < next.custom_rules.len() {
+                next.custom_rules.remove(idx);
+                let pages = next.custom_rules.len().div_ceil(2);
+                if save_adaptive_edit(data, next) {
+                    data.state.custom_page = data.state.custom_page.min(pages.saturating_sub(1));
                 }
-                data.state.adaptive.save();
-                notify_host_reload(data);
             }
         }
         HitId::InstallWarp => {
@@ -2734,115 +2946,56 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             WizardStep::Ready => data.state.step = WizardStep::Rules,
             WizardStep::Engines => {}
         },
+        HitId::BtnClose => {
+            notify_host_reload(data);
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        }
+        HitId::BtnImport => {
+            if !data.state.staged_confs.is_empty() {
+                trigger_staged_import(hwnd, data);
+            }
+        }
         HitId::BtnPrimary => match data.state.step {
             WizardStep::Engines => {
+                if !data.state.is_first_run {
+                    notify_host_reload(data);
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
                 data.state.step = WizardStep::Adaptive;
                 data.state.status_banner = None;
             }
             WizardStep::Adaptive => {
+                if !data.state.is_first_run {
+                    notify_host_reload(data);
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
                 data.state.step = WizardStep::Configure;
                 data.state.status_banner = None;
             }
             WizardStep::Configure => {
                 if data.state.staged_confs.is_empty() {
+                    if !data.state.is_first_run {
+                        notify_host_reload(data);
+                        let _ = DestroyWindow(hwnd);
+                        return;
+                    }
                     data.state.step = WizardStep::Rules;
                     data.state.status_banner = None;
                 } else {
-                    let (has_wg_like, has_ovpn) =
-                        staged_files_engine_requirements(&data.state.staged_confs);
-                    if has_wg_like
-                        && !data.state.wg_dll_bundled
-                        && !data.state.wg_installed
-                        && !data.state.awg_installed
-                    {
-                        data.state.status_banner = Some((
-                            "WireGuard engine missing — install WireGuard or AmneziaWG in Engines."
-                                .to_string(),
-                            true,
-                        ));
-                        let _ = InvalidateRect(hwnd, None, false);
-                        return;
-                    }
-                    if has_ovpn && !data.state.ovpn_installed {
-                        data.state.status_banner = Some((
-                            "Install OpenVPN 2.6 (DCO) in Engines before importing .ovpn files."
-                                .to_string(),
-                            true,
-                        ));
-                        let _ = InvalidateRect(hwnd, None, false);
-                        return;
-                    }
-
-                    let mut auth_tmp: Option<PathBuf> = None;
-                    if staged_files_need_ovpn_auth(&data.state.staged_confs) {
-                        let hint = data
-                            .state
-                            .staged_confs
-                            .first()
-                            .and_then(|p| p.file_name())
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "OpenVPN profile".to_string());
-                        let Some((u, p)) = prompt_ovpn_credentials(hwnd, &hint) else {
-                            data.state.status_banner = Some((
-                                "OpenVPN import cancelled (credentials required).".to_string(),
-                                true,
-                            ));
-                            let _ = InvalidateRect(hwnd, None, false);
-                            return;
-                        };
-                        let tmp = std::env::temp_dir()
-                            .join(format!("larp_ovpn_auth_{}.tmp", std::process::id()));
-                        if std::fs::write(&tmp, format!("{u}\n{p}\n")).is_err() {
-                            data.state.status_banner =
-                                Some(("Failed creating temporary auth file.".to_string(), true));
-                            let _ = InvalidateRect(hwnd, None, false);
-                            return;
-                        }
-                        auth_tmp = Some(tmp);
-                    }
-
-                    let sid = match current_user_sid() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            data.state.status_banner = Some((e, true));
-                            let _ = InvalidateRect(hwnd, None, false);
-                            return;
-                        }
-                    };
-                    let pool_str = vpn_pool_path().to_string_lossy().into_owned();
-                    let auth_str = auth_tmp.as_ref().map(|p| p.to_string_lossy().into_owned());
-                    if let Some(args) = data.state.build_batch_cli_args(
-                        &sid,
-                        &pool_str,
-                        auth_str.as_deref(),
-                    ) {
-                        data.pool_count_before_apply = data.state.existing_pool_count;
-                        data.pool_mtime_before_apply = pool_file_mtime();
-                        match launch_elevated_self(hwnd, &args) {
-                            Ok(()) => {
-                                log_line("Manager launched single-UAC import");
-                                data.state.status_banner = Some((
-                                    "Importing profiles cleanly (services stay stopped until used)..."
-                                        .to_string(),
-                                    false,
-                                ));
-                                data.step_hint_ticks = 0;
-                                let _ = SetTimer(hwnd, ID_TIMER_STEP_HINT, 800, None);
-                            }
-                            Err(_) => {
-                                if let Some(ref p) = auth_tmp {
-                                    let _ = std::fs::remove_file(p);
-                                }
-                                data.state.status_banner = Some((
-                                    "UAC cancelled — click Import (1 UAC) to retry.".to_string(),
-                                    true,
-                                ));
-                            }
-                        }
-                    }
+                    trigger_staged_import(hwnd, data);
                 }
             }
             WizardStep::Rules => {
+                if !data.state.is_first_run {
+                    notify_host_reload(data);
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
                 data.state.step = WizardStep::Ready;
                 data.state.status_banner = None;
             }
@@ -3049,17 +3202,27 @@ unsafe extern "system" fn wizard_wnd_proc(
             if !ptr.is_null() {
                 let vk = wparam.0 as u16;
                 if vk == VK_RETURN.0 {
-                    handle_hit(hwnd, &mut *ptr, HitId::BtnPrimary);
+                    if !(*ptr).state.is_first_run {
+                        if (*ptr).state.step == WizardStep::Configure && !(*ptr).state.staged_confs.is_empty() {
+                            handle_hit(hwnd, &mut *ptr, HitId::BtnImport);
+                        } else {
+                            handle_hit(hwnd, &mut *ptr, HitId::BtnClose);
+                        }
+                    } else {
+                        handle_hit(hwnd, &mut *ptr, HitId::BtnPrimary);
+                    }
                 } else if vk == VK_ESCAPE.0 {
                     notify_host_reload(&*ptr);
                     let _ = DestroyWindow(hwnd);
                 } else if vk == 0x31 {
                     handle_hit(hwnd, &mut *ptr, HitId::Step1);
                 } else if vk == 0x32 {
-                    handle_hit(hwnd, &mut *ptr, HitId::Step2);
+                    handle_hit(hwnd, &mut *ptr, HitId::StepAdaptive);
                 } else if vk == 0x33 {
-                    handle_hit(hwnd, &mut *ptr, HitId::Step3);
+                    handle_hit(hwnd, &mut *ptr, HitId::Step2);
                 } else if vk == 0x34 {
+                    handle_hit(hwnd, &mut *ptr, HitId::Step3);
+                } else if vk == 0x35 {
                     handle_hit(hwnd, &mut *ptr, HitId::Step4);
                 }
             }
@@ -3081,11 +3244,22 @@ unsafe extern "system" fn wizard_wnd_proc(
                     d.wiz_refresh_ticks = d.wiz_refresh_ticks.saturating_add(1);
                     let cfg = AppConfig::load();
                     d.state.refresh_live(&cfg);
+                    if let Some((process, hit)) = data_setup_status(d) {
+                        d.native_setup.take();
+                        let (message, error) = match (process, hit) {
+                            (Ok(0), HitId::ProvisionWarp | HitId::RenewWarp) => ("Native WARP setup complete.", false),
+                            (Ok(0), HitId::RescanWarp) => ("WARP endpoint scan complete.", false),
+                            (Ok(0), _) => ("WireGuard profile upgrade complete.", false),
+                            (Ok(_), _) => ("Setup failed. Check diagnostics or re-import the original profile.", true),
+                            (Err(_), _) => ("Could not read setup status. Refresh after it completes.", true),
+                        };
+                        d.state.status_banner = Some((message.into(), error));
+                        notify_host_reload(d);
+                    }
                     let _ = InvalidateRect(hwnd, None, false);
-                    if (!d.state.installing_warp
-                        && !d.state.installing_wg
-                        && !d.state.installing_ovpn)
-                        || d.wiz_refresh_ticks >= 60
+                    if d.native_setup.is_none()
+                        && ((!d.state.installing_warp && !d.state.installing_wg && !d.state.installing_ovpn)
+                            || d.wiz_refresh_ticks >= 60)
                     {
                         let _ = KillTimer(hwnd, ID_TIMER_WIZ_REFRESH);
                     }
@@ -3218,6 +3392,9 @@ pub fn show_manager_tab(
 
         let mut initial_state = WizardState::scan_system(cfg);
         initial_state.step = tab;
+        if cfg.setup_completed {
+            initial_state.is_first_run = false;
+        }
         if !staged_files.is_empty() {
             let added = initial_state.add_staged_confs(staged_files);
             if added > 0 {
@@ -3241,6 +3418,7 @@ pub fn show_manager_tab(
             pool_mtime_before_apply: pool_file_mtime(),
             step_hint_ticks: 0,
             wiz_refresh_ticks: 0,
+            native_setup: None,
             rtts_shared: Arc::new(Mutex::new(HashMap::new())),
         }));
 
@@ -3296,6 +3474,7 @@ mod tests {
     fn sample_state() -> WizardState {
         WizardState {
             step: WizardStep::Engines,
+            is_first_run: true,
             dark: true,
             warp_status: WarpBackendStatus::Locked,
             native_warp_provisioned: false,

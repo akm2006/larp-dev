@@ -7,7 +7,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS,
     WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
@@ -47,12 +47,29 @@ fn winhttp_get(
     timeout_ms: i32,
     max_bytes: usize,
 ) -> Option<(u32, String)> {
+    winhttp_get_with_proxy(host, path, port, use_tls, timeout_ms, max_bytes, None)
+}
+
+fn winhttp_get_with_proxy(
+    host: &str,
+    path: &str,
+    port: u16,
+    use_tls: bool,
+    timeout_ms: i32,
+    max_bytes: usize,
+    proxy: Option<u16>,
+) -> Option<(u32, String)> {
     unsafe {
         let ua = to_wide(&format!("LARP/{APP_VERSION}"));
+        let proxy = proxy.map(|port| to_wide(&format!("127.0.0.1:{port}")));
+        let (access, proxy_name) = match proxy.as_ref() {
+            Some(proxy) => (WINHTTP_ACCESS_TYPE_NAMED_PROXY, PCWSTR(proxy.as_ptr())),
+            None => (WINHTTP_ACCESS_TYPE_NO_PROXY, PCWSTR::null()),
+        };
         let h_session = WinHttpOpen(
             PCWSTR(ua.as_ptr()),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
-            PCWSTR::null(),
+            access,
+            proxy_name,
             PCWSTR::null(),
             0,
         );
@@ -233,6 +250,15 @@ pub fn probe_trace() -> Option<TraceResult> {
     None
 }
 
+pub fn probe_trace_via_proxy(port: u16) -> Option<TraceResult> {
+    // The proxy can try IPv4 and IPv6 in sequence. Allow both bound DNS
+    // and connect attempts to complete, plus the HTTPS exchange.
+    let (status, body) = winhttp_get_with_proxy(
+        "www.cloudflare.com", "/cdn-cgi/trace", 443, true, 14000, 4096, Some(port),
+    )?;
+    (status == 200).then(|| parse_trace(&body)).flatten()
+}
+
 /// Fallback IPv4-only probe (ipify) in case a shared VPN exit is rate-limited by Cloudflare.
 pub fn probe_ipify() -> Option<String> {
     let (status, body) = winhttp_get("api.ipify.org", "/", 443, true, 4500, 256)?;
@@ -262,6 +288,57 @@ pub fn check_ipv6_leak(last_direct_ipv6: Option<&str>, vpn_ipv6: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a live Adaptive WARP proxy on this machine"]
+    fn adaptive_probe_accepts_slow_proxy_connect() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::time::Duration;
+
+        fn delayed_proxy(upstream: u16) -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let worker = std::thread::spawn(move || {
+                let (mut client, _) = listener.accept().unwrap();
+                std::thread::sleep(Duration::from_secs(6));
+                let mut proxy = TcpStream::connect(("127.0.0.1", upstream)).unwrap();
+                for stream in [&client, &proxy] {
+                    stream.set_read_timeout(Some(Duration::from_secs(14))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(14))).unwrap();
+                }
+                let mut request = client.try_clone().unwrap();
+                let mut upstream_write = proxy.try_clone().unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let _ = std::io::copy(&mut request, &mut upstream_write);
+                        let _ = upstream_write.shutdown(Shutdown::Write);
+                    });
+                    let _ = std::io::copy(&mut proxy, &mut client);
+                    let _ = client.shutdown(Shutdown::Both);
+                });
+            });
+            (port, worker)
+        }
+
+        let upstream: u16 = std::env::var("LARP_AUDIT_UPSTREAM_PROXY_PORT")
+            .expect("set the active Adaptive proxy port")
+            .parse()
+            .unwrap();
+        let (old_port, old_worker) = delayed_proxy(upstream);
+        let old = winhttp_get_with_proxy(
+            "www.cloudflare.com", "/cdn-cgi/trace", 443, true, 4000, 4096, Some(old_port),
+        );
+        old_worker.join().unwrap();
+        eprintln!("Previous probe result: {:?}", old.as_ref().map(|(status, body)| {
+            (*status, parse_trace(body).map(|trace| trace.warp))
+        }));
+
+        let (port, worker) = delayed_proxy(upstream);
+        let trace = probe_trace_via_proxy(port);
+        worker.join().unwrap();
+        let trace = trace.expect("the revised deadline must allow the slow CONNECT");
+        assert!(matches!(trace.warp.as_str(), "on" | "plus"));
+    }
 
     #[test]
     fn parses_valid_cloudflare_trace() {

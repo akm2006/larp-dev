@@ -28,8 +28,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
-    WSAEventSelect, AF_INET, AF_INET6, FD_CLOSE, FD_READ, IN6_ADDR, IN_ADDR, SOCKADDR_INET,
-    SOCKET, WSAEVENT,
+    WSAEventSelect, IpDadStatePreferred, AF_INET, AF_INET6, FD_CLOSE, FD_READ, FD_WRITE, IN6_ADDR,
+    IN_ADDR, SOCKADDR_INET, SOCKET, WSAEVENT,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
@@ -393,6 +393,23 @@ fn encode_hpack_int(out: &mut Vec<u8>, mut val: u64, prefix_bits: u8, prefix_mas
     out.push(val as u8);
 }
 
+const ERROR_PROCESS_ABORTED_CODE: u32 = 1067;
+
+fn build_h2_client_preface_frames() -> Vec<u8> {
+    let mut init_frames = Vec::with_capacity(64);
+    init_frames.extend_from_slice(H2_CLIENT_PREFACE);
+    // SETTINGS: SETTINGS_INITIAL_WINDOW_SIZE (0x04 = 4 MiB), ENABLE_CONNECT_PROTOCOL (0x08 = 1)
+    let mut settings_pl = Vec::with_capacity(12);
+    settings_pl.extend_from_slice(&0x0004u16.to_be_bytes());
+    settings_pl.extend_from_slice(&0x0040_0000u32.to_be_bytes());
+    settings_pl.extend_from_slice(&0x0008u16.to_be_bytes());
+    settings_pl.extend_from_slice(&1u32.to_be_bytes());
+    push_h2_frame(&mut init_frames, 0x04, 0x00, 0, &settings_pl);
+    // Connection WINDOW_UPDATE (+3 MiB)
+    push_h2_frame(&mut init_frames, 0x08, 0x00, 0, &0x0030_0000u32.to_be_bytes());
+    init_frames
+}
+
 fn build_connect_headers_block() -> Vec<u8> {
     let mut h = Vec::with_capacity(160);
     push_hpack_lit(&mut h, ":method", "CONNECT");
@@ -404,6 +421,25 @@ fn build_connect_headers_block() -> Vec<u8> {
     push_hpack_lit(&mut h, "pq-enabled", "false");
     push_hpack_lit(&mut h, "user-agent", "");
     h
+}
+
+fn masque_connect_accepted(flags: u8, block: &[u8]) -> bool {
+    // Accept a complete successful CONNECT response on an open stream.
+    // Static HPACK table entry 8 is ":status: 200".
+    if flags & 0x05 != 0x04 { return false; }
+    let (mut start, mut end) = (0, block.len());
+    if flags & 0x08 != 0 {
+        let Some(&padding) = block.first() else { return false };
+        let Some(unpadded) = end.checked_sub(padding as usize) else { return false };
+        start += 1;
+        end = unpadded;
+    }
+    if flags & 0x20 != 0 { start += 5; }
+    let Some(headers) = block.get(start..end) else { return false };
+    headers.starts_with(&[0x88]) || matches!(
+        headers,
+        [0x08..=0x0e | 0x18..=0x1e | 0x48..=0x4e, 0x03, b'2', b'0', b'0', ..]
+    )
 }
 
 pub fn try_pop_h2_frame(buf: &[u8]) -> Option<(u8, u8, u32, Vec<u8>, usize)> {
@@ -456,20 +492,28 @@ fn setup_masque_adapter_net(
         InitializeUnicastIpAddressEntry(&mut r4);
         r4.InterfaceLuid = luid;
         r4.OnLinkPrefixLength = 32;
+        r4.DadState = IpDadStatePreferred;
         r4.Address.si_family = AF_INET;
         r4.Address.Ipv4.sin_family = AF_INET;
         r4.Address.Ipv4.sin_addr = ipv4_to_in_addr(v4_ip);
-        let _ = CreateUnicastIpAddressEntry(&r4);
+        let st4 = CreateUnicastIpAddressEntry(&r4);
+        if st4 != NO_ERROR && st4.0 != 5010 {
+            append_masque_log(&format!("CreateUnicastIpAddressEntry v4 error {}", st4.0));
+        }
 
         if let Some(ip6) = v6_ip {
             let mut r6 = MIB_UNICASTIPADDRESS_ROW::default();
             InitializeUnicastIpAddressEntry(&mut r6);
             r6.InterfaceLuid = luid;
             r6.OnLinkPrefixLength = 128;
+            r6.DadState = IpDadStatePreferred;
             r6.Address.si_family = AF_INET6;
             r6.Address.Ipv6.sin6_family = AF_INET6;
             r6.Address.Ipv6.sin6_addr = ipv6_to_in6_addr(ip6);
-            let _ = CreateUnicastIpAddressEntry(&r6);
+            let st6 = CreateUnicastIpAddressEntry(&r6);
+            if st6 != NO_ERROR && st6.0 != 5010 {
+                append_masque_log(&format!("CreateUnicastIpAddressEntry v6 error {}", st6.0));
+            }
         }
 
         for fam in [Some(AF_INET), v6_ip.map(|_| AF_INET6)].into_iter().flatten() {
@@ -548,7 +592,10 @@ fn setup_masque_adapter_net(
         rt4.DestinationPrefix.PrefixLength = 0;
         rt4.NextHop.si_family = AF_INET;
         rt4.Metric = 0;
-        let _ = CreateIpForwardEntry2(&rt4);
+        let rs4 = CreateIpForwardEntry2(&rt4);
+        if rs4 != NO_ERROR && rs4.0 != 5010 {
+            append_masque_log(&format!("CreateIpForwardEntry2 v4 error {}", rs4.0));
+        }
 
         if v6_ip.is_some() {
             let mut rt6 = MIB_IPFORWARD_ROW2::default();
@@ -559,7 +606,10 @@ fn setup_masque_adapter_net(
             rt6.DestinationPrefix.PrefixLength = 0;
             rt6.NextHop.si_family = AF_INET6;
             rt6.Metric = 0;
-            let _ = CreateIpForwardEntry2(&rt6);
+            let rs6 = CreateIpForwardEntry2(&rt6);
+            if rs6 != NO_ERROR && rs6.0 != 5010 {
+                append_masque_log(&format!("CreateIpForwardEntry2 v6 error {}", rs6.0));
+            }
         }
 
         bypass
@@ -784,6 +834,15 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         }
     };
     let _ = tcp.set_nodelay(true);
+    if let Err(error) = tcp.set_read_timeout(Some(Duration::from_secs(3)))
+        .and_then(|()| tcp.set_write_timeout(Some(Duration::from_secs(3))))
+    {
+        append_masque_log(&format!("Could not bound MASQUE startup I/O: {error}"));
+        let _ = CloseHandle(sock_ev);
+        let _ = CloseHandle(stop_ev);
+        set_masque_status(SERVICE_STOPPED, 0, 10060);
+        return;
+    }
     let sni = ServerName::try_from("consumer-masque.cloudflareclient.com").unwrap();
     let conn = match ClientConnection::new(tls_cfg, sni) {
         Ok(c) => c,
@@ -791,65 +850,68 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
             append_masque_log(&format!("TLS ClientConnection init failed: {e}"));
             let _ = CloseHandle(sock_ev);
             let _ = CloseHandle(stop_ev);
-            set_masque_status(SERVICE_STOPPED, 0, 5);
+            set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
             return;
         }
     };
     let mut tls = rustls::StreamOwned::new(conn, tcp);
 
-    // Send HTTP/2 Preface + SETTINGS + WINDOW_UPDATE + CONNECT headers
-    let mut init_frames = Vec::with_capacity(256);
-    init_frames.extend_from_slice(H2_CLIENT_PREFACE);
-    // SETTINGS: SETTINGS_INITIAL_WINDOW_SIZE (0x04 = 4 MiB), ENABLE_CONNECT_PROTOCOL (0x08 = 1)
-    let mut settings_pl = Vec::with_capacity(12);
-    settings_pl.extend_from_slice(&0x0004u16.to_be_bytes());
-    settings_pl.extend_from_slice(&0x0040_0000u32.to_be_bytes());
-    settings_pl.extend_from_slice(&0x0008u16.to_be_bytes());
-    settings_pl.extend_from_slice(&1u32.to_be_bytes());
-    push_h2_frame(&mut init_frames, 0x04, 0x00, 0, &settings_pl);
-    // Connection WINDOW_UPDATE (+3 MiB)
-    push_h2_frame(&mut init_frames, 0x08, 0x00, 0, &0x0030_0000u32.to_be_bytes());
-    let hdr_block = build_connect_headers_block();
-    push_h2_frame(&mut init_frames, 0x01, 0x04 /* END_HEADERS */, 1, &hdr_block);
-
-    if let Err(e) = tls.write_all(&init_frames).and_then(|_| tls.flush()) {
-        append_masque_log(&format!("HTTP/2 CONNECT send failed: {e}"));
+    // RFC 8441 Extended CONNECT: send HTTP/2 preface + SETTINGS + WINDOW_UPDATE first,
+    // wait for peer SETTINGS, ACK it, then open Stream 1 CONNECT headers.
+    let preface_frames = build_h2_client_preface_frames();
+    if let Err(e) = tls.write_all(&preface_frames).and_then(|_| tls.flush()) {
+        append_masque_log(&format!("HTTP/2 preface send failed: {e}"));
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
-        set_masque_status(SERVICE_STOPPED, 0, 5);
+        set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
         return;
     }
 
-    // Read until Stream 1 HEADERS response arrives
+    // Read server SETTINGS, ACK it + send CONNECT headers, then wait for Stream 1 HEADERS response.
     let mut h2_rx_buf = Vec::<u8>::with_capacity(16384);
     let mut connected_h2 = false;
+    let mut connect_sent = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
-    while !connected_h2 && std::time::Instant::now() < deadline {
+    'response: while !connected_h2 && std::time::Instant::now() < deadline {
         let mut tmp = [0u8; 4096];
         match tls.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 h2_rx_buf.extend_from_slice(&tmp[..n]);
+                if h2_rx_buf.len() > 65536 {
+                    break 'response;
+                }
                 while let Some((ftype, flags, sid, payload, used)) = try_pop_h2_frame(&h2_rx_buf) {
                     h2_rx_buf.drain(..used);
                     if ftype == 0x04 && (flags & 0x01) == 0 {
-                        let mut ack = Vec::with_capacity(9);
-                        push_h2_frame(&mut ack, 0x04, 0x01, 0, &[]);
-                        let _ = tls.write_all(&ack);
+                        let mut reply = Vec::with_capacity(176);
+                        push_h2_frame(&mut reply, 0x04, 0x01, 0, &[]);
+                        if !connect_sent {
+                            let hdr_block = build_connect_headers_block();
+                            push_h2_frame(&mut reply, 0x01, 0x04 /* END_HEADERS */, 1, &hdr_block);
+                            connect_sent = true;
+                        }
+                        if let Err(e) = tls.write_all(&reply).and_then(|_| tls.flush()) {
+                            append_masque_log(&format!("HTTP/2 CONNECT send failed: {e}"));
+                            break 'response;
+                        }
                     } else if ftype == 0x06 && (flags & 0x01) == 0 && payload.len() == 8 {
                         let mut pong = Vec::with_capacity(17);
                         push_h2_frame(&mut pong, 0x06, 0x01, 0, &payload);
-                        let _ = tls.write_all(&pong);
+                        let _ = tls.write_all(&pong).and_then(|_| tls.flush());
                     } else if ftype == 0x01 && sid == 1 {
-                        connected_h2 = true;
-                        break;
+                        connected_h2 = masque_connect_accepted(flags, &payload);
+                        if !connected_h2 {
+                            append_masque_log("HTTP/2 CONNECT was not accepted");
+                        }
+                        break 'response;
                     } else if ftype == 0x07 || (ftype == 0x03 && sid == 1) {
                         append_masque_log("HTTP/2 server rejected CONNECT stream");
-                        break;
+                        break 'response;
                     }
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e) => {
                 append_masque_log(&format!("HTTP/2 handshake read error: {e}"));
                 break;
@@ -857,9 +919,12 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         }
     }
     if !connected_h2 {
+        if !connect_sent {
+            append_masque_log("HTTP/2 server SETTINGS did not arrive before deadline");
+        }
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
-        set_masque_status(SERVICE_STOPPED, 0, 5);
+        set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
         return;
     }
 
@@ -870,7 +935,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         append_masque_log("WintunCreateAdapter failed");
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
-        set_masque_status(SERVICE_STOPPED, 0, 5);
+        set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
         return;
     }
     let session = (wt.start_session)(adapter, WINTUN_RING_CAPACITY);
@@ -878,7 +943,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         (wt.close_adapter)(adapter);
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
-        set_masque_status(SERVICE_STOPPED, 0, 5);
+        set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
         return;
     }
 
@@ -887,12 +952,15 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
     let bypass = setup_masque_adapter_net(luid, v4_ip, v6_ip, ep_ip);
 
     let wt_ev = (wt.get_read_wait_event)(session);
-    let raw_sock = tls.sock.as_raw_socket() as usize;
-    let _ = tls.sock.set_nonblocking(true);
+    let rustls::StreamOwned { mut conn, mut sock } = tls;
+    let raw_sock = sock.as_raw_socket() as usize;
+    let _ = sock.set_read_timeout(None);
+    let _ = sock.set_write_timeout(None);
+    let _ = sock.set_nonblocking(true);
     let _ = WSAEventSelect(
         SOCKET(raw_sock),
         WSAEVENT(sock_ev.0 as isize),
-        (FD_READ | FD_CLOSE) as i32,
+        (FD_READ | FD_WRITE | FD_CLOSE) as i32,
     );
 
     append_masque_log(&format!("MASQUE :443 tunnel UP via {ep_ip}"));
@@ -902,9 +970,27 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
     let mut tx_frame_buf = Vec::<u8>::with_capacity(4096);
     let mut unacked_win_bytes: u32 = 0;
 
+    fn flush_tls_nonblocking(conn: &mut ClientConnection, sock: &mut TcpStream) -> Result<(), ()> {
+        while conn.wants_write() {
+            match conn.write_tls(sock) {
+                Ok(0) => return Err(()),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(())
+    }
+
     'pump: loop {
-        // 1. Drain outbound packets from Wintun -> HTTP/2 DATA capsules
-        loop {
+        // Reset socket readiness BEFORE draining write & read queues so edge-triggered FD_READ/FD_WRITE never get lost.
+        let _ = ResetEvent(sock_ev);
+        if flush_tls_nonblocking(&mut conn, &mut sock).is_err() {
+            break 'pump;
+        }
+
+        // 1. Drain outbound packets from Wintun -> HTTP/2 DATA capsules (respecting TCP write backpressure)
+        while !conn.wants_write() {
             let mut pkt_sz: u32 = 0;
             let pkt_ptr = (wt.receive_packet)(session, &mut pkt_sz);
             if pkt_ptr.is_null() {
@@ -921,71 +1007,89 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
             if ok_ip {
                 tx_frame_buf.clear();
                 push_h2_frame(&mut tx_frame_buf, 0x00, 0x00, 1, &cap);
-                if tls.write_all(&tx_frame_buf).is_err() {
+                if conn.writer().write_all(&tx_frame_buf).is_err()
+                    || flush_tls_nonblocking(&mut conn, &mut sock).is_err()
+                {
                     break 'pump;
                 }
             }
         }
-        let _ = tls.flush();
 
-        // 2. Drain inbound HTTP/2 frames -> Wintun send ring (ResetEvent before draining to avoid missed wakes)
-        let _ = ResetEvent(sock_ev);
+        // 2. Drain inbound encrypted TLS records -> HTTP/2 frames -> Wintun send ring
         let mut net_tmp = [0u8; 8192];
         loop {
-            match tls.read(&mut net_tmp) {
+            match conn.read_tls(&mut sock) {
                 Ok(0) => break 'pump,
-                Ok(n) => {
-                    h2_rx_buf.extend_from_slice(&net_tmp[..n]);
-                    while let Some((ftype, flags, sid, payload, used)) = try_pop_h2_frame(&h2_rx_buf) {
-                        h2_rx_buf.drain(..used);
-                        match ftype {
-                            0x00 if sid == 1 => {
-                                unacked_win_bytes = unacked_win_bytes.saturating_add(payload.len() as u32);
-                                capsule_rx_buf.extend_from_slice(&payload);
-                                while let Some((ctype, ip_pkt, c_used)) =
-                                    decode_datagram_capsule(&capsule_rx_buf)
-                                {
-                                    if ctype == 0 && validate_incoming_ip(ip_pkt) {
-                                        let dst_ptr = (wt.allocate_send_packet)(
-                                            session,
-                                            ip_pkt.len() as u32,
-                                        );
-                                        if !dst_ptr.is_null() {
-                                            std::ptr::copy_nonoverlapping(
-                                                ip_pkt.as_ptr(),
-                                                dst_ptr,
-                                                ip_pkt.len(),
-                                            );
-                                            (wt.send_packet)(session, dst_ptr);
+                Ok(_) => {
+                    if conn.process_new_packets().is_err() {
+                        break 'pump;
+                    }
+                    loop {
+                        match conn.reader().read(&mut net_tmp) {
+                            Ok(0) => break 'pump,
+                            Ok(n) => {
+                                h2_rx_buf.extend_from_slice(&net_tmp[..n]);
+                                while let Some((ftype, flags, sid, payload, used)) = try_pop_h2_frame(&h2_rx_buf) {
+                                    h2_rx_buf.drain(..used);
+                                    match ftype {
+                                        0x00 if sid == 1 => {
+                                            unacked_win_bytes = unacked_win_bytes.saturating_add(payload.len() as u32);
+                                            capsule_rx_buf.extend_from_slice(&payload);
+                                            while let Some((ctype, ip_pkt, c_used)) =
+                                                decode_datagram_capsule(&capsule_rx_buf)
+                                            {
+                                                if ctype == 0 && validate_incoming_ip(ip_pkt) {
+                                                    let dst_ptr = (wt.allocate_send_packet)(
+                                                        session,
+                                                        ip_pkt.len() as u32,
+                                                    );
+                                                    if !dst_ptr.is_null() {
+                                                        std::ptr::copy_nonoverlapping(
+                                                            ip_pkt.as_ptr(),
+                                                            dst_ptr,
+                                                            ip_pkt.len(),
+                                                        );
+                                                        (wt.send_packet)(session, dst_ptr);
+                                                    }
+                                                }
+                                                capsule_rx_buf.drain(..c_used);
+                                            }
                                         }
+                                        0x06 if (flags & 0x01) == 0 && payload.len() == 8 => {
+                                            let mut pong = Vec::with_capacity(17);
+                                            push_h2_frame(&mut pong, 0x06, 0x01, 0, &payload);
+                                            if conn.writer().write_all(&pong).is_err() {
+                                                break 'pump;
+                                            }
+                                        }
+                                        0x07 | 0x03 if sid == 0 || sid == 1 => {
+                                            break 'pump;
+                                        }
+                                        _ => {}
                                     }
-                                    capsule_rx_buf.drain(..c_used);
+                                }
+                                if unacked_win_bytes >= 512 * 1024 {
+                                    let inc = unacked_win_bytes.to_be_bytes();
+                                    let mut wu = Vec::with_capacity(26);
+                                    push_h2_frame(&mut wu, 0x08, 0, 0, &inc);
+                                    push_h2_frame(&mut wu, 0x08, 0, 1, &inc);
+                                    if conn.writer().write_all(&wu).is_err() {
+                                        break 'pump;
+                                    }
+                                    unacked_win_bytes = 0;
                                 }
                             }
-                            0x06 if (flags & 0x01) == 0 && payload.len() == 8 => {
-                                let mut pong = Vec::with_capacity(17);
-                                push_h2_frame(&mut pong, 0x06, 0x01, 0, &payload);
-                                let _ = tls.write_all(&pong);
-                            }
-                            0x07 | 0x03 if sid == 0 || sid == 1 => {
-                                break 'pump;
-                            }
-                            _ => {}
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(_) => break 'pump,
                         }
-                    }
-                    if unacked_win_bytes >= 512 * 1024 {
-                        let inc = unacked_win_bytes.to_be_bytes();
-                        let mut wu = Vec::with_capacity(26);
-                        push_h2_frame(&mut wu, 0x08, 0, 0, &inc);
-                        push_h2_frame(&mut wu, 0x08, 0, 1, &inc);
-                        let _ = tls.write_all(&wu);
-                        let _ = tls.flush();
-                        unacked_win_bytes = 0;
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => break 'pump,
             }
+        }
+        if flush_tls_nonblocking(&mut conn, &mut sock).is_err() {
+            break 'pump;
         }
 
         let handles = [stop_ev, wt_ev, sock_ev];
@@ -1029,6 +1133,16 @@ pub fn run_masque_service() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_requires_an_open_http_200_response() {
+        assert!(masque_connect_accepted(0x04, &[0x88]));
+        assert!(masque_connect_accepted(0x04, &[0x08, 3, b'2', b'0', b'0']));
+        assert!(!masque_connect_accepted(0x04, &[0x8e]));
+        assert!(!masque_connect_accepted(0x05, &[0x88]));
+        assert!(!masque_connect_accepted(0x00, &[0x88]));
+        assert!(!masque_connect_accepted(0x0c, &[10, 0x88]));
+    }
 
     #[test]
     fn varint_and_datagram_capsule_roundtrip() {
@@ -1082,5 +1196,19 @@ mod tests {
             .unwrap();
         let spki = extract_x509_spki_der(cert.der()).expect("extract spki");
         assert_eq!(spki, kp.public_key_der());
+    }
+
+    #[test]
+    fn h2_client_preface_omits_early_connect_stream() {
+        let bytes = build_h2_client_preface_frames();
+        assert!(bytes.starts_with(H2_CLIENT_PREFACE));
+        let after = &bytes[H2_CLIENT_PREFACE.len()..];
+        let (ft1, fl1, sid1, pl1, used1) = try_pop_h2_frame(after).expect("settings frame");
+        assert_eq!((ft1, fl1, sid1), (0x04, 0x00, 0));
+        assert_eq!(pl1.len(), 12);
+        let (ft2, fl2, sid2, pl2, used2) = try_pop_h2_frame(&after[used1..]).expect("window update");
+        assert_eq!((ft2, fl2, sid2), (0x08, 0x00, 0));
+        assert_eq!(pl2.len(), 4);
+        assert_eq!(used1 + used2, after.len());
     }
 }

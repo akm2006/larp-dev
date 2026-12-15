@@ -17,14 +17,17 @@ use crate::pool::{
 };
 use crate::scm::{
     create_or_update_demand_service, delete_service_if_exists, get_service_sddl,
-    grant_user_service_control_sddl, query_state, set_service_sddl, stop_service_and_wait,
+    grant_user_service_control_sddl, query_state, set_service_sddl, start_service_and_wait, stop_service_and_wait,
     SvcState,
 };
 use crate::warp_native::{
-    is_native_warp_provisioned, provision_native_warp, rescan_native_warp_endpoint,
+    is_native_warp_provisioned, load_warp_account, provision_native_warp, rescan_native_warp_endpoint,
+    warp_wg_conf_path,
 };
 use crate::wgnt::run_wg_service;
 use std::fs;
+use std::io::Write;
+use std::os::windows::fs::MetadataExt;
 use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -45,12 +48,15 @@ use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
     SERVICE_START, SERVICE_STOP,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, OpenProcessToken};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+use windows::Win32::UI::Shell::{
+    SHChangeNotify, ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS,
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, MessageBoxW, PostMessageW, RegisterWindowMessageW, SendMessageW,
     MB_ICONINFORMATION, MB_OK, SW_HIDE, SW_SHOWNORMAL, WM_COPYDATA,
@@ -1101,6 +1107,44 @@ pub fn launch_elevated_self(hwnd: HWND, args: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) struct SetupProcess(HANDLE);
+
+impl SetupProcess {
+    pub(crate) fn exit_code(&self) -> Result<Option<u32>, String> {
+        let mut status = 0;
+        unsafe { GetExitCodeProcess(self.0, &mut status) }.map_err(|error| error.to_string())?;
+        Ok((status != 259).then_some(status))
+    }
+}
+
+impl Drop for SetupProcess {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub(crate) fn launch_tracked_setup(hwnd: HWND, args: &str) -> Result<SetupProcess, String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let file = to_wide(&exe.to_string_lossy());
+    let verb = to_wide("runas");
+    let parameters = to_wide(args);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|error| error.to_string())?;
+    if info.hProcess.is_invalid() {
+        return Err("Windows did not return a setup process handle".to_string());
+    }
+    Ok(SetupProcess(info.hProcess))
+}
+
 fn run_hidden(program: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
@@ -1126,6 +1170,10 @@ fn run_hidden(program: &Path, args: &[&str]) -> Result<String, String> {
 fn ensure_locked_programdata_dir() -> Result<PathBuf, String> {
     let dir = PathBuf::from(PROGRAMDATA_DIR);
     fs::create_dir_all(&dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
+    let meta = fs::symlink_metadata(&dir).map_err(|e| format!("Could not inspect {}: {e}", dir.display()))?;
+    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+        return Err("LARP service data must be a real local directory".to_string());
+    }
     // Localized-safe SIDs: *S-1-5-18 (SYSTEM), *S-1-5-32-544 (Administrators)
     let _ = run_hidden(
         Path::new("icacls.exe"),
@@ -1140,17 +1188,30 @@ fn ensure_locked_programdata_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn sync_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
-    if src == dst {
-        return Ok(());
+pub(crate) fn replace_protected_file(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    if fs::symlink_metadata(dst).is_ok_and(|meta| meta.file_attributes() & 0x400 != 0) {
+        return Err(format!("Refusing to replace a reparse point at {}", dst.display()));
     }
-    let tmp = dst.with_extension("sync.tmp");
-    fs::copy(src, &tmp).map_err(|e| format!("Failed staging {}: {e}", dst.display()))?;
-    if fs::rename(&tmp, dst).is_err() {
-        fs::copy(src, dst).map_err(|e| format!("Failed updating {}: {e}", dst.display()))?;
-        let _ = fs::remove_file(&tmp);
+    let tmp = dst.with_extension(format!("{}.staged", std::process::id()));
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&tmp)
+        .map_err(|error| format!("Could not stage {}: {error}", dst.display()))?;
+    let write = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write.and_then(|()| fs::rename(&tmp, dst)) {
+        let _ = fs::remove_file(tmp);
+        return Err(format!("Could not replace {}: {error}", dst.display()));
     }
     Ok(())
+}
+
+fn sync_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
+    if src == dst { return Ok(()); }
+    let bytes = fs::read(src).map_err(|error| format!("Could not read {}: {error}", src.display()))?;
+    if fs::symlink_metadata(dst).is_ok_and(|meta| meta.file_attributes() & 0x400 != 0) {
+        return Err(format!("Refusing to update a reparse point at {}", dst.display()));
+    }
+    if fs::read(dst).is_ok_and(|current| current == bytes) { return Ok(()); }
+    replace_protected_file(dst, &bytes)
 }
 
 /// Copies the running exe + embedded driver DLLs into ACL-locked `C:\ProgramData\LARP` so LOCALSYSTEM services never load user-writable binaries.
@@ -1460,37 +1521,63 @@ pub fn run_import(
     Ok(())
 }
 
-pub fn run_remove(id: &str, pool_path: &Path) -> Result<(), String> {
-    let mut pool = load_vpn_pool_from(pool_path);
-    let Some(idx) = pool.iter().position(|s| s.id == id) else {
-        return Err(format!("Tunnel id '{id}' not found in pool"));
-    };
-    let srv = pool.remove(idx);
-    if let Some((_, tunnel_name)) = srv.service_name.split_once('$') {
-        let _ = stop_service_and_wait(&srv.service_name, Duration::from_secs(8));
-        match srv.engine {
-            TunnelEngine::OpenVpn => {
-                let _ = delete_service_if_exists(&srv.service_name);
-                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn")));
-                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.auth")));
-                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn.log")));
-            }
-            TunnelEngine::NativeWg => {
-                let _ = stop_service_and_wait(&format!("{}_sec", srv.service_name), Duration::from_secs(8));
-                let _ = delete_service_if_exists(&srv.service_name);
-                let _ = delete_service_if_exists(&format!("{}_sec", srv.service_name));
-                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.conf")));
-            }
-            TunnelEngine::WireGuard | TunnelEngine::AmneziaWg => {
-                if let Ok(exe) = exe_for(srv.engine) {
-                    let _ = run_hidden(&exe, &["/uninstalltunnelservice", tunnel_name]);
+fn managed_tunnel_name(server: &VpnServer) -> Result<String, String> {
+    let tunnel = format!("larp_{}", server.id);
+    if !is_valid_tunnel_name(&tunnel) || server.service_name != service_name_for(server.engine, &tunnel) {
+        return Err("The pool entry does not name a managed LARP tunnel".to_string());
+    }
+    Ok(tunnel)
+}
+
+fn remove_managed_tunnel(server: &VpnServer, tunnel: &str) -> Result<(), String> {
+    match server.engine {
+        TunnelEngine::OpenVpn => delete_service_if_exists(&server.service_name),
+        TunnelEngine::NativeWg => {
+            delete_service_if_exists(&format!("{}_sec", server.service_name))?;
+            delete_service_if_exists(&server.service_name)
+        }
+        TunnelEngine::WireGuard | TunnelEngine::AmneziaWg => {
+            if query_state(&server.service_name) != SvcState::Missing {
+                stop_service_and_wait(&server.service_name, Duration::from_secs(8))?;
+                if let Ok(exe) = exe_for(server.engine) {
+                    run_hidden(&exe, &["/uninstalltunnelservice", tunnel])?;
+                } else {
+                    delete_service_if_exists(&server.service_name)?;
                 }
-                let _ = fs::remove_file(PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.conf")));
             }
+            Ok(())
         }
     }
-    write_killswitch_state_from_pool(&pool);
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Failed removing {}: {error}", path.display())),
+    }
+}
+
+pub fn run_remove(id: &str, pool_path: &Path) -> Result<(), String> {
+    let mut pool = load_vpn_pool_from(pool_path);
+    let Some(idx) = pool.iter().position(|server| server.id == id) else {
+        return Err(format!("Tunnel id '{id}' not found in pool"));
+    };
+    let server = &pool[idx];
+    let tunnel = managed_tunnel_name(server)?;
+    remove_managed_tunnel(server, &tunnel)?;
+    let config_dir = Path::new(PROGRAMDATA_DIR);
+    let files: &[&str] = if server.engine == TunnelEngine::OpenVpn {
+        &["ovpn", "auth", "ovpn.log"]
+    } else {
+        &["conf"]
+    };
+    for extension in files {
+        remove_file_if_present(&config_dir.join(format!("{tunnel}.{extension}")))?;
+    }
+    pool.remove(idx);
     save_vpn_pool_to(pool_path, &pool)?;
+    write_killswitch_state_from_pool(&pool);
     notify_running_tray_reload();
     append_setup_log(&format!("Removed tunnel {id}"));
     Ok(())
@@ -1748,19 +1835,55 @@ pub fn run_disable_warp() -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_provision_warp(user_sid: &str, license_key: Option<&str>) -> Result<(), String> {
+fn with_native_warp_stopped(operation: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let mut restart = Vec::new();
+    let mut result = Ok(());
+    for service in [SVC_NATIVE_WARP_SEC, SVC_NATIVE_WARP, SVC_MASQUE_WARP] {
+        let state = query_state(service);
+        if matches!(state, SvcState::Running | SvcState::Pending) {
+            restart.push(service);
+            if let Err(error) = stop_service_and_wait(service, Duration::from_secs(8)) {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    if result.is_ok() { result = operation(); }
+    for service in restart {
+        if let Err(error) = start_service_and_wait(service, Duration::from_secs(8)) {
+            let message = format!("Could not restore {service}: {error}");
+            result = Err(match result {
+                Ok(()) => message,
+                Err(prior) => format!("{prior}. {message}"),
+            });
+        }
+    }
+    notify_running_tray_reload();
+    result
+}
+
+pub fn run_provision_warp(user_sid: &str, license_key: Option<&str>, renew: bool) -> Result<(), String> {
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
     }
-    let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(8));
-    let _ = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8));
-    let _ = stop_service_and_wait(SVC_MASQUE_WARP, Duration::from_secs(8));
+    with_native_warp_stopped(|| provision_warp_services(user_sid, license_key, renew))
+}
+
+fn provision_warp_services(user_sid: &str, license_key: Option<&str>, renew: bool) -> Result<(), String> {
     let pd_dir = ensure_locked_programdata_dir()?;
     let svc_host = sync_locked_service_host_binary(&pd_dir)?;
     if !Path::new(PROGRAMDATA_WG_DLL).is_file() {
         return Err("wireguard.dll missing — cannot provision native WireGuardNT WARP".to_string());
     }
-    let _acc = provision_native_warp(license_key)?;
+    let account = if !renew && license_key.is_none() && warp_wg_conf_path().is_file() {
+        load_warp_account().filter(|account| !account.wg_device_id.is_empty())
+    } else {
+        None
+    };
+    let account = match account {
+        Some(account) => account,
+        None => provision_native_warp(license_key)?,
+    };
 
     let wg_cmd = format!("\"{}\" --wg-service larp_warp", svc_host.display());
     let wg_sec_cmd = format!("\"{}\" --wg-service-sec larp_warp", svc_host.display());
@@ -1776,7 +1899,7 @@ pub fn run_provision_warp(user_sid: &str, license_key: Option<&str>) -> Result<(
         &wg_sec_cmd,
         user_sid,
     )?;
-    if Path::new(PROGRAMDATA_WINTUN_DLL).is_file() {
+    if Path::new(PROGRAMDATA_WINTUN_DLL).is_file() && !account.masque_device_id.is_empty() {
         let mq_cmd = format!("\"{}\" --masque-service", svc_host.display());
         create_or_update_demand_service(
             SVC_MASQUE_WARP,
@@ -1786,12 +1909,106 @@ pub fn run_provision_warp(user_sid: &str, license_key: Option<&str>) -> Result<(
         )?;
     }
     append_setup_log(&format!("Provisioned Native WARP + MASQUE :443 for {user_sid}"));
-    notify_running_tray_reload();
     Ok(())
 }
 
 pub fn run_rescan_warp() -> Result<(), String> {
-    let _ = rescan_native_warp_endpoint()?;
+    with_native_warp_stopped(|| {
+        let pd_dir = ensure_locked_programdata_dir()?;
+        sync_locked_service_host_binary(&pd_dir)?;
+        rescan_native_warp_endpoint()?;
+        Ok(())
+    })
+}
+
+/// Upgrades profiles whose sanitized WireGuard configs are still stored in
+/// the protected directory. The existing services remain available until
+/// the new pair has been installed and the pool update is durable.
+fn upgrade_native_pool(user_sid: &str, pool_path: &Path) -> Result<(), String> {
+    if !is_valid_user_sid(user_sid) {
+        return Err("Invalid user SID".to_string());
+    }
+    let dir = ensure_locked_programdata_dir()?;
+    let host = sync_locked_service_host_binary(&dir)?;
+    if !Path::new(PROGRAMDATA_WG_DLL).is_file() {
+        return Err("Bundled WireGuardNT driver is missing".to_string());
+    }
+    let mut pool = load_vpn_pool_from(pool_path);
+    let mut upgraded = Vec::new();
+    let mut created = Vec::new();
+    let mut restorable_sddls: Vec<(String, String)> = Vec::new();
+    let result = (|| {
+        for entry in pool.iter_mut().filter(|entry| entry.engine == TunnelEngine::WireGuard) {
+            let name = format!("larp_{}", entry.id);
+            if !is_valid_tunnel_name(&name)
+                || entry.service_name != service_name_for(TunnelEngine::WireGuard, &name)
+                || !matches!(query_state(&entry.service_name), SvcState::Missing | SvcState::Stopped)
+            {
+                continue;
+            }
+            let config = dir.join(format!("{name}.conf"));
+            let Ok(meta) = fs::symlink_metadata(&config) else { continue };
+            if !meta.is_file() || meta.len() > 65536 || meta.file_attributes() & 0x400 != 0 { continue; }
+            let Ok(config) = fs::read_to_string(&config) else { continue };
+            let Ok(parsed) = sanitize_wireguard_conf(&config, &entry.id, false) else { continue };
+            if parsed.engine != TunnelEngine::WireGuard || crate::wgnt::parse_wg_conf(&config).is_err() { continue; }
+            let primary = service_name_for(TunnelEngine::NativeWg, &name);
+            for (service, command) in [
+                (primary.clone(), "--wg-service"),
+                (format!("{primary}_sec"), "--wg-service-sec"),
+            ] {
+                let bin_cmd = format!("\"{}\" {command} {name}", host.display());
+                let state = query_state(&service);
+                if state == SvcState::Missing {
+                    created.push(service.clone());
+                    create_or_update_demand_service(
+                        &service,
+                        &format!("LARP WireGuardNT ({})", entry.label),
+                        &bin_cmd,
+                        user_sid,
+                    )?;
+                } else if crate::scm::service_matches_expected(&service, &bin_cmd)
+                    && can_control_service_without_admin(&service)
+                {
+                    // Reuse verified existing LARP native service without mutating it.
+                } else {
+                    if let Ok(prev_sddl) = get_service_sddl(&service) {
+                        restorable_sddls.push((service.clone(), prev_sddl));
+                    }
+                    create_or_update_demand_service(
+                        &service,
+                        &format!("LARP WireGuardNT ({})", entry.label),
+                        &bin_cmd,
+                        user_sid,
+                    )?;
+                }
+            }
+            upgraded.push(entry.service_name.clone());
+            entry.service_name = primary;
+            entry.engine = TunnelEngine::NativeWg;
+        }
+        if upgraded.is_empty() {
+            return Err("No eligible stopped WireGuard profiles could be upgraded. Re-import their original .conf files.".to_string());
+        }
+        save_vpn_pool_to(pool_path, &pool)
+    })();
+    if let Err(error) = result {
+        for (service, prev_sddl) in restorable_sddls.iter().rev() {
+            let _ = set_service_sddl(service, prev_sddl);
+        }
+        for service in created.iter().rev() {
+            if let Err(cleanup_error) = delete_service_if_exists(service) {
+                append_setup_log(&format!("Could not roll back {service}: {cleanup_error}"));
+            }
+        }
+        return Err(error);
+    }
+    for service in upgraded {
+        if let Err(error) = delete_service_if_exists(&service) {
+            append_setup_log(&format!("Native upgrade completed; could not remove old service {service}: {error}"));
+        }
+    }
+    write_killswitch_state_from_pool(&pool);
     notify_running_tray_reload();
     Ok(())
 }
@@ -1825,43 +2042,34 @@ pub fn run_disable_killswitch() -> Result<(), String> {
 }
 
 pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
+    let data = Path::new(PROGRAMDATA_DIR);
+    if fs::symlink_metadata(data).is_ok_and(|meta| !meta.is_dir() || meta.file_attributes() & 0x400 != 0) {
+        return Err("LARP service data is not a real local directory".to_string());
+    }
+
     let pool = load_vpn_pool_from(pool_path);
-    for srv in &pool {
-        if let Some((_, tunnel_name)) = srv.service_name.split_once('$') {
-            if tunnel_name.starts_with("larp_") {
-                let _ = stop_service_and_wait(&srv.service_name, Duration::from_secs(8));
-                match srv.engine {
-                    TunnelEngine::OpenVpn => {
-                        let _ = delete_service_if_exists(&srv.service_name);
-                    }
-                    TunnelEngine::NativeWg => {
-                        let _ = stop_service_and_wait(&format!("{}_sec", srv.service_name), Duration::from_secs(8));
-                        let _ = delete_service_if_exists(&srv.service_name);
-                        let _ = delete_service_if_exists(&format!("{}_sec", srv.service_name));
-                    }
-                    TunnelEngine::WireGuard | TunnelEngine::AmneziaWg => {
-                        if let Ok(exe) = exe_for(srv.engine) {
-                            let _ = run_hidden(&exe, &["/uninstalltunnelservice", tunnel_name]);
-                        }
-                    }
-                }
-            }
+    let tunnels: Vec<_> = pool.iter().map(managed_tunnel_name).collect::<Result<_, _>>()?;
+    for (server, tunnel) in pool.iter().zip(tunnels) {
+        remove_managed_tunnel(server, &tunnel)?;
+    }
+    for service in [SVC_NATIVE_WARP_SEC, SVC_NATIVE_WARP, SVC_MASQUE_WARP, SVC_KILLSWITCH] {
+        delete_service_if_exists(service)?;
+    }
+    restore_system_pac().map_err(|error| format!("Could not restore Windows proxy: {error}"))?;
+    if data.join(WARP_SDDL_BACKUP).exists() {
+        if query_state(SVC_CF_WARP) != SvcState::Missing {
+            stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(8))?;
         }
+        run_disable_warp()?;
     }
-    let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6));
-    let _ = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(6));
-    let _ = stop_service_and_wait(SVC_MASQUE_WARP, Duration::from_secs(6));
-    let _ = delete_service_if_exists(SVC_NATIVE_WARP);
-    let _ = delete_service_if_exists(SVC_NATIVE_WARP_SEC);
-    let _ = delete_service_if_exists(SVC_MASQUE_WARP);
-    let _ = delete_service_if_exists(SVC_KILLSWITCH);
-    restore_system_pac();
-    if PathBuf::from(PROGRAMDATA_DIR).join(WARP_SDDL_BACKUP).exists() {
-        let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(8));
-        let _ = run_disable_warp();
+    match fs::remove_dir_all(data) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(format!("Could not remove LARP service data: {error}")),
     }
-    let _ = fs::remove_dir_all(PROGRAMDATA_DIR);
-    let _ = set_autostart(false);
+    if crate::config::is_autostart_enabled() && !set_autostart(false) {
+        return Err("Could not disable LARP autostart".to_string());
+    }
     Ok(())
 }
 
@@ -2147,8 +2355,10 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut enable_warp = false;
     let mut install_warp = false;
     let mut provision_warp = false;
+    let mut renew_warp = false;
     let mut warp_license: Option<String> = None;
     let mut rescan_warp = false;
+    let mut upgrade_native = false;
     let mut disable_warp = false;
     let mut enable_killswitch = false;
     let mut disable_killswitch = false;
@@ -2279,6 +2489,10 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             "--mtu-1280" => force_mtu = true,
             "--enable-warp" => enable_warp = true,
             "--provision-warp" => provision_warp = true,
+            "--renew-native-warp" => {
+                provision_warp = true;
+                renew_warp = true;
+            }
             "--warp-license" => {
                 if let Some(v) = args.get(i + 1) {
                     warp_license = Some(v.clone());
@@ -2287,6 +2501,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
                 }
             }
             "--rescan-warp" => rescan_warp = true,
+            "--upgrade-native-pool" => upgrade_native = true,
             "--install-warp" => install_warp = true,
             "--disable-warp" => disable_warp = true,
             "--enable-killswitch" => enable_killswitch = true,
@@ -2404,7 +2619,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
         };
         let mut combined = Ok(());
         if provision_warp {
-            combined = run_provision_warp(sid, warp_license.as_deref());
+            combined = run_provision_warp(sid, warp_license.as_deref(), renew_warp);
         } else if install_warp {
             combined = run_install_warp(sid);
         } else if enable_warp {
@@ -2423,6 +2638,11 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             combined = run_enable_killswitch(sid, &resolved_pool);
         }
         combined
+    } else if upgrade_native {
+        match resolved_sid.as_deref() {
+            Some(sid) => upgrade_native_pool(sid, &resolved_pool),
+            None => Err("User SID unavailable for profile upgrade".to_string()),
+        }
     } else if rescan_warp {
         run_rescan_warp()
     } else if let Some(ref id) = remove_id {
@@ -2452,6 +2672,19 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_requires_the_managed_service_name_for_the_profile() {
+        let mut pool = crate::pool::parse_vpn_pool(
+            "sample|LarpWgTunnel$larp_sample|Sample|US|192.0.2.20|native_wg|51820:udp",
+        );
+        let profile = pool.first_mut().unwrap();
+        assert_eq!(managed_tunnel_name(profile).as_deref(), Ok("larp_sample"));
+        profile.service_name = "WireGuardTunnel$larp_sample".to_owned();
+        assert!(managed_tunnel_name(profile).is_err());
+        profile.id = "..\\unrelated".to_owned();
+        assert!(managed_tunnel_name(profile).is_err());
+    }
 
     #[test]
     fn validates_user_sids_strictly() {
