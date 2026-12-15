@@ -89,6 +89,22 @@ pub fn query_state(service_name: &str) -> SvcState {
 }
 
 pub fn start_service_and_wait(service_name: &str, timeout: Duration) -> Result<(), String> {
+    start_service_with_optional_arg(service_name, None, timeout)
+}
+
+pub fn start_service_with_arg_and_wait(
+    service_name: &str,
+    arg: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    start_service_with_optional_arg(service_name, Some(arg), timeout)
+}
+
+fn start_service_with_optional_arg(
+    service_name: &str,
+    arg: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
     unsafe {
         let scm = ScHandle(
             OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
@@ -106,7 +122,13 @@ pub fn start_service_and_wait(service_name: &str, timeout: Duration) -> Result<(
             return Ok(());
         }
 
-        if let Err(e) = StartServiceW(svc.0, None) {
+        let wide_arg = arg.map(to_wide);
+        let arg_vec = wide_arg.as_ref().map(|w| [PCWSTR(w.as_ptr())]);
+        let start_res = match arg_vec.as_ref() {
+            Some(v) => StartServiceW(svc.0, Some(v)),
+            None => StartServiceW(svc.0, None),
+        };
+        if let Err(e) = start_res {
             if e.code().0 as u32 != 0x80070420 {
                 return Err(format_win32_err("StartService", service_name, &e));
             }

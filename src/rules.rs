@@ -1,6 +1,6 @@
 use crate::config::app_data_dir;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +184,64 @@ pub const BUILTIN_PACKS: &[RulePack] = &[
 pub struct DomainRule {
     pub pattern: String,
     pub plane: AdaptivePlane,
+    pub target_vpn: Option<String>,
+}
+
+impl DomainRule {
+    pub fn plane_label(&self) -> String {
+        if self.plane == AdaptivePlane::Vpn {
+            if let Some(ref target) = self.target_vpn {
+                let disp = if target.len() <= 3 && target.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    target.to_ascii_uppercase()
+                } else {
+                    target.clone()
+                };
+                return format!("VPN ({disp})");
+            }
+        }
+        self.plane.short_label().to_string()
+    }
+}
+
+pub fn normalize_vpn_target(raw: &str) -> Option<String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if !clean.is_empty()
+        && clean.len() <= 32
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+pub fn parse_plane_spec(raw: &str) -> (AdaptivePlane, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some(target) = trimmed
+        .strip_prefix("vpn:")
+        .or_else(|| trimmed.strip_prefix("VPN:"))
+    {
+        return (AdaptivePlane::Vpn, normalize_vpn_target(target));
+    }
+    (AdaptivePlane::from_str(trimmed), None)
+}
+
+pub fn serialize_plane_spec(plane: AdaptivePlane, target_vpn: Option<&str>) -> String {
+    if plane == AdaptivePlane::Vpn {
+        if let Some(t) = target_vpn.and_then(normalize_vpn_target) {
+            return format!("vpn:{t}");
+        }
+    }
+    plane.as_str().to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteDecision {
+    pub plane: AdaptivePlane,
+    pub target_vpn: Option<String>,
+    pub source: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -191,8 +249,10 @@ pub struct AdaptiveConfig {
     pub enabled: bool,
     pub default_plane: AdaptivePlane,
     pub dpi_shield_on_direct: bool,
+    pub local_proxy_port: u16,
     pub enabled_packs: Vec<String>,
     pub custom_rules: Vec<DomainRule>,
+    pub locked_apps: Vec<String>,
 }
 
 impl Default for AdaptiveConfig {
@@ -201,6 +261,7 @@ impl Default for AdaptiveConfig {
             enabled: false,
             default_plane: AdaptivePlane::Warp,
             dpi_shield_on_direct: false,
+            local_proxy_port: 0,
             enabled_packs: vec![
                 "local_lan".to_string(),
                 "india_banking".to_string(),
@@ -209,6 +270,7 @@ impl Default for AdaptiveConfig {
                 "gaming".to_string(),
             ],
             custom_rules: Vec::new(),
+            locked_apps: Vec::new(),
         }
     }
 }
@@ -217,10 +279,66 @@ pub fn adaptive_rules_path() -> PathBuf {
     app_data_dir().join("adaptive_rules.ini")
 }
 
+fn parse_cidr_v4(s: &str) -> Option<(Ipv4Addr, u8)> {
+    let (ip_s, pref_s) = s.split_once('/')?;
+    let ip: Ipv4Addr = ip_s.parse().ok()?;
+    let pref: u8 = pref_s.parse().ok()?;
+    (pref <= 32).then_some((ip, pref))
+}
+
+fn parse_cidr_v6(s: &str) -> Option<(Ipv6Addr, u8)> {
+    let (ip_s, pref_s) = s.split_once('/')?;
+    let ip: Ipv6Addr = ip_s.trim_matches(['[', ']']).parse().ok()?;
+    let pref: u8 = pref_s.parse().ok()?;
+    (pref <= 128).then_some((ip, pref))
+}
+
+fn ipv4_in_cidr(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (u32::from(ip) & mask) == (u32::from(net) & mask)
+}
+
+fn ipv6_in_cidr(ip: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    (u128::from(ip) & mask) == (u128::from(net) & mask)
+}
+
+fn ipv4_mask_string(prefix: u8) -> Ipv4Addr {
+    let mask = if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    Ipv4Addr::from(mask)
+}
+
 pub fn normalize_domain_pattern(raw: &str) -> Option<String> {
     let mut s = raw.trim().to_ascii_lowercase();
     if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
         s = rest.to_string();
+    }
+    if let Some((net, pref)) = parse_cidr_v4(&s) {
+        return Some(format!("{net}/{pref}"));
+    }
+    if let Some((net, pref)) = parse_cidr_v6(&s) {
+        return Some(format!("{net}/{pref}"));
+    }
+    if let Ok(ip) = s.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Some(ip.to_string());
     }
     if let Some((host, _)) = s.split_once('/') {
         s = host.to_string();
@@ -341,6 +459,65 @@ impl AdaptiveConfig {
         }
     }
 
+    pub fn referenced_vpn_targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for r in &self.custom_rules {
+            if r.plane == AdaptivePlane::Vpn {
+                if let Some(ref t) = r.target_vpn {
+                    if !out.contains(t) {
+                        out.push(t.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn import_plain_rulelist(&mut self, text: &str, fallback_plane: AdaptivePlane) -> usize {
+        let mut added = 0usize;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+                continue;
+            }
+            if self.custom_rules.len() >= 2000 {
+                break;
+            }
+            let (pat_raw, (plane, target_vpn)) = if let Some((left, right)) = t.split_once('|') {
+                (left, parse_plane_spec(right))
+            } else {
+                (t, (fallback_plane, None))
+            };
+            let Some(pattern) = normalize_domain_pattern(pat_raw) else {
+                continue;
+            };
+            if let Some(existing) = self.custom_rules.iter_mut().find(|r| r.pattern == pattern) {
+                existing.plane = plane;
+                existing.target_vpn = target_vpn;
+            } else {
+                self.custom_rules.push(DomainRule {
+                    pattern,
+                    plane,
+                    target_vpn,
+                });
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn export_plain_rulelist(&self) -> String {
+        let mut out = String::from("# LARP Adaptive Rules Export\n# Format: domain-or-cidr|direct|dpi|warp|vpn|vpn:<region>\n");
+        for r in &self.custom_rules {
+            out.push_str(&format!(
+                "{}|{}\n",
+                r.pattern,
+                serialize_plane_spec(r.plane, r.target_vpn.as_deref())
+            ));
+        }
+        out
+    }
+
     pub fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
         let mut saw_packs = false;
@@ -360,6 +537,13 @@ impl AdaptiveConfig {
                 "dpi_shield_on_direct" => {
                     cfg.dpi_shield_on_direct = val == "1" || val.eq_ignore_ascii_case("true");
                 }
+                "local_proxy_port" => {
+                    if let Ok(port) = val.parse::<u16>() {
+                        if port == 0 || port >= 1024 {
+                            cfg.local_proxy_port = port;
+                        }
+                    }
+                }
                 "enabled_packs" => {
                     saw_packs = true;
                     cfg.enabled_packs = val
@@ -372,11 +556,22 @@ impl AdaptiveConfig {
                 "rule" => {
                     if let Some((pat_raw, plane_raw)) = val.split_once('|') {
                         if let Some(pat) = normalize_domain_pattern(pat_raw) {
+                            let (plane, target_vpn) = parse_plane_spec(plane_raw);
                             cfg.custom_rules.push(DomainRule {
                                 pattern: pat,
-                                plane: AdaptivePlane::from_str(plane_raw),
+                                plane,
+                                target_vpn,
                             });
                         }
+                    }
+                }
+                "lock_app" => {
+                    if !val.is_empty()
+                        && val.len() <= 260
+                        && !val.bytes().any(|b| b.is_ascii_control())
+                        && !cfg.locked_apps.iter().any(|p| p.eq_ignore_ascii_case(val))
+                    {
+                        cfg.locked_apps.push(val.to_string());
                     }
                 }
                 _ => {}
@@ -396,8 +591,18 @@ impl AdaptiveConfig {
             if self.dpi_shield_on_direct { "1" } else { "0" },
             self.enabled_packs.join(",")
         );
+        if self.local_proxy_port >= 1024 {
+            out.push_str(&format!("local_proxy_port={}\n", self.local_proxy_port));
+        }
         for r in &self.custom_rules {
-            out.push_str(&format!("rule={}|{}\n", r.pattern, r.plane.as_str()));
+            out.push_str(&format!(
+                "rule={}|{}\n",
+                r.pattern,
+                serialize_plane_spec(r.plane, r.target_vpn.as_deref())
+            ));
+        }
+        for app in &self.locked_apps {
+            out.push_str(&format!("lock_app={app}\n"));
         }
         out
     }
@@ -453,24 +658,62 @@ fn domain_matches(host: &str, pattern: &str) -> bool {
             && host.as_bytes()[host.len() - pattern.len() - 1] == b'.')
 }
 
-/// Resolves which Adaptive Plane handles `host` (Local/Private -> Custom rules -> Enabled Packs -> Default).
-pub fn resolve_domain_plane(host: &str, cfg: &AdaptiveConfig) -> AdaptivePlane {
-    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if is_local_or_private_host(&clean) {
-        return AdaptivePlane::Direct;
-    }
-
-    // 1. User custom rules win (longest suffix first)
-    let mut best_custom: Option<(usize, AdaptivePlane)> = None;
-    for r in &cfg.custom_rules {
-        if domain_matches(&clean, &r.pattern) {
-            if best_custom.map_or(true, |(len, _)| r.pattern.len() > len) {
-                best_custom = Some((r.pattern.len(), r.plane));
+fn custom_rule_specificity(clean_host: &str, host_ip: Option<IpAddr>, pattern: &str) -> Option<usize> {
+    if let Some(ip) = host_ip {
+        match ip {
+            IpAddr::V4(v4) => {
+                if let Some((net, pref)) = parse_cidr_v4(pattern) {
+                    return ipv4_in_cidr(v4, net, pref).then_some(1000 + pref as usize);
+                }
+                if let Ok(exact) = pattern.parse::<Ipv4Addr>() {
+                    return (exact == v4).then_some(1032);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if let Some((net, pref)) = parse_cidr_v6(pattern) {
+                    return ipv6_in_cidr(v6, net, pref).then_some(1000 + pref as usize);
+                }
+                if let Ok(exact) = pattern.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
+                    return (exact == v6).then_some(1128);
+                }
             }
         }
     }
-    if let Some((_, p)) = best_custom {
-        return p;
+    domain_matches(clean_host, pattern).then_some(pattern.len())
+}
+
+/// Resolves full Adaptive decision (plane, optional pinned VPN region/id, rule source).
+pub fn resolve_route(host: &str, cfg: &AdaptiveConfig) -> RouteDecision {
+    let clean = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_local_or_private_host(&clean) {
+        return RouteDecision {
+            plane: AdaptivePlane::Direct,
+            target_vpn: None,
+            source: "local",
+        };
+    }
+
+    let host_ip = clean.parse::<IpAddr>().ok();
+
+    // 1. User custom rules win (highest CIDR specificity / longest domain suffix first)
+    let mut best_custom: Option<(usize, AdaptivePlane, Option<String>)> = None;
+    for r in &cfg.custom_rules {
+        if let Some(score) = custom_rule_specificity(&clean, host_ip, &r.pattern) {
+            if best_custom.as_ref().map_or(true, |(len, _, _)| score > *len) {
+                best_custom = Some((score, r.plane, r.target_vpn.clone()));
+            }
+        }
+    }
+    if let Some((_, plane, target_vpn)) = best_custom {
+        return RouteDecision {
+            plane,
+            target_vpn,
+            source: "custom",
+        };
     }
 
     // 2. Enabled built-in packs (longest matching suffix)
@@ -487,15 +730,30 @@ pub fn resolve_domain_plane(host: &str, cfg: &AdaptiveConfig) -> AdaptivePlane {
             }
         }
     }
-    if let Some((_, p)) = best_pack {
-        return p;
+    if let Some((_, plane)) = best_pack {
+        return RouteDecision {
+            plane,
+            target_vpn: None,
+            source: "pack",
+        };
     }
 
-    if cfg.default_plane == AdaptivePlane::Direct && cfg.dpi_shield_on_direct {
+    let plane = if cfg.default_plane == AdaptivePlane::Direct && cfg.dpi_shield_on_direct {
         AdaptivePlane::DpiDirect
     } else {
         cfg.default_plane
+    };
+    RouteDecision {
+        plane,
+        target_vpn: None,
+        source: "default",
     }
+}
+
+/// Resolves which Adaptive Plane handles `host` (Local/Private -> Custom rules -> Enabled Packs -> Default).
+#[cfg(test)]
+pub fn resolve_domain_plane(host: &str, cfg: &AdaptiveConfig) -> AdaptivePlane {
+    resolve_route(host, cfg).plane
 }
 
 /// Generates a non-blocking Windows/Chromium/Firefox PAC script routing matched traffic to LARP's splicer and returning `DIRECT` with 0 hops for Direct rules.
@@ -526,7 +784,12 @@ pub fn generate_pac_script(cfg: &AdaptiveConfig, proxy_port: u16) -> String {
         .chain(pack_rules)
     {
         let action = if plane == AdaptivePlane::Direct { "DIRECT" } else { &proxy };
-        js.push_str(&format!("  if (_m(h, '{pattern}')) return '{action}';\n"));
+        if let Some((net, pref)) = parse_cidr_v4(pattern) {
+            let mask = ipv4_mask_string(pref);
+            js.push_str(&format!("  if (isInNet(h, '{net}', '{mask}')) return '{action}';\n"));
+        } else if !pattern.contains('/') && !pattern.contains(':') {
+            js.push_str(&format!("  if (_m(h, '{pattern}')) return '{action}';\n"));
+        }
     }
 
     let default = if cfg.default_plane == AdaptivePlane::Direct && !cfg.dpi_shield_on_direct {
@@ -546,7 +809,7 @@ mod tests {
     fn detects_new_tunnel_assignments_and_allows_existing_rules_to_be_repaired() {
         let current = AdaptiveConfig { enabled: true, default_plane: AdaptivePlane::Vpn, ..Default::default() };
         let mut next = current.clone();
-        next.custom_rules.push(DomainRule { pattern: "example.org".into(), plane: AdaptivePlane::Vpn });
+        next.custom_rules.push(DomainRule { pattern: "example.org".into(), plane: AdaptivePlane::Vpn, target_vpn: None });
         assert!(next.adds_lane_assignments(&current, AdaptivePlane::Vpn));
         next.default_plane = AdaptivePlane::Direct;
         next.custom_rules.clear();
@@ -563,10 +826,12 @@ mod tests {
         cfg.custom_rules.push(DomainRule {
             pattern: "archive.org".into(),
             plane: AdaptivePlane::Vpn,
+            target_vpn: None,
         });
         cfg.custom_rules.push(DomainRule {
             pattern: "api.hdfcbank.com".into(),
             plane: AdaptivePlane::Warp,
+            target_vpn: None,
         });
 
         assert_eq!(resolve_domain_plane("localhost", &cfg), AdaptivePlane::Direct);
@@ -604,6 +869,7 @@ mod tests {
         cfg.custom_rules.push(DomainRule {
             pattern: "openai.com".into(),
             plane: AdaptivePlane::Vpn,
+            target_vpn: None,
         });
         let raw = cfg.serialize();
         let parsed = AdaptiveConfig::parse(&raw);
@@ -615,5 +881,36 @@ mod tests {
         assert_eq!(resolve_domain_plane("2606:4700:4700::1111", &AdaptiveConfig::default()), AdaptivePlane::Warp);
         assert!(pac.contains("hdfcbank.com"));
         assert!(pac.contains("openai.com"));
+    }
+
+    #[test]
+    fn supports_cidr_pinned_vpn_port_locked_apps_and_rulelist_import() {
+        let mut cfg = AdaptiveConfig::default();
+        cfg.enabled = true;
+        cfg.local_proxy_port = 10808;
+        cfg.locked_apps.push(r"C:\Program Files\qBittorrent\qbittorrent.exe".into());
+        let added = cfg.import_plain_rulelist(
+            "# comment\nnicovideo.jp|vpn:jp\n198.51.100.0/24|vpn:sg\n2001:db8::/32|warp\nexample.org\n",
+            AdaptivePlane::Direct,
+        );
+        assert_eq!(added, 4);
+        assert_eq!(cfg.referenced_vpn_targets(), vec!["jp".to_string(), "sg".to_string()]);
+
+        let d1 = resolve_route("www.nicovideo.jp", &cfg);
+        assert_eq!(d1.plane, AdaptivePlane::Vpn);
+        assert_eq!(d1.target_vpn.as_deref(), Some("jp"));
+
+        let d2 = resolve_route("198.51.100.42", &cfg);
+        assert_eq!(d2.plane, AdaptivePlane::Vpn);
+        assert_eq!(d2.target_vpn.as_deref(), Some("sg"));
+
+        let d3 = resolve_route("2001:db8::1", &cfg);
+        assert_eq!(d3.plane, AdaptivePlane::Warp);
+
+        let rt = AdaptiveConfig::parse(&cfg.serialize());
+        assert_eq!(rt, cfg);
+
+        let pac = generate_pac_script(&cfg, 10808);
+        assert!(pac.contains("isInNet(h, '198.51.100.0', '255.255.255.0')"));
     }
 }

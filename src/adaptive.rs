@@ -1,13 +1,16 @@
 use crate::config::{app_data_dir, log_line, to_wide};
-use crate::rules::{resolve_domain_plane, AdaptiveConfig, AdaptivePlane};
-use crate::wgnt::{adapter_binding_by_name, AdapterBinding};
+use crate::rules::{resolve_route, AdaptiveConfig, AdaptivePlane, RouteDecision};
+#[cfg(test)]
+use crate::wgnt::adapter_binding_by_name;
+use crate::wgnt::AdapterBinding;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::windows::io::{AsRawSocket, FromRawSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PSTR};
@@ -435,10 +438,74 @@ pub fn recover_stale_pac_on_startup() {
 // Loopback Multi-Plane HTTP/PAC/CONNECT Splicer
 // ============================================================================
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentRouteEvent {
+    pub host: String,
+    pub plane: AdaptivePlane,
+    pub target_vpn: Option<String>,
+    pub ok: bool,
+    pub proto: &'static str,
+}
+
+struct ActiveTelemetry {
+    port: u16,
+    recent: Mutex<VecDeque<RecentRouteEvent>>,
+}
+
+impl ActiveTelemetry {
+    fn new(port: u16) -> Arc<Self> {
+        Arc::new(Self {
+            port,
+            recent: Mutex::new(VecDeque::with_capacity(32)),
+        })
+    }
+
+    fn record(&self, host: &str, decision: &RouteDecision, ok: bool, proto: &'static str) {
+        let clean = host.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return;
+        }
+        let mut ring = self.recent.lock().unwrap();
+        if let Some(pos) = ring.iter().position(|item| item.host == clean) {
+            ring.remove(pos);
+        }
+        if ring.len() >= 32 {
+            ring.pop_back();
+        }
+        ring.push_front(RecentRouteEvent {
+            host: clean,
+            plane: decision.plane,
+            target_vpn: decision.target_vpn.clone(),
+            ok,
+            proto,
+        });
+    }
+}
+
+static ACTIVE_ADAPTIVE_TELEMETRY: Mutex<Option<Arc<ActiveTelemetry>>> = Mutex::new(None);
+
+pub fn snapshot_recent_adaptive_routes() -> Vec<RecentRouteEvent> {
+    ACTIVE_ADAPTIVE_TELEMETRY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|t| t.recent.lock().unwrap().iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub fn active_adaptive_proxy_port() -> Option<u16> {
+    ACTIVE_ADAPTIVE_TELEMETRY
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|t| t.port)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdaptiveAdapters {
     pub warp_if: Option<AdapterBinding>,
     pub vpn_if: Option<AdapterBinding>,
+    pub pinned_vpns: HashMap<String, AdapterBinding>,
 }
 
 pub struct AdaptiveRouter {
@@ -448,28 +515,46 @@ pub struct AdaptiveRouter {
     adapters: Arc<RwLock<AdaptiveAdapters>>,
     pac_rev: AtomicU64,
     route_epoch: Arc<AtomicU64>,
+    telemetry: Option<Arc<ActiveTelemetry>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl AdaptiveRouter {
+    #[cfg(test)]
     pub fn start(cfg: AdaptiveConfig, warp_adapter_name: Option<String>, vpn_adapter_name: Option<String>) -> std::io::Result<Self> {
         let adapters = AdaptiveAdapters {
             warp_if: warp_adapter_name.as_deref().and_then(adapter_binding_by_name),
             vpn_if: vpn_adapter_name.as_deref().and_then(adapter_binding_by_name),
+            pinned_vpns: HashMap::new(),
         };
-        Self::start_with_adapters(cfg, adapters)
+        Self::start_with_adapters(cfg, adapters, true)
     }
 
-    fn start_with_adapters(cfg: AdaptiveConfig, interfaces: AdaptiveAdapters) -> io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+    pub fn start_with_bindings(cfg: AdaptiveConfig, adapters: AdaptiveAdapters) -> std::io::Result<Self> {
+        Self::start_with_adapters(cfg, adapters, true)
+    }
+
+    fn start_with_adapters(cfg: AdaptiveConfig, interfaces: AdaptiveAdapters, publish_telemetry: bool) -> io::Result<Self> {
+        let listener = if cfg.local_proxy_port >= 1024 {
+            TcpListener::bind(("127.0.0.1", cfg.local_proxy_port))
+                .or_else(|_| TcpListener::bind("127.0.0.1:0"))?
+        } else {
+            TcpListener::bind("127.0.0.1:0")?
+        };
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let rules = Arc::new(RwLock::new(cfg));
         let adapters = Arc::new(RwLock::new(interfaces));
+        let telemetry = publish_telemetry.then(|| {
+            let t = ActiveTelemetry::new(port);
+            *ACTIVE_ADAPTIVE_TELEMETRY.lock().unwrap() = Some(Arc::clone(&t));
+            t
+        });
 
         let stop_c = Arc::clone(&stop);
         let rules_c = Arc::clone(&rules);
         let adapters_c = Arc::clone(&adapters);
+        let telemetry_c = telemetry.clone();
 
         let route_epoch = Arc::new(AtomicU64::new(0));
         let epochs = Arc::clone(&route_epoch);
@@ -490,6 +575,7 @@ impl AdaptiveRouter {
                         let permit = ConnectionPermit(Arc::clone(&sessions));
                         let r = Arc::clone(&rules_c);
                         let a = Arc::clone(&adapters_c);
+                        let t = telemetry_c.clone();
                         let route = ConnectionRoute {
                             stop: Arc::clone(&stop_c),
                             epoch: Arc::clone(&epochs),
@@ -497,7 +583,7 @@ impl AdaptiveRouter {
                         };
                         let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
                             let _permit = permit;
-                            handle_client(client, r, a, route);
+                            handle_client(client, r, a, route, t);
                         });
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -513,6 +599,7 @@ impl AdaptiveRouter {
             adapters,
             pac_rev: AtomicU64::new(1),
             route_epoch,
+            telemetry,
             join: Some(join),
         })
     }
@@ -542,11 +629,7 @@ impl AdaptiveRouter {
         self.adapters.read().unwrap().clone()
     }
 
-    pub fn refresh_adapters(&self, warp_adapter_name: Option<&str>, vpn_adapter_name: Option<&str>) {
-        let next = AdaptiveAdapters {
-            warp_if: warp_adapter_name.and_then(adapter_binding_by_name),
-            vpn_if: vpn_adapter_name.and_then(adapter_binding_by_name),
-        };
+    pub fn refresh_bindings(&self, next: AdaptiveAdapters) {
         let mut adapters = self.adapters.write().unwrap();
         if *adapters != next {
             *adapters = next;
@@ -556,6 +639,12 @@ impl AdaptiveRouter {
 
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(ref own_tel) = self.telemetry {
+            let mut slot = ACTIVE_ADAPTIVE_TELEMETRY.lock().unwrap();
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, own_tel)) {
+                *slot = None;
+            }
+        }
         let _ = TcpStream::connect_timeout(
             &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port),
             Duration::from_millis(150),
@@ -572,11 +661,26 @@ impl AdaptiveRouter {
 pub fn probe_lane(binding: AdapterBinding) -> Option<crate::probe::TraceResult> {
     let router = AdaptiveRouter::start_with_adapters(
         AdaptiveConfig::default(),
-        AdaptiveAdapters { warp_if: Some(binding), vpn_if: None },
+        AdaptiveAdapters { warp_if: Some(binding), vpn_if: None, pinned_vpns: HashMap::new() },
+        false,
     ).ok()?;
     let result = crate::probe::probe_trace_via_proxy(router.port);
     router.stop();
     result
+}
+
+fn select_binding(decision: &RouteDecision, ad: &AdaptiveAdapters) -> Result<Option<AdapterBinding>, ()> {
+    match decision.plane {
+        AdaptivePlane::Direct | AdaptivePlane::DpiDirect => Ok(None),
+        AdaptivePlane::Warp => ad.warp_if.map(Some).ok_or(()),
+        AdaptivePlane::Vpn => {
+            if let Some(ref key) = decision.target_vpn {
+                ad.pinned_vpns.get(key).copied().map(Some).ok_or(())
+            } else {
+                ad.vpn_if.map(Some).ok_or(())
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -659,11 +763,21 @@ fn handle_client(
     rules: Arc<RwLock<AdaptiveConfig>>,
     adapters: Arc<RwLock<AdaptiveAdapters>>,
     route: ConnectionRoute,
+    telemetry: Option<Arc<ActiveTelemetry>>,
 ) {
     let _ = client.set_nodelay(true);
     let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(reader_stream) = client.try_clone() else { return };
     let mut reader = BufReader::new(reader_stream);
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(8)));
+    let Ok(first) = reader.fill_buf() else { return };
+    if first.is_empty() {
+        return;
+    }
+    if first[0] == 0x05 {
+        handle_socks5(client, reader, rules, adapters, route, telemetry);
+        return;
+    }
     let Ok(head) = read_proxy_header(&mut reader) else { return };
     let Ok(head) = std::str::from_utf8(&head) else {
         return proxy_error(&mut client, "400 Bad Request");
@@ -735,21 +849,17 @@ fn handle_client(
         forwarded.push_str("\r\n");
     }
 
-    let plane = resolve_domain_plane(host, &rules.read().unwrap());
-    let binding = {
-        let ad = adapters.read().unwrap();
-        match plane {
-            AdaptivePlane::Warp => ad.warp_if,
-            AdaptivePlane::Vpn => ad.vpn_if,
-            AdaptivePlane::Direct | AdaptivePlane::DpiDirect => None,
-        }
-    };
-    if matches!(plane, AdaptivePlane::Warp | AdaptivePlane::Vpn) && binding.is_none() {
+    let proto = if connect { "CONNECT" } else { "HTTP" };
+    let decision = resolve_route(host, &rules.read().unwrap());
+    let Ok(binding) = select_binding(&decision, &adapters.read().unwrap()) else {
+        if let Some(ref t) = telemetry { t.record(host, &decision, false, proto); }
         return proxy_error(&mut client, "502 Bad Gateway");
-    }
+    };
     let Ok(mut remote) = dial_tcp(host, port, binding) else {
+        if let Some(ref t) = telemetry { t.record(host, &decision, false, proto); }
         return proxy_error(&mut client, "502 Bad Gateway");
     };
+    if let Some(ref t) = telemetry { t.record(host, &decision, true, proto); }
     let _ = remote.set_nodelay(true);
     let _ = remote.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = remote.set_read_timeout(Some(Duration::from_secs(1)));
@@ -772,9 +882,323 @@ fn handle_client(
         reader.take(copy_len),
         remote,
         connect,
-        connect && plane == AdaptivePlane::DpiDirect,
+        connect && decision.plane == AdaptivePlane::DpiDirect,
         route,
     );
+}
+
+fn send_socks5_reply(client: &mut TcpStream, rep: u8, bind_addr: SocketAddr) {
+    let mut out = Vec::with_capacity(22);
+    out.push(0x05);
+    out.push(rep);
+    out.push(0x00);
+    match bind_addr {
+        SocketAddr::V4(v4) => {
+            out.push(0x01);
+            out.extend_from_slice(&v4.ip().octets());
+            out.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            out.push(0x04);
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    let _ = client.write_all(&out);
+}
+
+fn parse_socks5_address(atyp: u8, r: &mut impl Read) -> io::Result<(String, u16)> {
+    let host = match atyp {
+        0x01 => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ipv4Addr::from(b).to_string()
+        }
+        0x03 => {
+            let mut l = [0u8; 1];
+            r.read_exact(&mut l)?;
+            let len = l[0] as usize;
+            if len == 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let mut dom = vec![0u8; len];
+            r.read_exact(&mut dom)?;
+            let s = std::str::from_utf8(&dom).map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
+            if !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            s.to_string()
+        }
+        0x04 => {
+            let mut b = [0u8; 16];
+            r.read_exact(&mut b)?;
+            Ipv6Addr::from(b).to_string()
+        }
+        _ => return Err(ErrorKind::InvalidData.into()),
+    };
+    let mut p = [0u8; 2];
+    r.read_exact(&mut p)?;
+    Ok((host, u16::from_be_bytes(p)))
+}
+
+fn parse_socks5_udp_datagram(pkt: &[u8]) -> Option<(String, u16, &[u8])> {
+    if pkt.len() < 8 || pkt[0] != 0 || pkt[1] != 0 || pkt[2] != 0 {
+        return None;
+    }
+    let atyp = pkt[3];
+    let (host, port, offset) = match atyp {
+        0x01 => {
+            if pkt.len() < 10 { return None; }
+            let ip = Ipv4Addr::new(pkt[4], pkt[5], pkt[6], pkt[7]);
+            let port = u16::from_be_bytes([pkt[8], pkt[9]]);
+            (ip.to_string(), port, 10)
+        }
+        0x03 => {
+            let dlen = *pkt.get(4)? as usize;
+            if dlen == 0 || pkt.len() < 5 + dlen + 2 { return None; }
+            let host = std::str::from_utf8(&pkt[5..5 + dlen]).ok()?.to_string();
+            let port = u16::from_be_bytes([pkt[5 + dlen], pkt[6 + dlen]]);
+            (host, port, 7 + dlen)
+        }
+        0x04 => {
+            if pkt.len() < 22 { return None; }
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&pkt[4..20]);
+            let port = u16::from_be_bytes([pkt[20], pkt[21]]);
+            (Ipv6Addr::from(b).to_string(), port, 22)
+        }
+        _ => return None,
+    };
+    Some((host, port, &pkt[offset..]))
+}
+
+fn encode_socks5_udp_datagram(src: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + payload.len());
+    out.extend_from_slice(&[0x00, 0x00, 0x00]);
+    match src {
+        SocketAddr::V4(v4) => {
+            out.push(0x01);
+            out.extend_from_slice(&v4.ip().octets());
+            out.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        SocketAddr::V6(v6) => {
+            out.push(0x04);
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_be_bytes());
+        }
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn bind_udp_for_lane(binding: Option<AdapterBinding>, is_v6: bool) -> io::Result<UdpSocket> {
+    let Some(b) = binding else {
+        let local: IpAddr = if is_v6 {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        let s = UdpSocket::bind((local, 0))?;
+        s.set_nonblocking(true)?;
+        return Ok(s);
+    };
+    let (idx, local) = if is_v6 {
+        b.v6.map(|(i, ip)| (i, IpAddr::V6(ip)))
+    } else {
+        b.v4.map(|(i, ip)| (i, IpAddr::V4(ip)))
+    }
+    .ok_or_else(|| io::Error::new(ErrorKind::AddrNotAvailable, "Missing tunnel family for UDP"))?;
+    let s = UdpSocket::bind((local, 0))?;
+    pin_socket(SOCKET(s.as_raw_socket() as usize), idx, !is_v6)?;
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+
+fn resolve_udp_target(host: &str, port: u16, binding: Option<AdapterBinding>) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    if let Some(b) = binding {
+        for qtype in [b.v4.map(|_| 1u16), b.v6.map(|_| 28u16)].into_iter().flatten() {
+            if let Some(ips) = resolve_bound_dns(host, b, qtype) {
+                if let Some(ip) = ips.into_iter().next() {
+                    return Some(SocketAddr::new(ip, port));
+                }
+            }
+        }
+        return None;
+    }
+    (host, port).to_socket_addrs().ok()?.next()
+}
+
+fn handle_socks5(
+    mut client: TcpStream,
+    mut reader: BufReader<TcpStream>,
+    rules: Arc<RwLock<AdaptiveConfig>>,
+    adapters: Arc<RwLock<AdaptiveAdapters>>,
+    route: ConnectionRoute,
+    telemetry: Option<Arc<ActiveTelemetry>>,
+) {
+    let mut greet = [0u8; 2];
+    if reader.read_exact(&mut greet).is_err() || greet[0] != 0x05 {
+        return;
+    }
+    let nmethods = greet[1] as usize;
+    let mut methods = vec![0u8; nmethods];
+    if reader.read_exact(&mut methods).is_err() {
+        return;
+    }
+    if !methods.contains(&0x00) {
+        let _ = client.write_all(&[0x05, 0xFF]);
+        return;
+    }
+    if client.write_all(&[0x05, 0x00]).is_err() {
+        return;
+    }
+
+    let mut req = [0u8; 4];
+    if reader.read_exact(&mut req).is_err() || req[0] != 0x05 {
+        return;
+    }
+    let cmd = req[1];
+    let atyp = req[3];
+    let Ok((host, dst_port)) = parse_socks5_address(atyp, &mut reader) else {
+        send_socks5_reply(&mut client, 0x08, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        return;
+    };
+
+    if cmd == 0x03 {
+        handle_socks5_udp_associate(client, rules, adapters, route, telemetry);
+        return;
+    }
+    if cmd != 0x01 || dst_port == 0 {
+        send_socks5_reply(&mut client, 0x07, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        return;
+    }
+
+    let decision = resolve_route(&host, &rules.read().unwrap());
+    let Ok(binding) = select_binding(&decision, &adapters.read().unwrap()) else {
+        if let Some(ref t) = telemetry { t.record(&host, &decision, false, "SOCKS5"); }
+        send_socks5_reply(&mut client, 0x04, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        return;
+    };
+    let Ok(remote) = dial_tcp(&host, dst_port, binding) else {
+        if let Some(ref t) = telemetry { t.record(&host, &decision, false, "SOCKS5"); }
+        send_socks5_reply(&mut client, 0x05, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        return;
+    };
+    if let Some(ref t) = telemetry { t.record(&host, &decision, true, "SOCKS5"); }
+    let _ = remote.set_nodelay(true);
+    let _ = remote.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = remote.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = client.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(1)));
+    if !route.active() {
+        return;
+    }
+
+    send_socks5_reply(&mut client, 0x00, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+    relay(
+        client,
+        reader,
+        remote,
+        true,
+        decision.plane == AdaptivePlane::DpiDirect,
+        route,
+    );
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct UdpLaneKey {
+    plane_id: u8,
+    target: Option<String>,
+    is_v6: bool,
+}
+
+fn handle_socks5_udp_associate(
+    mut ctrl: TcpStream,
+    rules: Arc<RwLock<AdaptiveConfig>>,
+    adapters: Arc<RwLock<AdaptiveAdapters>>,
+    route: ConnectionRoute,
+    telemetry: Option<Arc<ActiveTelemetry>>,
+) {
+    let Ok(udp_local) = UdpSocket::bind("127.0.0.1:0") else {
+        send_socks5_reply(&mut ctrl, 0x01, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        return;
+    };
+    let Ok(bind_addr) = udp_local.local_addr() else {
+        send_socks5_reply(&mut ctrl, 0x01, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        return;
+    };
+    let _ = udp_local.set_read_timeout(Some(Duration::from_millis(25)));
+    let _ = ctrl.set_nonblocking(true);
+    send_socks5_reply(&mut ctrl, 0x00, bind_addr);
+
+    let mut client_udp_addr: Option<SocketAddr> = None;
+    let mut lane_sockets: HashMap<UdpLaneKey, UdpSocket> = HashMap::new();
+    let mut buf = vec![0u8; 65_535];
+    let mut ctrl_buf = [0u8; 16];
+    let mut last_io = Instant::now();
+    const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+    while route.active() && last_io.elapsed() < UDP_IDLE_TIMEOUT {
+        match ctrl.read(&mut ctrl_buf) {
+            Ok(0) => break,
+            Ok(_) => last_io = Instant::now(),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+
+        match udp_local.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if !src.ip().is_loopback() {
+                    continue;
+                }
+                client_udp_addr.get_or_insert(src);
+                last_io = Instant::now();
+                if let Some((host, port, payload)) = parse_socks5_udp_datagram(&buf[..n]) {
+                    let decision = resolve_route(&host, &rules.read().unwrap());
+                    let binding = match select_binding(&decision, &adapters.read().unwrap()) {
+                        Ok(b) => b,
+                        Err(()) => {
+                            if let Some(ref t) = telemetry { t.record(&host, &decision, false, "UDP"); }
+                            continue;
+                        }
+                    };
+                    if let Some(target_addr) = resolve_udp_target(&host, port, binding) {
+                        let key = UdpLaneKey {
+                            plane_id: decision.plane as u8,
+                            target: decision.target_vpn.clone(),
+                            is_v6: target_addr.is_ipv6(),
+                        };
+                        if !lane_sockets.contains_key(&key) {
+                            if let Ok(sock) = bind_udp_for_lane(binding, key.is_v6) {
+                                lane_sockets.insert(key.clone(), sock);
+                            }
+                        }
+                        if let Some(up) = lane_sockets.get(&key) {
+                            let sent = up.send_to(payload, target_addr).is_ok();
+                            if let Some(ref t) = telemetry { t.record(&host, &decision, sent, "UDP"); }
+                        }
+                    } else if let Some(ref t) = telemetry {
+                        t.record(&host, &decision, false, "UDP");
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
+            Err(_) => break,
+        }
+
+        if let Some(cli_addr) = client_udp_addr {
+            for up in lane_sockets.values() {
+                while let Ok((n, remote_src)) = up.recv_from(&mut buf) {
+                    last_io = Instant::now();
+                    let framed = encode_socks5_udp_datagram(remote_src, &buf[..n]);
+                    let _ = udp_local.send_to(&framed, cli_addr);
+                }
+            }
+        }
+    }
 }
 
 fn relay(
@@ -986,7 +1410,9 @@ mod tests {
             AdaptiveAdapters {
                 warp_if: Some(AdapterBinding { v4: Some((1, Ipv4Addr::LOCALHOST)), v6: None }),
                 vpn_if: None,
+                pinned_vpns: HashMap::new(),
             },
+            false,
         ).unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", router.port)).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -1033,4 +1459,86 @@ mod tests {
         assert_ne!(direct.ip, tunnel.ip, "Direct and WARP must have different egress");
     }
 
+    #[test]
+    fn socks5_connect_udp_associate_pinned_fail_closed() {
+        let tcp_echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_echo.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = tcp_echo.accept() {
+                let mut b = [0u8; 5];
+                if s.read_exact(&mut b).is_ok() {
+                    let _ = s.write_all(&b);
+                }
+            }
+        });
+
+        let udp_echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = udp_echo.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            if let Ok((n, src)) = udp_echo.recv_from(&mut b) {
+                let _ = udp_echo.send_to(&b[..n], src);
+            }
+        });
+
+        let mut cfg = AdaptiveConfig::default();
+        cfg.import_plain_rulelist("missing.jp.test|vpn:jp\n", AdaptivePlane::Direct);
+        let router = AdaptiveRouter::start_with_adapters(
+            cfg,
+            AdaptiveAdapters {
+                warp_if: Some(AdapterBinding { v4: Some((1, Ipv4Addr::LOCALHOST)), v6: None }),
+                vpn_if: Some(AdapterBinding { v4: Some((1, Ipv4Addr::LOCALHOST)), v6: None }),
+                pinned_vpns: HashMap::new(),
+            },
+            false,
+        )
+        .unwrap();
+
+        let mut fail_c = TcpStream::connect(("127.0.0.1", router.port)).unwrap();
+        fail_c
+            .write_all(b"CONNECT missing.jp.test:443 HTTP/1.1\r\nHost: missing.jp.test\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        fail_c.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 502"));
+
+        let mut s5 = TcpStream::connect(("127.0.0.1", router.port)).unwrap();
+        s5.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s5.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut ack = [0u8; 2];
+        s5.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&tcp_port.to_be_bytes());
+        s5.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        s5.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[..2], [0x05, 0x00]);
+        s5.write_all(b"socks").unwrap();
+        let mut back = [0u8; 5];
+        s5.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"socks");
+
+        let mut s5u = TcpStream::connect(("127.0.0.1", router.port)).unwrap();
+        s5u.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s5u.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        s5u.read_exact(&mut ack).unwrap();
+        s5u.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).unwrap();
+        s5u.read_exact(&mut rep).unwrap();
+        assert_eq!(rep[..4], [0x05, 0x00, 0x00, 0x01]);
+        let assoc_port = u16::from_be_bytes([rep[8], rep[9]]);
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cli_udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let dgram = encode_socks5_udp_datagram(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port),
+            b"ping-udp",
+        );
+        cli_udp.send_to(&dgram, ("127.0.0.1", assoc_port)).unwrap();
+        let mut rbuf = [0u8; 64];
+        let (rn, _) = cli_udp.recv_from(&mut rbuf).unwrap();
+        let (_, _, pl) = parse_socks5_udp_datagram(&rbuf[..rn]).expect("valid udp reply");
+        assert_eq!(pl, b"ping-udp");
+
+        router.stop();
+    }
 }

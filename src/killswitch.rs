@@ -8,13 +8,16 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmSubLayerAdd0, FWPM_CONDITION_FLAGS, FWPM_CONDITION_INTERFACE_TYPE, FWPM_CONDITION_IP_PROTOCOL,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0,
+    FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0, FWPM_CONDITION_ALE_APP_ID,
+    FWPM_CONDITION_FLAGS, FWPM_CONDITION_INTERFACE_TYPE, FWPM_CONDITION_IP_PROTOCOL,
     FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
     FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_NONE, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_EMPTY,
-    FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16, FWP_UINT32, FWP_UINT8,
-    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT16,
+    FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
+    FWP_V6_ADDR_MASK,
 };
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 use windows::Win32::System::Services::{
@@ -40,10 +43,23 @@ pub fn killswitch_state_path() -> PathBuf {
     PathBuf::from(PROGRAMDATA_DIR).join(KS_STATE_FILE)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KillSwitchRules {
     pub allow_warp: bool,
+    pub global_block: bool,
     pub endpoints: Vec<IpAddr>,
+    pub locked_apps: Vec<String>,
+}
+
+impl Default for KillSwitchRules {
+    fn default() -> Self {
+        Self {
+            allow_warp: false,
+            global_block: true,
+            endpoints: Vec::new(),
+            locked_apps: Vec::new(),
+        }
+    }
 }
 
 pub fn serialize_killswitch_state(rules: &KillSwitchRules) -> String {
@@ -52,8 +68,18 @@ pub fn serialize_killswitch_state(rules: &KillSwitchRules) -> String {
         "allow_warp={}\n",
         if rules.allow_warp { 1 } else { 0 }
     ));
+    out.push_str(&format!(
+        "global_block={}\n",
+        if rules.global_block { 1 } else { 0 }
+    ));
     for ip in &rules.endpoints {
         out.push_str(&format!("endpoint={ip}\n"));
+    }
+    for app in &rules.locked_apps {
+        let trimmed = app.trim();
+        if !trimmed.is_empty() && !trimmed.contains(['\r', '\n', '\0']) {
+            out.push_str(&format!("lock_app={trimmed}\n"));
+        }
     }
     out
 }
@@ -68,11 +94,24 @@ pub fn parse_killswitch_state(raw: &str) -> KillSwitchRules {
         if let Some((k, v)) = t.split_once('=') {
             match k.trim() {
                 "allow_warp" => rules.allow_warp = v.trim() == "1",
+                "global_block" => rules.global_block = v.trim() != "0",
                 "endpoint" => {
                     if let Ok(ip) = IpAddr::from_str(v.trim()) {
                         if !rules.endpoints.contains(&ip) {
                             rules.endpoints.push(ip);
                         }
+                    }
+                }
+                "lock_app" => {
+                    let app = v.trim();
+                    if !app.is_empty()
+                        && !app.contains(['\r', '\n', '\0'])
+                        && !rules
+                            .locked_apps
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(app))
+                    {
+                        rules.locked_apps.push(app.to_string());
                     }
                 }
                 _ => {}
@@ -138,11 +177,12 @@ unsafe extern "system" fn ks_ctrl_handler(
     }
 }
 
-unsafe fn add_filter(
+unsafe fn add_filter_weighted(
     engine: HANDLE,
     layer: GUID,
     name: &str,
     permit: bool,
+    weight: u8,
     conds: &mut [FWPM_FILTER_CONDITION0],
 ) -> u32 {
     let mut w_name = to_wide(name);
@@ -162,13 +202,62 @@ unsafe fn add_filter(
         },
         ..Default::default()
     };
-    filter.weight.r#type = FWP_EMPTY;
+    filter.weight.r#type = FWP_UINT8;
+    filter.weight.Anonymous.uint8 = weight;
     filter.action.r#type = if permit {
         FWP_ACTION_PERMIT
     } else {
         FWP_ACTION_BLOCK
     };
     FwpmFilterAdd0(engine, &filter, None, None)
+}
+
+unsafe fn add_filter(
+    engine: HANDLE,
+    layer: GUID,
+    name: &str,
+    permit: bool,
+    conds: &mut [FWPM_FILTER_CONDITION0],
+) -> u32 {
+    let weight = if permit { 10 } else { 1 };
+    add_filter_weighted(engine, layer, name, permit, weight, conds)
+}
+
+unsafe fn add_app_lock_filters(engine: HANDLE, app_path: &str, idx: usize) {
+    let w_app = to_wide(app_path);
+    let mut app_blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+    let rc = FwpmGetAppIdFromFileName0(PCWSTR(w_app.as_ptr()), &mut app_blob);
+    if rc != 0 || app_blob.is_null() {
+        append_ks_log(&format!(
+            "Skipping lock_app '{app_path}': FwpmGetAppIdFromFileName0 rc=0x{rc:08x}"
+        ));
+        return;
+    }
+    for (layer, tag) in [
+        (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4"),
+        (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "V6"),
+    ] {
+        let mut cond = FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_ALE_APP_ID,
+            matchType: FWP_MATCH_EQUAL,
+            ..Default::default()
+        };
+        cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+        cond.conditionValue.Anonymous.byteBlob = app_blob;
+        let frc = add_filter_weighted(
+            engine,
+            layer,
+            &format!("LARP App Leak Lock {idx} {tag}"),
+            false,
+            5,
+            &mut [cond],
+        );
+        if frc != 0 {
+            append_ks_log(&format!("add_app_lock_filters({app_path}, {tag}) rc=0x{frc:08x}"));
+        }
+    }
+    let mut mem = app_blob as *mut core::ffi::c_void;
+    FwpmFreeMemory0(&mut mem);
 }
 
 fn ipv4_mask_from_prefix(prefix: u8) -> u32 {
@@ -345,32 +434,38 @@ unsafe fn install_dynamic_killswitch_filters(engine: HANDLE, rules: &KillSwitchR
         }
     }
 
-    // Block all other outbound internet connections on physical adapters
-    let rc4 = add_filter(
-        engine,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        "LARP KillSwitch Block Non-Tunnel V4",
-        false,
-        &mut [],
-    );
-    let rc6 = add_filter(
-        engine,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-        "LARP KillSwitch Block Non-Tunnel V6",
-        false,
-        &mut [],
-    );
-    if rc4 != 0 || rc6 != 0 {
-        append_ks_log(&format!("Block filter error v4=0x{rc4:08x} v6=0x{rc6:08x}"));
-        return false;
+    for (idx, app_path) in rules.locked_apps.iter().enumerate() {
+        add_app_lock_filters(engine, app_path, idx);
+    }
+
+    if rules.global_block {
+        // Block all other outbound internet connections on physical adapters
+        let rc4 = add_filter(
+            engine,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            "LARP KillSwitch Block Non-Tunnel V4",
+            false,
+            &mut [],
+        );
+        let rc6 = add_filter(
+            engine,
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            "LARP KillSwitch Block Non-Tunnel V6",
+            false,
+            &mut [],
+        );
+        if rc4 != 0 || rc6 != 0 {
+            append_ks_log(&format!("Block filter error v4=0x{rc4:08x} v6=0x{rc6:08x}"));
+            return false;
+        }
     }
 
     true
 }
 
 unsafe extern "system" fn ks_service_main(
-    _argc: u32,
-    _argv: *mut PWSTR,
+    argc: u32,
+    argv: *mut PWSTR,
 ) {
     let w_svc = to_wide(SVC_KILLSWITCH);
     let Ok(h_stat) =
@@ -381,9 +476,21 @@ unsafe extern "system" fn ks_service_main(
     KS_STATUS_HANDLE.store(h_stat.0 as isize, Ordering::SeqCst);
     set_ks_status(SERVICE_START_PENDING, 4000, 0);
 
-    let rules = fs::read_to_string(killswitch_state_path())
+    let mut rules = fs::read_to_string(killswitch_state_path())
         .map(|s| parse_killswitch_state(&s))
         .unwrap_or_default();
+    if argc >= 2 && !argv.is_null() {
+        for idx in 1..argc as isize {
+            let ptr = *argv.offset(idx);
+            if !ptr.is_null() {
+                if let Ok(arg) = ptr.to_string() {
+                    if arg.eq_ignore_ascii_case("per-app-only") {
+                        rules.global_block = false;
+                    }
+                }
+            }
+        }
+    }
 
     let mut w_sess_name = to_wide("LARP Dynamic KillSwitch Session");
     let session = FWPM_SESSION0 {
@@ -424,9 +531,11 @@ unsafe extern "system" fn ks_service_main(
 
     set_ks_status(SERVICE_RUNNING, 0, 0);
     append_ks_log(&format!(
-        "Dynamic WFP killswitch engaged (allow_warp={}, endpoints={})",
+        "Dynamic WFP killswitch engaged (global_block={}, allow_warp={}, endpoints={}, locked_apps={})",
+        rules.global_block,
         rules.allow_warp,
-        rules.endpoints.len()
+        rules.endpoints.len(),
+        rules.locked_apps.len()
     ));
 
     if !KS_STOP_REQ.load(Ordering::SeqCst) {
@@ -468,14 +577,29 @@ mod tests {
     fn roundtrips_and_validates_killswitch_state() {
         let rules = KillSwitchRules {
             allow_warp: true,
+            global_block: true,
             endpoints: vec![
                 IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
                 IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
             ],
+            locked_apps: vec![r"C:\Program Files\Example\app.exe".to_string()],
         };
         let raw = serialize_killswitch_state(&rules);
-        let parsed = parse_killswitch_state(&format!("{raw}endpoint=not_an_ip\nendpoint=198.51.100.10\n"));
+        let parsed = parse_killswitch_state(&format!(
+            "{raw}endpoint=not_an_ip\nendpoint=198.51.100.10\nlock_app=c:\\program files\\example\\app.exe\n"
+        ));
         assert_eq!(parsed, rules);
+
+        let per_app_only = KillSwitchRules {
+            allow_warp: false,
+            global_block: false,
+            endpoints: Vec::new(),
+            locked_apps: vec![r"C:\Tools\client.exe".to_string()],
+        };
+        assert_eq!(
+            parse_killswitch_state(&serialize_killswitch_state(&per_app_only)),
+            per_app_only
+        );
     }
 
     #[test]

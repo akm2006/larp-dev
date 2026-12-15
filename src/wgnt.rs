@@ -753,7 +753,41 @@ pub struct AdapterBinding {
     pub v6: Option<(u32, Ipv6Addr)>,
 }
 
-pub fn adapter_binding_by_name(friendly_name: &str) -> Option<AdapterBinding> {
+fn extract_adapter_binding(cur: &IP_ADAPTER_ADDRESSES_LH) -> Option<AdapterBinding> {
+    let if_v4 = unsafe { cur.Anonymous1.Anonymous.IfIndex };
+    let if_v6 = cur.Ipv6IfIndex;
+    let mut binding = AdapterBinding::default();
+    let mut address = cur.FirstUnicastAddress;
+    while let Some(entry) = unsafe { address.as_ref() } {
+        let socket = entry.Address.lpSockaddr;
+        if entry.DadState == IpDadStatePreferred && !socket.is_null() {
+            let len = entry.Address.iSockaddrLength as usize;
+            unsafe {
+                match (*socket).sa_family {
+                    AF_INET if if_v4 != 0 && len >= size_of::<SOCKADDR_IN>() => {
+                        let addr = (*socket.cast::<SOCKADDR_IN>()).sin_addr;
+                        let ip = Ipv4Addr::from(addr.S_un.S_addr.to_ne_bytes());
+                        if !ip.is_unspecified() && !ip.is_link_local() {
+                            binding.v4 = Some((if_v4, ip));
+                        }
+                    }
+                    AF_INET6 if if_v6 != 0 && len >= size_of::<SOCKADDR_IN6>() => {
+                        let addr = (*socket.cast::<SOCKADDR_IN6>()).sin6_addr;
+                        let ip = Ipv6Addr::from(addr.u.Byte);
+                        if !ip.is_unspecified() && !ip.is_unicast_link_local() {
+                            binding.v6 = Some((if_v6, ip));
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        address = entry.Next;
+    }
+    (binding.v4.is_some() || binding.v6.is_some()).then_some(binding)
+}
+
+fn find_adapter_binding(matcher: impl Fn(&IP_ADAPTER_ADDRESSES_LH) -> bool) -> Option<AdapterBinding> {
     unsafe {
         let mut size: u32 = 16384;
         let mut buf = vec![0u64; (size as usize).div_ceil(8)];
@@ -783,44 +817,47 @@ pub fn adapter_binding_by_name(friendly_name: &str) -> Option<AdapterBinding> {
         let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !ptr.is_null() {
             let cur = &*ptr;
-            if !cur.FriendlyName.0.is_null() {
-                let name = cur.FriendlyName.to_string().unwrap_or_default();
-                if name.eq_ignore_ascii_case(friendly_name) {
-                    let if_v4 = cur.Anonymous1.Anonymous.IfIndex;
-                    let if_v6 = cur.Ipv6IfIndex;
-                    let mut binding = AdapterBinding::default();
-                    let mut address = cur.FirstUnicastAddress;
-                    while let Some(entry) = address.as_ref() {
-                        let socket = entry.Address.lpSockaddr;
-                        if entry.DadState == IpDadStatePreferred && !socket.is_null() {
-                            let len = entry.Address.iSockaddrLength as usize;
-                            match (*socket).sa_family {
-                                AF_INET if if_v4 != 0 && len >= size_of::<SOCKADDR_IN>() => {
-                                    let addr = (*socket.cast::<SOCKADDR_IN>()).sin_addr;
-                                    let ip = Ipv4Addr::from(addr.S_un.S_addr.to_ne_bytes());
-                                    if !ip.is_unspecified() && !ip.is_link_local() {
-                                        binding.v4 = Some((if_v4, ip));
-                                    }
-                                }
-                                AF_INET6 if if_v6 != 0 && len >= size_of::<SOCKADDR_IN6>() => {
-                                    let addr = (*socket.cast::<SOCKADDR_IN6>()).sin6_addr;
-                                    let ip = Ipv6Addr::from(addr.u.Byte);
-                                    if !ip.is_unspecified() && !ip.is_unicast_link_local() {
-                                        binding.v6 = Some((if_v6, ip));
-                                    }
-                                }
-                                _ => (),
-                            }
-                        }
-                        address = entry.Next;
-                    }
-                    return (binding.v4.is_some() || binding.v6.is_some()).then_some(binding);
+            if matcher(cur) {
+                if let Some(binding) = extract_adapter_binding(cur) {
+                    return Some(binding);
                 }
             }
             ptr = cur.Next;
         }
         None
     }
+}
+
+pub fn adapter_binding_by_name(friendly_name: &str) -> Option<AdapterBinding> {
+    find_adapter_binding(|cur| unsafe {
+        !cur.FriendlyName.0.is_null()
+            && cur
+                .FriendlyName
+                .to_string()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case(friendly_name)
+    })
+}
+
+pub fn adapter_binding_by_description_prefix(prefix: &str) -> Option<AdapterBinding> {
+    let needle = prefix.to_ascii_lowercase();
+    find_adapter_binding(|cur| unsafe {
+        if cur.OperStatus.0 != 1 {
+            return false;
+        }
+        let desc = if cur.Description.0.is_null() {
+            String::new()
+        } else {
+            cur.Description.to_string().unwrap_or_default()
+        };
+        let friendly = if cur.FriendlyName.0.is_null() {
+            String::new()
+        } else {
+            cur.FriendlyName.to_string().unwrap_or_default()
+        };
+        desc.to_ascii_lowercase().contains(&needle)
+            || friendly.to_ascii_lowercase().contains(&needle)
+    })
 }
 
 // ============================================================================

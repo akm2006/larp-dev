@@ -23,6 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static OVPN_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static OVPN_STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
+static OVPN_SECONDARY: AtomicBool = AtomicBool::new(false);
 static OVPN_TUNNEL_NAME: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static OVPN_STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
@@ -93,7 +94,12 @@ unsafe extern "system" fn ovpn_service_main(
     _argv: *mut windows::core::PWSTR,
 ) {
     let tunnel_name = OVPN_TUNNEL_NAME.lock().unwrap().clone();
-    let svc_name = format!("LarpOvpnTunnel${tunnel_name}");
+    let secondary = OVPN_SECONDARY.load(Ordering::SeqCst);
+    let svc_name = if secondary {
+        format!("LarpOvpnTunnel${tunnel_name}_sec")
+    } else {
+        format!("LarpOvpnTunnel${tunnel_name}")
+    };
     let w_svc = to_wide(&svc_name);
     let Ok(h_stat) =
         RegisterServiceCtrlHandlerExW(PCWSTR(w_svc.as_ptr()), Some(ovpn_ctrl_handler), None)
@@ -116,7 +122,11 @@ unsafe extern "system" fn ovpn_service_main(
         return;
     }
 
-    let event_name = format!("Global\\LarpOvpnExit_{tunnel_name}");
+    let event_name = if secondary {
+        format!("Global\\LarpOvpnExit_{tunnel_name}_sec")
+    } else {
+        format!("Global\\LarpOvpnExit_{tunnel_name}")
+    };
     let w_event = to_wide(&event_name);
     let exit_ev = match CreateEventW(None, true, false, PCWSTR(w_event.as_ptr())) {
         Ok(h) => h,
@@ -137,23 +147,48 @@ unsafe extern "system" fn ovpn_service_main(
     };
     OVPN_STOP_EVENT.store(stop_ev.0 as isize, Ordering::SeqCst);
 
-    let ovpn_log = PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn.log"));
+    let ovpn_log = PathBuf::from(PROGRAMDATA_DIR).join(if secondary {
+        format!("{tunnel_name}_sec.ovpn.log")
+    } else {
+        format!("{tunnel_name}.ovpn.log")
+    });
     append_svc_log(&format!(
-        "Spawning headless {} for {tunnel_name}",
+        "Spawning headless {} for {tunnel_name} (secondary={secondary})",
         ovpn_exe.display()
     ));
     let mut cmd = Command::new(&ovpn_exe);
     cmd.args([
         "--config",
         &conf_path.to_string_lossy(),
-        "--block-outside-dns",
         "--log",
         &ovpn_log.to_string_lossy(),
         "--service",
         &event_name,
         "1",
-    ])
-    .creation_flags(CREATE_NO_WINDOW)
+    ]);
+    if secondary {
+        cmd.args([
+            "--pull-filter",
+            "ignore",
+            "redirect-gateway",
+            "--pull-filter",
+            "ignore",
+            "route-ipv6",
+            "--pull-filter",
+            "ignore",
+            "dhcp-option",
+            "--route-metric",
+            "9999",
+            "--route",
+            "0.0.0.0",
+            "0.0.0.0",
+            "vpn_gateway",
+            "9999",
+        ]);
+    } else {
+        cmd.arg("--block-outside-dns");
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null());
@@ -203,17 +238,22 @@ unsafe extern "system" fn ovpn_service_main(
 }
 
 /// Hosts an OpenVPN tunnel process under Windows SCM from ACL-locked ProgramData.
-pub fn run_ovpn_service(tunnel_name: &str) -> i32 {
+pub fn run_ovpn_service(tunnel_name: &str, secondary: bool) -> i32 {
     if !is_valid_tunnel_name(tunnel_name) {
         append_svc_log(&format!("Rejected invalid tunnel name: {tunnel_name}"));
         return 1;
     }
     *OVPN_TUNNEL_NAME.lock().unwrap() = tunnel_name.to_string();
+    OVPN_SECONDARY.store(secondary, Ordering::SeqCst);
     OVPN_STOP_REQ.store(false, Ordering::SeqCst);
     OVPN_STOP_EVENT.store(0, Ordering::SeqCst);
 
     unsafe {
-        let svc_name = format!("LarpOvpnTunnel${tunnel_name}");
+        let svc_name = if secondary {
+            format!("LarpOvpnTunnel${tunnel_name}_sec")
+        } else {
+            format!("LarpOvpnTunnel${tunnel_name}")
+        };
         let mut svc_buf = to_wide(&svc_name);
         let table = [
             SERVICE_TABLE_ENTRYW {

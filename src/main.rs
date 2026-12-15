@@ -35,10 +35,10 @@ use probe::{
     check_captive_portal, check_ipv6_leak, check_vpn_trace_ok, flush_windows_dns_cache,
     probe_ipify, probe_ipify_v6, probe_trace, PortalStatus,
 };
-use rules::{AdaptiveConfig, AdaptivePlane};
+use rules::{AdaptiveConfig, AdaptivePlane, BUILTIN_PACKS};
 use scm::{
     query_state, register_network_watcher, spawn_service_watcher, start_service_and_wait,
-    stop_service_and_wait, SvcState, SVC_STATE_DELETED,
+    start_service_with_arg_and_wait, stop_service_and_wait, SvcState, SVC_STATE_DELETED,
 };
 use setup::{
     current_user_sid, has_flag, launch_elevated_self, pick_conf_files, quote_win_arg,
@@ -54,9 +54,9 @@ use wizard::{
     WizardStep,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{PCSTR, PCWSTR};
@@ -212,6 +212,7 @@ struct AppContext {
     native_warp_watcher_spawned: Arc<AtomicBool>,
     masque_warp_watcher_spawned: Arc<AtomicBool>,
     adaptive_router: Mutex<Option<adaptive::AdaptiveRouter>>,
+    ks_mode: AtomicU8,
     shutdown: Arc<AtomicBool>,
     tray_added: AtomicBool,
     tray_retries: AtomicU32,
@@ -321,7 +322,7 @@ fn rebuild_icons(ctx: &AppContext, dpi_override: u32) {
     }
 }
 
-fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
+pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
     unsafe {
         if OpenClipboard(hwnd).is_err() {
             return;
@@ -548,7 +549,7 @@ fn detect_live_mode(pool: &[VpnServer]) -> (Mode, Option<String>) {
         .is_some_and(|c| c.adaptive_router.lock().unwrap().is_some())
         || query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running
         || pool.iter().any(|s| {
-            s.engine == TunnelEngine::NativeWg
+            matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
                 && query_state(&format!("{}_sec", s.service_name)) == SvcState::Running
         });
     if adaptive_live {
@@ -658,7 +659,7 @@ fn ensure_watchers_for_pool(ctx: &AppContext, pool: &[VpnServer]) {
         pool.iter().flat_map(|server| {
             [
                 Some(server.service_name.clone()),
-                (server.engine == TunnelEngine::NativeWg)
+                matches!(server.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
                     .then(|| format!("{}_sec", server.service_name)),
             ]
             .into_iter()
@@ -697,7 +698,7 @@ fn enforce_startup_cleanliness(startup_target: Mode, pool: &[VpnServer]) -> (Mod
         let _ = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8));
     }
     for s in pool {
-        if s.engine == TunnelEngine::NativeWg {
+        if matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn) {
             let sec = format!("{}_sec", s.service_name);
             if query_state(&sec) == SvcState::Running {
                 let _ = stop_service_and_wait(&sec, Duration::from_secs(8));
@@ -740,23 +741,60 @@ fn enforce_startup_cleanliness(startup_target: Mode, pool: &[VpnServer]) -> (Mod
     detect_live_mode(pool)
 }
 
-fn sync_killswitch(ctx: &AppContext, enable: bool) {
-    let cfg_ks = ctx.state.lock().unwrap().config.kill_switch;
+const KS_OFF: u8 = 0;
+const KS_PER_APP_ONLY: u8 = 1;
+const KS_GLOBAL: u8 = 2;
+
+fn sync_killswitch(ctx: &AppContext, allow_global: bool) {
     let st = query_state(SVC_KILLSWITCH);
     if st == SvcState::Missing {
+        ctx.ks_mode.store(KS_OFF, Ordering::SeqCst);
         return;
     }
-    if enable && cfg_ks {
-        if st != SvcState::Running {
-            if let Err(e) = start_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6)) {
-                log_line(&format!("Warning: failed starting KillSwitch: {e}"));
+    let cfg_ks = ctx.state.lock().unwrap().config.kill_switch;
+    let has_locked_apps = !AdaptiveConfig::load().locked_apps.is_empty();
+    let desired = if allow_global && cfg_ks {
+        KS_GLOBAL
+    } else if has_locked_apps {
+        KS_PER_APP_ONLY
+    } else {
+        KS_OFF
+    };
+    if desired == KS_OFF {
+        if st != SvcState::Stopped {
+            if let Err(e) = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6)) {
+                log_line(&format!("Warning: failed stopping KillSwitch: {e}"));
             }
         }
-    } else if !enable && st != SvcState::Stopped {
+        ctx.ks_mode.store(KS_OFF, Ordering::SeqCst);
+        return;
+    }
+    let current = ctx.ks_mode.load(Ordering::SeqCst);
+    if st == SvcState::Running && current == desired {
+        return;
+    }
+    if st != SvcState::Stopped {
+        let _ = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6));
+    }
+    let res = if desired == KS_GLOBAL {
+        start_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6))
+    } else {
+        start_service_with_arg_and_wait(SVC_KILLSWITCH, "per-app-only", Duration::from_secs(6))
+    };
+    match res {
+        Ok(()) => ctx.ks_mode.store(desired, Ordering::SeqCst),
+        Err(e) => log_line(&format!("Warning: failed starting KillSwitch (mode={desired}): {e}")),
+    }
+}
+
+fn stop_killswitch_on_exit(ctx: &AppContext) {
+    let st = query_state(SVC_KILLSWITCH);
+    if st != SvcState::Missing && st != SvcState::Stopped {
         if let Err(e) = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6)) {
-            log_line(&format!("Warning: failed stopping KillSwitch: {e}"));
+            log_line(&format!("Warning: failed stopping KillSwitch on exit: {e}"));
         }
     }
+    ctx.ks_mode.store(KS_OFF, Ordering::SeqCst);
 }
 
 fn stop_adaptive_router_and_pac(ctx: &AppContext) {
@@ -791,7 +829,7 @@ fn stop_all_tunnels(keep_service: Option<&str>, pool: &[VpnServer]) -> Result<()
                 stop_service_and_wait(&s.service_name, Duration::from_secs(10))?;
             }
         }
-        if s.engine == TunnelEngine::NativeWg {
+        if matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn) {
             let sec = format!("{}_sec", s.service_name);
             if keep_service != Some(sec.as_str()) {
                 let st = query_state(&sec);
@@ -911,51 +949,111 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
 
     let pool_snapshot = ctx.state.lock().unwrap().vpn_pool.clone();
     if expected == Mode::Adaptive {
+        sync_killswitch(ctx, false);
         refresh_adaptive_adapters(ctx);
         let routing = ctx.adaptive_router.lock().unwrap().as_ref()
             .map(|router| (router.owns_system_pac(), router.interfaces()));
         let cfg = AdaptiveConfig::load();
         let needs_warp = cfg.needs_lane(AdaptivePlane::Warp);
-        let needs_vpn = cfg.needs_lane(AdaptivePlane::Vpn);
+        let needs_default_vpn = adaptive_needs_default_vpn(&cfg);
+        let pinned_targets = cfg.referenced_vpn_targets();
         let vpn_selection = ctx.state.lock().unwrap().config.vpn_selection.clone();
-        let vpn_service = needs_vpn.then(|| selected_adaptive_vpn(&pool_snapshot, &vpn_selection))
-            .flatten().map(|entry| format!("{}_sec", entry.service_name));
+        let vpn_service = needs_default_vpn
+            .then(|| selected_adaptive_vpn(&pool_snapshot, &vpn_selection))
+            .flatten()
+            .map(|entry| format!("{}_sec", entry.service_name));
+        let pinned_servers: Vec<(String, Option<&VpnServer>)> = pinned_targets
+            .iter()
+            .map(|target| {
+                (
+                    target.clone(),
+                    resolve_pinned_adaptive_vpn(&pool_snapshot, target),
+                )
+            })
+            .collect();
+        let any_pinned_running = pinned_servers.iter().any(|(_, srv)| {
+            srv.is_some_and(|s| query_state(&format!("{}_sec", s.service_name)) == SvcState::Running)
+        });
         let retryable = routing.as_ref().is_some_and(|(owns_pac, lanes)| {
             *owns_pac
                 && (!needs_warp || lanes.warp_if.is_some() || query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running)
-                && (!needs_vpn || lanes.vpn_if.is_some()
+                && (!needs_default_vpn
+                    || lanes.vpn_if.is_some()
                     || vpn_service.as_deref().is_some_and(|svc| query_state(svc) == SvcState::Running))
-                && (needs_warp || needs_vpn)
+                && (pinned_targets.iter().all(|t| lanes.pinned_vpns.contains_key(t)) || any_pinned_running)
+                && (needs_warp || needs_default_vpn || !pinned_targets.is_empty())
         });
         let status = match routing {
             None => Err("Adaptive router stopped"),
             Some((false, _)) => Err("Windows proxy inactive"),
             Some((true, lanes)) => {
-                let direct_ip = if needs_vpn {
+                let direct_ip = if needs_default_vpn || !pinned_targets.is_empty() {
                     ctx.state.lock().unwrap().last_direct_ip.clone()
                 } else {
                     None
                 };
                 let warp = if needs_warp { lanes.warp_if.and_then(adaptive::probe_lane) } else { None };
-                let vpn = if needs_vpn && !is_cancelled(ctx, my_gen) {
+                let vpn = if needs_default_vpn && !is_cancelled(ctx, my_gen) {
                     lanes.vpn_if.and_then(adaptive::probe_lane)
                 } else {
                     None
                 };
+                let missing_pinned_profile = pinned_servers.iter().any(|(_, srv)| srv.is_none());
+                let missing_pinned_binding = pinned_targets.iter().any(|t| !lanes.pinned_vpns.contains_key(t));
+                let mut probed_pinned: HashMap<u32, bool> = HashMap::new();
+                let mut pinned_probe_failed = false;
+                if !missing_pinned_binding {
+                    for t in &pinned_targets {
+                        if is_cancelled(ctx, my_gen) {
+                            break;
+                        }
+                        if let Some(binding) = lanes.pinned_vpns.get(t).copied() {
+                            if Some(binding) == lanes.vpn_if && vpn.is_some() {
+                                continue;
+                            }
+                            let key = binding
+                                .v4
+                                .map(|(idx, _)| idx)
+                                .or_else(|| binding.v6.map(|(idx, _)| idx))
+                                .unwrap_or(0);
+                            let ok = if let Some(&cached) = probed_pinned.get(&key) {
+                                cached
+                            } else {
+                                let res = adaptive::probe_lane(binding).is_some_and(|trace| {
+                                    check_vpn_trace_ok(direct_ip.as_deref(), &trace.ip, &trace.warp)
+                                        .is_ok()
+                                });
+                                probed_pinned.insert(key, res);
+                                res
+                            };
+                            if !ok {
+                                pinned_probe_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if needs_warp && lanes.warp_if.is_none() {
                     Err("WARP lane offline")
-                } else if needs_vpn && lanes.vpn_if.is_none() {
+                } else if needs_default_vpn && lanes.vpn_if.is_none() {
                     Err(if vpn_service.is_some() {
                         "VPN lane offline"
                     } else {
                         "VPN lane needs a native profile"
                     })
+                } else if missing_pinned_profile {
+                    Err("Pinned region needs matching VPN profile")
+                } else if missing_pinned_binding {
+                    Err("Pinned VPN lane offline")
                 } else if needs_warp && !warp.as_ref().is_some_and(|t| matches!(t.warp.as_str(), "on" | "plus")) {
                     Err("WARP lane could not be verified")
-                } else if needs_vpn && !vpn.as_ref().is_some_and(|t| check_vpn_trace_ok(direct_ip.as_deref(), &t.ip, &t.warp).is_ok()) {
+                } else if needs_default_vpn && !vpn.as_ref().is_some_and(|t| check_vpn_trace_ok(direct_ip.as_deref(), &t.ip, &t.warp).is_ok()) {
                     Err("VPN lane could not be verified")
+                } else if pinned_probe_failed {
+                    Err("Pinned VPN lane could not be verified")
                 } else {
-                    Ok(match (needs_warp, needs_vpn) {
+                    let has_any_vpn = needs_default_vpn || !pinned_targets.is_empty();
+                    Ok(match (needs_warp, has_any_vpn) {
                         (true, true) => "WARP, VPN + Direct",
                         (true, false) => "WARP + Direct",
                         (false, true) => "VPN + Direct",
@@ -1143,6 +1241,10 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
 
     if is_cancelled(ctx, my_gen) {
         return;
+    }
+
+    if expected == Mode::Normal {
+        sync_killswitch(ctx, false);
     }
 
     let now_hm = local_hhmm();
@@ -1630,12 +1732,58 @@ fn execute_vpn_smart_switch(ctx: &AppContext, rotate_next: bool, my_gen: u64) {
     notify_ui(ctx);
 }
 
+pub(crate) fn adaptive_needs_default_vpn(cfg: &AdaptiveConfig) -> bool {
+    cfg.enabled
+        && (cfg.default_plane == AdaptivePlane::Vpn
+            || cfg.enabled_packs.iter().any(|id| {
+                BUILTIN_PACKS
+                    .iter()
+                    .any(|pack| pack.id == id && pack.plane == AdaptivePlane::Vpn)
+            })
+            || cfg
+                .custom_rules
+                .iter()
+                .any(|rule| rule.plane == AdaptivePlane::Vpn && rule.target_vpn.is_none()))
+}
+
 pub(crate) fn selected_adaptive_vpn<'a>(pool: &'a [VpnServer], selection: &str) -> Option<&'a VpnServer> {
     pool.iter().find(|entry| {
         (selection == "auto" || entry.id == selection)
-            && entry.engine == TunnelEngine::NativeWg
+            && matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
             && query_state(&format!("{}_sec", entry.service_name)) != SvcState::Missing
     })
+}
+
+pub(crate) fn resolve_pinned_adaptive_vpn<'a>(
+    pool: &'a [VpnServer],
+    target: &str,
+) -> Option<&'a VpnServer> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let eligible = |entry: &&VpnServer| {
+        matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
+            && query_state(&format!("{}_sec", entry.service_name)) != SvcState::Missing
+    };
+    pool.iter()
+        .filter(eligible)
+        .find(|entry| entry.id.eq_ignore_ascii_case(needle))
+        .or_else(|| {
+            pool.iter()
+                .filter(eligible)
+                .find(|entry| entry.country.eq_ignore_ascii_case(needle))
+        })
+}
+
+fn adapter_binding_for_vpn_sec(entry: &VpnServer) -> Option<wgnt::AdapterBinding> {
+    match entry.engine {
+        TunnelEngine::NativeWg => {
+            wgnt::adapter_binding_by_name(&format!("LARP-larp_{}-sec", entry.id))
+        }
+        TunnelEngine::OpenVpn => wgnt::adapter_binding_by_description_prefix("OpenVPN"),
+        _ => None,
+    }
 }
 
 fn prepare_adaptive_adapters(
@@ -1644,22 +1792,55 @@ fn prepare_adaptive_adapters(
     pool: &[VpnServer],
     vpn_selection: &str,
     gen: u64,
-) -> (Option<String>, Option<String>) {
+) -> adaptive::AdaptiveAdapters {
     let warp_name = "LARP-larp_warp-sec";
     let wants_warp = cfg.needs_lane(AdaptivePlane::Warp);
-    let picked_vpn = if cfg.needs_lane(AdaptivePlane::Vpn) {
+    let picked_vpn = if adaptive_needs_default_vpn(cfg) {
         selected_adaptive_vpn(pool, vpn_selection)
     } else {
         None
     };
+
+    let mut needed_ids: HashSet<String> = HashSet::new();
+    let mut ovpn_active_id: Option<String> = picked_vpn
+        .filter(|e| e.engine == TunnelEngine::OpenVpn)
+        .map(|e| e.id.clone());
+    if let Some(picked) = picked_vpn {
+        needed_ids.insert(picked.id.clone());
+    }
+    let mut pinned_targets: Vec<(String, &VpnServer)> = Vec::new();
+    for target in cfg.referenced_vpn_targets() {
+        if let Some(srv) = resolve_pinned_adaptive_vpn(pool, &target) {
+            if srv.engine == TunnelEngine::OpenVpn {
+                if let Some(ref existing_ovpn) = ovpn_active_id {
+                    if existing_ovpn != &srv.id {
+                        log_line(&format!(
+                            "Adaptive pin '{target}' ({}) skipped: only one OpenVPN secondary tunnel may be active at once ({existing_ovpn} already active)",
+                            srv.id
+                        ));
+                        continue;
+                    }
+                } else {
+                    ovpn_active_id = Some(srv.id.clone());
+                }
+            }
+            needed_ids.insert(srv.id.clone());
+            pinned_targets.push((target, srv));
+        }
+    }
 
     if !wants_warp && query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running {
         if let Err(error) = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8)) {
             log_line(&format!("Adaptive WARP stop failed: {error}"));
         }
     }
-    for entry in pool.iter().filter(|entry| entry.engine == TunnelEngine::NativeWg) {
-        if picked_vpn.is_some_and(|picked| picked.id == entry.id) { continue; }
+    for entry in pool
+        .iter()
+        .filter(|entry| matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn))
+    {
+        if needed_ids.contains(&entry.id) {
+            continue;
+        }
         let service = format!("{}_sec", entry.service_name);
         if query_state(&service) == SvcState::Running {
             if let Err(error) = stop_service_and_wait(&service, Duration::from_secs(8)) {
@@ -1668,29 +1849,88 @@ fn prepare_adaptive_adapters(
         }
     }
 
-    let start = |service: &str, name: &str| -> Option<String> {
-        if is_cancelled(ctx, gen) || query_state(service) == SvcState::Missing { return None; }
-        if let Err(error) = start_service_and_wait(service, Duration::from_secs(8)) {
-            log_line(&format!("Adaptive start failed for {service}: {error}"));
-            return None;
+    let warp_if = if wants_warp && !is_cancelled(ctx, gen) && query_state(SVC_NATIVE_WARP_SEC) != SvcState::Missing {
+        if let Err(error) = start_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8)) {
+            log_line(&format!("Adaptive start failed for {SVC_NATIVE_WARP_SEC}: {error}"));
+            None
+        } else {
+            let mut found = None;
+            for _ in 0..24 {
+                if is_cancelled(ctx, gen) {
+                    break;
+                }
+                if let Some(b) = wgnt::adapter_binding_by_name(warp_name) {
+                    found = Some(b);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if found.is_none() {
+                log_line(&format!("Adaptive adapter {warp_name} has no usable tunnel address"));
+            }
+            found
         }
-        for _ in 0..24 {
-            if is_cancelled(ctx, gen) { return None; }
-            if wgnt::adapter_binding_by_name(name).is_some() { return Some(name.to_owned()); }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        log_line(&format!("Adaptive adapter {name} has no usable tunnel address"));
+    } else {
         None
     };
-    let warp = wants_warp.then(|| start(SVC_NATIVE_WARP_SEC, warp_name)).flatten();
-    let vpn = picked_vpn.and_then(|entry| {
+
+    let mut started_bindings: HashMap<String, Option<wgnt::AdapterBinding>> = HashMap::new();
+    let mut start_vpn = |entry: &VpnServer| -> Option<wgnt::AdapterBinding> {
+        if let Some(cached) = started_bindings.get(&entry.id) {
+            return *cached;
+        }
+        if is_cancelled(ctx, gen) {
+            return None;
+        }
         let service = format!("{}_sec", entry.service_name);
-        start(&service, &format!("LARP-larp_{}-sec", entry.id))
-    });
+        if query_state(&service) == SvcState::Missing {
+            started_bindings.insert(entry.id.clone(), None);
+            return None;
+        }
+        let timeout = if entry.engine == TunnelEngine::OpenVpn {
+            Duration::from_secs(14)
+        } else {
+            Duration::from_secs(8)
+        };
+        if let Err(error) = start_service_and_wait(&service, timeout) {
+            log_line(&format!("Adaptive start failed for {service}: {error}"));
+            started_bindings.insert(entry.id.clone(), None);
+            return None;
+        }
+        let mut found = None;
+        for _ in 0..40 {
+            if is_cancelled(ctx, gen) {
+                break;
+            }
+            if let Some(b) = adapter_binding_for_vpn_sec(entry) {
+                found = Some(b);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if found.is_none() {
+            log_line(&format!("Adaptive adapter {} has no usable tunnel address", entry.id));
+        }
+        started_bindings.insert(entry.id.clone(), found);
+        found
+    };
+
+    let vpn_if = picked_vpn.and_then(&mut start_vpn);
+    let mut pinned_vpns = HashMap::new();
+    for (target, srv) in pinned_targets {
+        if let Some(binding) = start_vpn(srv) {
+            pinned_vpns.insert(target, binding);
+        }
+    }
+
     if !is_cancelled(ctx, gen) {
         ctx.state.lock().unwrap().active_vpn_id = picked_vpn.map(|s| s.id.clone());
     }
-    (warp, vpn)
+    adaptive::AdaptiveAdapters {
+        warp_if,
+        vpn_if,
+        pinned_vpns,
+    }
 }
 
 fn connect_warp_transport(
@@ -1763,8 +2003,14 @@ fn connect_warp_transport(
 fn adaptive_activation_error(rules: &AdaptiveConfig, pool: &[VpnServer], selection: &str) -> Option<&'static str> {
     if !rules.enabled {
         Some("Adaptive is turned off")
-    } else if rules.needs_lane(AdaptivePlane::Vpn) && selected_adaptive_vpn(pool, selection).is_none() {
-        Some("Adaptive VPN needs a native profile")
+    } else if adaptive_needs_default_vpn(rules) && selected_adaptive_vpn(pool, selection).is_none() {
+        Some("Adaptive VPN needs a native or OpenVPN profile")
+    } else if rules
+        .referenced_vpn_targets()
+        .iter()
+        .any(|target| resolve_pinned_adaptive_vpn(pool, target).is_none())
+    {
+        Some("Pinned Adaptive region needs matching VPN profile")
     } else if rules.needs_lane(AdaptivePlane::Warp) && query_state(SVC_NATIVE_WARP_SEC) == SvcState::Missing {
         Some("Adaptive WARP needs setup")
     } else {
@@ -1847,12 +2093,12 @@ fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
                 if !acfg.enabled {
                     error_msg = Some("Adaptive is turned off in Manager".to_string());
                 } else {
-                    let (warp, vpn) = prepare_adaptive_adapters(ctx, &acfg, &pool, &vpn_sel, my_gen);
+                    let bindings = prepare_adaptive_adapters(ctx, &acfg, &pool, &vpn_sel, my_gen);
                     if is_cancelled(ctx, my_gen) {
                         let _ = stop_all_tunnels(None, &pool);
                         return;
                     }
-                    match adaptive::AdaptiveRouter::start(acfg, warp, vpn) {
+                    match adaptive::AdaptiveRouter::start_with_bindings(acfg, bindings) {
                         Ok(router) => {
                             let mut slot = ctx.adaptive_router.lock().unwrap();
                             if is_cancelled(ctx, my_gen) || ctx.shutdown.load(Ordering::SeqCst) {
@@ -1862,9 +2108,12 @@ fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
                             }
                             match adaptive::enable_system_pac(router.port) {
                                 Ok(()) => {
+                                    let port = router.port;
                                     *slot = Some(router);
                                     flush_windows_dns_cache();
-                                    log_line("Adaptive proxy listening and Windows PAC installed");
+                                    log_line(&format!(
+                                        "Adaptive HTTP+SOCKS5 proxy listening on 127.0.0.1:{port} and Windows PAC installed"
+                                    ));
                                 }
                                 Err(error) => {
                                     router.stop();
@@ -1992,17 +2241,36 @@ fn evaluate_and_maybe_autoprotect(ctx: &AppContext, is_portal_tick: bool) -> boo
 }
 
 fn refresh_adaptive_adapters(ctx: &AppContext) {
-    let warp = (query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running)
-        .then_some("LARP-larp_warp-sec");
-    let vpn = {
+    let warp_if = (query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running)
+        .then(|| wgnt::adapter_binding_by_name("LARP-larp_warp-sec"))
+        .flatten();
+    let cfg = AdaptiveConfig::load();
+    let (vpn_if, pinned_vpns) = {
         let state = ctx.state.lock().unwrap();
-        state.vpn_pool.iter()
+        let default_vpn = state
+            .vpn_pool
+            .iter()
             .find(|entry| state.active_vpn_id.as_ref() == Some(&entry.id))
             .filter(|entry| query_state(&format!("{}_sec", entry.service_name)) == SvcState::Running)
-            .map(|entry| format!("LARP-larp_{}-sec", entry.id))
+            .and_then(adapter_binding_for_vpn_sec);
+        let mut pinned = HashMap::new();
+        for target in cfg.referenced_vpn_targets() {
+            if let Some(entry) = resolve_pinned_adaptive_vpn(&state.vpn_pool, &target) {
+                if query_state(&format!("{}_sec", entry.service_name)) == SvcState::Running {
+                    if let Some(binding) = adapter_binding_for_vpn_sec(entry) {
+                        pinned.insert(target, binding);
+                    }
+                }
+            }
+        }
+        (default_vpn, pinned)
     };
     if let Some(router) = ctx.adaptive_router.lock().unwrap().as_ref() {
-        router.refresh_adapters(warp, vpn.as_deref());
+        router.refresh_bindings(adaptive::AdaptiveAdapters {
+            warp_if,
+            vpn_if,
+            pinned_vpns,
+        });
     }
 }
 
@@ -2015,7 +2283,7 @@ fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
             match cmd {
                 WorkerCmd::Shutdown => break,
                 WorkerCmd::DisconnectAndExit => {
-                    sync_killswitch(&ctx, false);
+                    stop_killswitch_on_exit(&ctx);
                     stop_adaptive_router_and_pac(&ctx);
                     let pool = ctx.state.lock().unwrap().vpn_pool.clone();
                     let _ = stop_all_tunnels(None, &pool);
@@ -2071,6 +2339,7 @@ fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
                 }
                 WorkerCmd::UpdateAdaptive(gen) => {
                     if is_cancelled(&ctx, gen) { continue; }
+                    sync_killswitch(&ctx, false);
                     let (target, pool, selection) = {
                         let st = ctx.state.lock().unwrap();
                         (st.desired_mode, st.vpn_pool.clone(), st.config.vpn_selection.clone())
@@ -2078,10 +2347,26 @@ fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
                     if target != Mode::Adaptive { continue; }
                     let cfg = AdaptiveConfig::load();
                     if !cfg.enabled { continue; }
-                    let (warp, vpn) = prepare_adaptive_adapters(&ctx, &cfg, &pool, &selection, gen);
+                    let bindings = prepare_adaptive_adapters(&ctx, &cfg, &pool, &selection, gen);
                     if is_cancelled(&ctx, gen) { continue; }
-                    if let Some(router) = ctx.adaptive_router.lock().unwrap().as_ref() {
-                        router.refresh_adapters(warp.as_deref(), vpn.as_deref());
+                    let need_port_rebind = {
+                        let slot = ctx.adaptive_router.lock().unwrap();
+                        slot.as_ref().is_some_and(|r| {
+                            cfg.local_proxy_port >= 1024 && r.port != cfg.local_proxy_port
+                        })
+                    };
+                    if need_port_rebind {
+                        stop_adaptive_router_and_pac(&ctx);
+                        if let Ok(router) = adaptive::AdaptiveRouter::start_with_bindings(cfg, bindings) {
+                            let mut slot = ctx.adaptive_router.lock().unwrap();
+                            if adaptive::enable_system_pac(router.port).is_ok() {
+                                *slot = Some(router);
+                            } else {
+                                router.stop();
+                            }
+                        }
+                    } else if let Some(router) = ctx.adaptive_router.lock().unwrap().as_ref() {
+                        router.refresh_bindings(bindings);
                     }
                     verify_mode(&ctx, target, 1, gen);
                 }
@@ -2098,10 +2383,17 @@ fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
                     if desired == Mode::Adaptive && svc.ends_with("_sec")
                         && (new_state == SVC_STATE_DELETED || new_state == SERVICE_STOPPED.0 || new_state == SERVICE_RUNNING.0)
                     {
-                        let relevant = svc == SVC_NATIVE_WARP_SEC || pool.iter().any(|entry| {
-                            active_vpn_id.as_ref() == Some(&entry.id)
-                                && svc == format!("{}_sec", entry.service_name)
-                        });
+                        let cfg = AdaptiveConfig::load();
+                        let relevant = svc == SVC_NATIVE_WARP_SEC
+                            || pool.iter().any(|entry| {
+                                active_vpn_id.as_ref() == Some(&entry.id)
+                                    && svc == format!("{}_sec", entry.service_name)
+                            })
+                            || cfg.referenced_vpn_targets().iter().any(|target| {
+                                resolve_pinned_adaptive_vpn(&pool, target).is_some_and(|entry| {
+                                    svc == format!("{}_sec", entry.service_name)
+                                })
+                            });
                         // On a queued startup notification the mode may have
                         // verified this adapter already. Recheck a recovery only
                         // while the tray still reports an error.
@@ -3395,16 +3687,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 }
                             }
                         } else {
-                            let new_ks = {
+                            {
                                 let mut st = ctx.state.lock().unwrap();
                                 st.config.kill_switch = !st.config.kill_switch;
                                 st.config.save();
-                                st.config.kill_switch
-                            };
-                            let active = ctx.state.lock().unwrap().active_mode;
-                            if !new_ks || active != Mode::Normal {
-                                sync_killswitch(ctx, new_ks);
                             }
+                            let active = ctx.state.lock().unwrap().active_mode;
+                            sync_killswitch(ctx, active == Mode::Warp || active == Mode::Vpn);
                             flyout::refresh_if_open();
                         }
                     }
@@ -3696,6 +3985,7 @@ fn main() {
             native_warp_watcher_spawned: Arc::new(AtomicBool::new(false)),
             masque_warp_watcher_spawned: Arc::new(AtomicBool::new(false)),
             adaptive_router: Mutex::new(None),
+            ks_mode: AtomicU8::new(KS_OFF),
             shutdown: Arc::clone(&shutdown),
             tray_added: AtomicBool::new(false),
             tray_retries: AtomicU32::new(0),

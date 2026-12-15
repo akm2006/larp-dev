@@ -1,3 +1,6 @@
+use crate::adaptive::{
+    active_adaptive_proxy_port, snapshot_recent_adaptive_routes, RecentRouteEvent,
+};
 use crate::config::{
     awg_engine_state, detect_legacy_idle_services, is_autostart_enabled,
     is_system_apps_light_theme, log_line, ovpn_engine_state, remove_openvpn_gui_autorun,
@@ -13,16 +16,16 @@ use crate::fluent::{
 use crate::icons::IconState;
 use crate::pool::{load_vpn_pool, probe_pool, vpn_pool_path, TunnelEngine, VpnServer};
 use crate::rules::{
-    normalize_domain_pattern, AdaptiveConfig, AdaptivePlane, AdaptivePreset, DomainRule,
-    BUILTIN_PACKS,
+    adaptive_rules_path, normalize_domain_pattern, normalize_vpn_target, resolve_route,
+    AdaptiveConfig, AdaptivePlane, AdaptivePreset, DomainRule, BUILTIN_PACKS,
 };
 use crate::scm::{query_state, SvcState};
 use crate::setup::{
     are_file_associations_registered, can_control_warp_without_admin, current_user_sid,
     is_service_host_outdated, launch_elevated_self, launch_tracked_setup, launch_winget_install,
-    open_url, pick_conf_files, quote_win_arg, register_file_associations,
-    staged_files_engine_requirements, staged_files_need_ovpn_auth, unregister_file_associations,
-    warp_backend_status, SetupProcess,
+    open_url, pick_conf_files, pick_single_open_file, pick_single_save_file, quote_win_arg,
+    register_file_associations, staged_files_engine_requirements, staged_files_need_ovpn_auth,
+    unregister_file_associations, warp_backend_status, SetupProcess,
 };
 use crate::warp_native::is_native_warp_provisioned;
 use std::collections::HashMap;
@@ -76,6 +79,13 @@ pub enum WizardStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaptiveSubTab {
+    Rules,
+    Recent,
+    Tools,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitId {
     Step1,
     StepAdaptive,
@@ -103,11 +113,25 @@ enum HitId {
     CycleDefaultPlane,
     ToggleDpiShield,
     TogglePack(usize),
+    AdaptiveSubRules,
+    AdaptiveSubRecent,
+    AdaptiveSubTools,
     AddCustomRule,
+    TestDomainRule,
     CustomPrevPage,
     CustomNextPage,
     CustomCyclePlane(usize),
     CustomRemove(usize),
+    RecentRefresh,
+    RecentPrevPage,
+    RecentNextPage,
+    RecentPin(usize, AdaptivePlane),
+    ToggleFixedProxyPort,
+    CopyProxyEnv,
+    ImportRulelist,
+    ExportRulelist,
+    AddLockedApp,
+    ClearLockedApps,
     DropBrowseConfs,
     ClearConfs,
     LinkProton,
@@ -161,7 +185,10 @@ pub struct WizardState {
     pub killswitch_installed: bool,
     pub file_assoc_enabled: bool,
     pub adaptive: AdaptiveConfig,
+    pub adaptive_subtab: AdaptiveSubTab,
     pub custom_page: usize,
+    pub recent_page: usize,
+    pub recent_cache: Vec<RecentRouteEvent>,
     pub pool: Vec<VpnServer>,
     pub existing_pool_count: usize,
     pub pool_rtts: HashMap<String, Option<u32>>,
@@ -229,7 +256,10 @@ impl WizardState {
             killswitch_installed,
             file_assoc_enabled: are_file_associations_registered(),
             adaptive: AdaptiveConfig::load(),
+            adaptive_subtab: AdaptiveSubTab::Rules,
             custom_page: 0,
+            recent_page: 0,
+            recent_cache: snapshot_recent_adaptive_routes(),
             pool,
             existing_pool_count,
             pool_rtts: HashMap::new(),
@@ -307,9 +337,14 @@ impl WizardState {
         self.killswitch_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
         self.file_assoc_enabled = are_file_associations_registered();
         self.adaptive = AdaptiveConfig::load();
+        self.recent_cache = snapshot_recent_adaptive_routes();
         let max_cp = (self.adaptive.custom_rules.len() + 1) / 2;
         if self.custom_page >= max_cp && max_cp > 0 {
             self.custom_page = max_cp - 1;
+        }
+        let max_rp = (self.recent_cache.len() + 1) / 2;
+        if self.recent_page >= max_rp && max_rp > 0 {
+            self.recent_page = max_rp - 1;
         }
         self.pool = load_vpn_pool();
         self.existing_pool_count = self.pool.len();
@@ -671,10 +706,12 @@ pub unsafe fn prompt_ovpn_credentials(owner: HWND, filename_hint: &str) -> Optio
 
 struct CustomRulePromptState {
     dom_edit: HWND,
+    region_edit: HWND,
     lane_btn: HWND,
     plane: AdaptivePlane,
+    test_mode: bool,
     done: bool,
-    result: Option<(String, AdaptivePlane)>,
+    result: Option<(String, AdaptivePlane, Option<String>)>,
 }
 
 const ID_RULE_OK: usize = 9101;
@@ -697,19 +734,36 @@ unsafe extern "system" fn rule_dlg_wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xffff;
             if !ptr.is_null() {
-                if id == ID_RULE_LANE {
+                if id == ID_RULE_LANE && !(*ptr).test_mode {
                     (*ptr).plane = (*ptr).plane.next();
-                    let wlbl = to_wide(&format!("Route via: {} (click to change)", (*ptr).plane.short_label()));
+                    let wlbl = to_wide(&format!(
+                        "Route via: {} (click to change)",
+                        (*ptr).plane.short_label()
+                    ));
                     let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
                         (*ptr).lane_btn,
                         PCWSTR(wlbl.as_ptr()),
                     );
+                    if !(*ptr).region_edit.0.is_null() {
+                        let _ = EnableWindow((*ptr).region_edit, (*ptr).plane == AdaptivePlane::Vpn);
+                    }
                 } else if id == ID_RULE_OK {
                     let mut buf = [0u16; 256];
                     let len = GetWindowTextW((*ptr).dom_edit, &mut buf);
                     let raw = String::from_utf16_lossy(&buf[..len as usize]);
                     if let Some(clean) = normalize_domain_pattern(&raw) {
-                        (*ptr).result = Some((clean, (*ptr).plane));
+                        let target_vpn = if !(*ptr).test_mode
+                            && (*ptr).plane == AdaptivePlane::Vpn
+                            && !(*ptr).region_edit.0.is_null()
+                        {
+                            let mut rbuf = [0u16; 128];
+                            let rlen = GetWindowTextW((*ptr).region_edit, &mut rbuf);
+                            let rraw = String::from_utf16_lossy(&rbuf[..rlen as usize]);
+                            normalize_vpn_target(&rraw)
+                        } else {
+                            None
+                        };
+                        (*ptr).result = Some((clean, (*ptr).plane, target_vpn));
                         (*ptr).done = true;
                         let _ = DestroyWindow(hwnd);
                     }
@@ -731,7 +785,18 @@ unsafe extern "system" fn rule_dlg_wnd_proc(
     }
 }
 
-pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane)> {
+pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane, Option<String>)> {
+    prompt_rule_or_test(owner, false)
+}
+
+unsafe fn prompt_test_domain(owner: HWND) -> Option<String> {
+    prompt_rule_or_test(owner, true).map(|(host, _, _)| host)
+}
+
+unsafe fn prompt_rule_or_test(
+    owner: HWND,
+    test_mode: bool,
+) -> Option<(String, AdaptivePlane, Option<String>)> {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let cls = to_wide("LarpAdaptiveRuleDlg");
     let wc = WNDCLASSW {
@@ -749,8 +814,10 @@ pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane)>
 
     let state = Box::into_raw(Box::new(CustomRulePromptState {
         dom_edit: HWND::default(),
+        region_edit: HWND::default(),
         lane_btn: HWND::default(),
         plane: AdaptivePlane::Direct,
+        test_mode,
         done: false,
         result: None,
     }));
@@ -760,11 +827,15 @@ pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane)>
     } else {
         96
     };
-    let w = s(380, dpi);
-    let h = s(176, dpi);
+    let w = s(386, dpi);
+    let h = s(if test_mode { 136 } else { 220 }, dpi);
     let sx = GetSystemMetrics(SM_CXSCREEN);
     let sy = GetSystemMetrics(SM_CYSCREEN);
-    let title = to_wide("Add Adaptive Domain Rule");
+    let title = to_wide(if test_mode {
+        "Test Adaptive Domain / IP"
+    } else {
+        "Add Adaptive Rule"
+    });
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 
     let Ok(dlg) = CreateWindowExW(
@@ -810,11 +881,15 @@ pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane)>
 
     make_ctrl(
         "STATIC",
-        "Domain or subdomain suffix (e.g. openai.com or bank.in):",
+        if test_mode {
+            "Enter domain, wildcard, or IP (e.g. chatgpt.com):"
+        } else {
+            "Domain, *.domain, IP, or CIDR (e.g. openai.com or 198.51.100.0/24):"
+        },
         WS_CHILD.0 | WS_VISIBLE.0,
         16,
         12,
-        336,
+        342,
         18,
         0,
     );
@@ -824,26 +899,54 @@ pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane)>
         WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL as u32),
         16,
         34,
-        336,
+        342,
         24,
         201,
     );
-    let l_btn = make_ctrl(
-        "BUTTON",
-        "Route via: Direct (click to change)",
-        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_PUSHBUTTON as u32),
-        16,
-        66,
-        336,
-        26,
-        ID_RULE_LANE,
-    );
+
+    let (l_btn, r_edit, btn_y) = if test_mode {
+        (HWND::default(), HWND::default(), 68)
+    } else {
+        let lb = make_ctrl(
+            "BUTTON",
+            "Route via: Direct (click to change)",
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_PUSHBUTTON as u32),
+            16,
+            66,
+            342,
+            26,
+            ID_RULE_LANE,
+        );
+        make_ctrl(
+            "STATIC",
+            "Optional VPN region/ID pin (e.g. SG, NL, protonjp; only for VPN):",
+            WS_CHILD.0 | WS_VISIBLE.0,
+            16,
+            98,
+            342,
+            18,
+            0,
+        );
+        let re = make_ctrl(
+            "EDIT",
+            "",
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL as u32),
+            16,
+            118,
+            342,
+            24,
+            202,
+        );
+        let _ = EnableWindow(re, false);
+        (lb, re, 150)
+    };
+
     make_ctrl(
         "BUTTON",
-        "Add Rule",
+        if test_mode { "Test" } else { "Add Rule" },
         WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_DEFPUSHBUTTON as u32),
-        184,
-        102,
+        190,
+        btn_y,
         80,
         28,
         ID_RULE_OK,
@@ -852,14 +955,15 @@ pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane)>
         "BUTTON",
         "Cancel",
         WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_PUSHBUTTON as u32),
-        272,
-        102,
+        278,
+        btn_y,
         80,
         28,
         ID_RULE_CANCEL,
     );
 
     (*state).dom_edit = d_edit;
+    (*state).region_edit = r_edit;
     (*state).lane_btn = l_btn;
     if !owner.0.is_null() {
         let _ = EnableWindow(owner, false);
@@ -1643,68 +1747,212 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 data.hits.push((trc, HitId::TogglePack(idx)));
             }
 
-            // Custom Rules Card
+            // Adaptive 2.0 Card (Rules | Recent | Tools)
             let cust_y = pack_y0 + BUILTIN_PACKS.len().div_ceil(2) as i32 * (p_row_h + s(5, dpi)) + s(4, dpi);
             let cust_h = s(100, dpi);
             let cust_rc = pt(pane_x, cust_y, pane_w, cust_h);
             cv.round_box(cust_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-            cv.text_line(
-                pt(cust_rc.left + s(12, dpi), cust_y + s(7, dpi), s(210, dpi), s(20, dpi)),
-                &format!("Custom domain rules ({})", data.state.adaptive.custom_rules.len()),
-                pal.text,
-                f_card,
-                0,
-            );
-            let add_rc = pt(cust_rc.right - s(102, dpi), cust_y + s(5, dpi), s(90, dpi), s(24, dpi));
-            draw_fluent_button(
-                &mut cv,
-                add_rc,
-                "+ Add Domain",
-                ButtonKind::Accent,
-                data.hovered == Some(HitId::AddCustomRule),
-                data.pressed == Some(HitId::AddCustomRule),
-                false,
-                dpi,
-                f_small,
-                pal,
-            );
-            data.hits.push((add_rc, HitId::AddCustomRule));
 
-            let cp_pages = ((data.state.adaptive.custom_rules.len() + 1) / 2).max(1);
-            if cp_pages > 1 {
-                let prev_rc = pt(add_rc.left - s(58, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
-                let next_rc = pt(add_rc.left - s(30, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
-                draw_fluent_button(&mut cv, prev_rc, "<", ButtonKind::Standard, data.hovered == Some(HitId::CustomPrevPage), data.pressed == Some(HitId::CustomPrevPage), data.state.custom_page == 0, dpi, f_small, pal);
-                draw_fluent_button(&mut cv, next_rc, ">", ButtonKind::Standard, data.hovered == Some(HitId::CustomNextPage), data.pressed == Some(HitId::CustomNextPage), data.state.custom_page + 1 >= cp_pages, dpi, f_small, pal);
-                if data.state.custom_page > 0 { data.hits.push((prev_rc, HitId::CustomPrevPage)); }
-                if data.state.custom_page + 1 < cp_pages { data.hits.push((next_rc, HitId::CustomNextPage)); }
+            let rules_lbl = format!("Rules ({})", data.state.adaptive.custom_rules.len());
+            let recent_lbl = format!("Recent ({})", data.state.recent_cache.len());
+            let mut tx = cust_rc.left + s(10, dpi);
+            for (sub, lbl, hid, w_dip) in [
+                (AdaptiveSubTab::Rules, rules_lbl.as_str(), HitId::AdaptiveSubRules, 76),
+                (AdaptiveSubTab::Recent, recent_lbl.as_str(), HitId::AdaptiveSubRecent, 80),
+                (AdaptiveSubTab::Tools, "Tools", HitId::AdaptiveSubTools, 54),
+            ] {
+                let sw = s(w_dip, dpi);
+                let trc = pt(tx, cust_y + s(5, dpi), sw, s(24, dpi));
+                let active = data.state.adaptive_subtab == sub;
+                draw_fluent_button(
+                    &mut cv,
+                    trc,
+                    lbl,
+                    if active { ButtonKind::Accent } else { ButtonKind::Subtle },
+                    data.hovered == Some(hid),
+                    data.pressed == Some(hid),
+                    false,
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                data.hits.push((trc, hid));
+                tx += sw + s(4, dpi);
             }
 
-            if data.state.adaptive.custom_rules.is_empty() {
-                cv.text_line(
-                    pt(cust_rc.left + s(12, dpi), cust_y + s(48, dpi), pane_w - s(24, dpi), s(20, dpi)),
-                    "No custom rules yet — click + Add Domain to pin any site to Direct, WARP, or VPN.",
-                    pal.text_muted,
-                    f_small,
-                    0,
-                );
-            } else {
-                let start = data.state.custom_page * 2;
-                for (slot, (idx, rule)) in data.state.adaptive.custom_rules.iter().enumerate().skip(start).take(2).enumerate() {
-                    let ry = cust_y + s(34, dpi) + (slot as i32) * s(30, dpi);
-                    cv.text_line(
-                        pt(cust_rc.left + s(12, dpi), ry, pane_w - s(196, dpi), s(26, dpi)),
-                        &rule.pattern,
-                        pal.text,
-                        f_body,
-                        0,
-                    );
-                    let lrc = pt(cust_rc.right - s(170, dpi), ry + s(2, dpi), s(88, dpi), s(22, dpi));
-                    draw_fluent_button(&mut cv, lrc, rule.plane.short_label(), ButtonKind::Standard, data.hovered == Some(HitId::CustomCyclePlane(idx)), data.pressed == Some(HitId::CustomCyclePlane(idx)), false, dpi, f_small, pal);
-                    data.hits.push((lrc, HitId::CustomCyclePlane(idx)));
-                    let rrc = pt(cust_rc.right - s(74, dpi), ry + s(2, dpi), s(62, dpi), s(22, dpi));
-                    draw_fluent_button(&mut cv, rrc, "Remove", ButtonKind::Subtle, data.hovered == Some(HitId::CustomRemove(idx)), data.pressed == Some(HitId::CustomRemove(idx)), false, dpi, f_small, pal);
-                    data.hits.push((rrc, HitId::CustomRemove(idx)));
+            match data.state.adaptive_subtab {
+                AdaptiveSubTab::Rules => {
+                    let add_rc = pt(cust_rc.right - s(76, dpi), cust_y + s(5, dpi), s(66, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, add_rc, "+ Add", ButtonKind::Accent, data.hovered == Some(HitId::AddCustomRule), data.pressed == Some(HitId::AddCustomRule), false, dpi, f_small, pal);
+                    data.hits.push((add_rc, HitId::AddCustomRule));
+
+                    let test_rc = pt(add_rc.left - s(54, dpi), cust_y + s(5, dpi), s(48, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, test_rc, "Test", ButtonKind::Standard, data.hovered == Some(HitId::TestDomainRule), data.pressed == Some(HitId::TestDomainRule), false, dpi, f_small, pal);
+                    data.hits.push((test_rc, HitId::TestDomainRule));
+
+                    let cp_pages = ((data.state.adaptive.custom_rules.len() + 1) / 2).max(1);
+                    if cp_pages > 1 {
+                        let next_rc = pt(test_rc.left - s(30, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
+                        let prev_rc = pt(next_rc.left - s(28, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
+                        draw_fluent_button(&mut cv, prev_rc, "<", ButtonKind::Standard, data.hovered == Some(HitId::CustomPrevPage), data.pressed == Some(HitId::CustomPrevPage), data.state.custom_page == 0, dpi, f_small, pal);
+                        draw_fluent_button(&mut cv, next_rc, ">", ButtonKind::Standard, data.hovered == Some(HitId::CustomNextPage), data.pressed == Some(HitId::CustomNextPage), data.state.custom_page + 1 >= cp_pages, dpi, f_small, pal);
+                        if data.state.custom_page > 0 { data.hits.push((prev_rc, HitId::CustomPrevPage)); }
+                        if data.state.custom_page + 1 < cp_pages { data.hits.push((next_rc, HitId::CustomNextPage)); }
+                    }
+
+                    if data.state.adaptive.custom_rules.is_empty() {
+                        cv.text_line(
+                            pt(cust_rc.left + s(12, dpi), cust_y + s(48, dpi), pane_w - s(24, dpi), s(20, dpi)),
+                            "No custom rules yet — add domains, *.wildcards, IPs, or CIDRs (optional VPN pin).",
+                            pal.text_muted,
+                            f_small,
+                            0,
+                        );
+                    } else {
+                        let start = data.state.custom_page * 2;
+                        for (slot, (idx, rule)) in data.state.adaptive.custom_rules.iter().enumerate().skip(start).take(2).enumerate() {
+                            let ry = cust_y + s(34, dpi) + (slot as i32) * s(30, dpi);
+                            cv.text_line(
+                                pt(cust_rc.left + s(12, dpi), ry, pane_w - s(228, dpi), s(26, dpi)),
+                                &rule.pattern,
+                                pal.text,
+                                f_body,
+                                0,
+                            );
+                            let lbl = rule.plane_label();
+                            let lrc = pt(cust_rc.right - s(204, dpi), ry + s(2, dpi), s(122, dpi), s(22, dpi));
+                            draw_fluent_button(&mut cv, lrc, &lbl, ButtonKind::Standard, data.hovered == Some(HitId::CustomCyclePlane(idx)), data.pressed == Some(HitId::CustomCyclePlane(idx)), false, dpi, f_small, pal);
+                            data.hits.push((lrc, HitId::CustomCyclePlane(idx)));
+                            let rrc = pt(cust_rc.right - s(74, dpi), ry + s(2, dpi), s(62, dpi), s(22, dpi));
+                            draw_fluent_button(&mut cv, rrc, "Remove", ButtonKind::Subtle, data.hovered == Some(HitId::CustomRemove(idx)), data.pressed == Some(HitId::CustomRemove(idx)), false, dpi, f_small, pal);
+                            data.hits.push((rrc, HitId::CustomRemove(idx)));
+                        }
+                    }
+                }
+                AdaptiveSubTab::Recent => {
+                    let ref_rc = pt(cust_rc.right - s(78, dpi), cust_y + s(5, dpi), s(68, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, ref_rc, "Refresh", ButtonKind::Standard, data.hovered == Some(HitId::RecentRefresh), data.pressed == Some(HitId::RecentRefresh), false, dpi, f_small, pal);
+                    data.hits.push((ref_rc, HitId::RecentRefresh));
+
+                    let rp_pages = ((data.state.recent_cache.len() + 1) / 2).max(1);
+                    if rp_pages > 1 {
+                        let next_rc = pt(ref_rc.left - s(30, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
+                        let prev_rc = pt(next_rc.left - s(28, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
+                        draw_fluent_button(&mut cv, prev_rc, "<", ButtonKind::Standard, data.hovered == Some(HitId::RecentPrevPage), data.pressed == Some(HitId::RecentPrevPage), data.state.recent_page == 0, dpi, f_small, pal);
+                        draw_fluent_button(&mut cv, next_rc, ">", ButtonKind::Standard, data.hovered == Some(HitId::RecentNextPage), data.pressed == Some(HitId::RecentNextPage), data.state.recent_page + 1 >= rp_pages, dpi, f_small, pal);
+                        if data.state.recent_page > 0 { data.hits.push((prev_rc, HitId::RecentPrevPage)); }
+                        if data.state.recent_page + 1 < rp_pages { data.hits.push((next_rc, HitId::RecentNextPage)); }
+                    }
+
+                    if data.state.recent_cache.is_empty() {
+                        cv.text_line(
+                            pt(cust_rc.left + s(12, dpi), cust_y + s(48, dpi), pane_w - s(24, dpi), s(20, dpi)),
+                            "No live Adaptive hosts seen yet (RAM ring buffer, never written to disk).",
+                            pal.text_muted,
+                            f_small,
+                            0,
+                        );
+                    } else {
+                        let start = data.state.recent_page * 2;
+                        for (slot, (idx, ev)) in data.state.recent_cache.iter().enumerate().skip(start).take(2).enumerate() {
+                            let ry = cust_y + s(34, dpi) + (slot as i32) * s(30, dpi);
+                            let pin_suffix = ev
+                                .target_vpn
+                                .as_deref()
+                                .map(|t| format!(" ({t})"))
+                                .unwrap_or_default();
+                            let summary = format!(
+                                "{}  ·  {} {}{pin_suffix}",
+                                ev.host,
+                                ev.proto,
+                                ev.plane.short_label()
+                            );
+                            cv.text_line(
+                                pt(cust_rc.left + s(12, dpi), ry, pane_w - s(202, dpi), s(26, dpi)),
+                                &summary,
+                                pal.text,
+                                f_small,
+                                0,
+                            );
+                            for (p_idx, (plane, plbl, pw)) in [
+                                (AdaptivePlane::Direct, "Direct", 52),
+                                (AdaptivePlane::Warp, "WARP", 50),
+                                (AdaptivePlane::Vpn, "VPN", 48),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let px = cust_rc.right - s(174, dpi) + (p_idx as i32) * s(56, dpi);
+                                let prc = pt(px, ry + s(2, dpi), s(pw, dpi), s(22, dpi));
+                                let active_lane = ev.plane == plane;
+                                let hid = HitId::RecentPin(idx, plane);
+                                draw_fluent_button(
+                                    &mut cv,
+                                    prc,
+                                    plbl,
+                                    if active_lane { ButtonKind::Accent } else { ButtonKind::Standard },
+                                    data.hovered == Some(hid),
+                                    data.pressed == Some(hid),
+                                    false,
+                                    dpi,
+                                    f_small,
+                                    pal,
+                                );
+                                data.hits.push((prc, hid));
+                            }
+                        }
+                    }
+                }
+                AdaptiveSubTab::Tools => {
+                    let copy_rc = pt(cust_rc.right - s(124, dpi), cust_y + s(5, dpi), s(114, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, copy_rc, "Copy ALL_PROXY", ButtonKind::Accent, data.hovered == Some(HitId::CopyProxyEnv), data.pressed == Some(HitId::CopyProxyEnv), false, dpi, f_small, pal);
+                    data.hits.push((copy_rc, HitId::CopyProxyEnv));
+
+                    let port_lbl = if data.state.adaptive.local_proxy_port >= 1024 {
+                        format!("Port: :{}", data.state.adaptive.local_proxy_port)
+                    } else {
+                        "Port: Auto".to_string()
+                    };
+                    let port_rc = pt(copy_rc.left - s(100, dpi), cust_y + s(5, dpi), s(94, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, port_rc, &port_lbl, ButtonKind::Standard, data.hovered == Some(HitId::ToggleFixedProxyPort), data.pressed == Some(HitId::ToggleFixedProxyPort), false, dpi, f_small, pal);
+                    data.hits.push((port_rc, HitId::ToggleFixedProxyPort));
+
+                    let ry0 = cust_y + s(34, dpi);
+                    let proxy_desc = match active_adaptive_proxy_port() {
+                        Some(p) => format!("HTTP + SOCKS5h live on 127.0.0.1:{p}"),
+                        None if data.state.adaptive.local_proxy_port >= 1024 => {
+                            format!("HTTP + SOCKS5h configured on 127.0.0.1:{}", data.state.adaptive.local_proxy_port)
+                        }
+                        None => "HTTP + SOCKS5h proxy ready (auto port when active)".to_string(),
+                    };
+                    cv.text_line(pt(cust_rc.left + s(12, dpi), ry0, pane_w - s(200, dpi), s(26, dpi)), &proxy_desc, pal.text_sec, f_small, 0);
+                    let imp_rc = pt(cust_rc.right - s(178, dpi), ry0 + s(2, dpi), s(80, dpi), s(22, dpi));
+                    draw_fluent_button(&mut cv, imp_rc, "Import .txt", ButtonKind::Standard, data.hovered == Some(HitId::ImportRulelist), data.pressed == Some(HitId::ImportRulelist), false, dpi, f_small, pal);
+                    data.hits.push((imp_rc, HitId::ImportRulelist));
+                    let exp_rc = pt(cust_rc.right - s(92, dpi), ry0 + s(2, dpi), s(80, dpi), s(22, dpi));
+                    draw_fluent_button(&mut cv, exp_rc, "Export .txt", ButtonKind::Standard, data.hovered == Some(HitId::ExportRulelist), data.pressed == Some(HitId::ExportRulelist), false, dpi, f_small, pal);
+                    data.hits.push((exp_rc, HitId::ExportRulelist));
+
+                    let ry1 = cust_y + s(64, dpi);
+                    let lock_n = data.state.adaptive.locked_apps.len();
+                    let lock_desc = if lock_n == 0 {
+                        "Per-app WFP leak lock: none (0 apps restricted)".to_string()
+                    } else {
+                        let first = std::path::Path::new(&data.state.adaptive.locked_apps[0])
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&data.state.adaptive.locked_apps[0]);
+                        format!("Per-app WFP lock: {lock_n} app(s) (e.g. {first})")
+                    };
+                    cv.text_line(pt(cust_rc.left + s(12, dpi), ry1, pane_w - s(172, dpi), s(26, dpi)), &lock_desc, pal.text_sec, f_small, 0);
+                    let lock_rc = pt(cust_rc.right - s(if lock_n > 0 { 150 } else { 92 }, dpi), ry1 + s(2, dpi), s(80, dpi), s(22, dpi));
+                    draw_fluent_button(&mut cv, lock_rc, "Lock .exe", ButtonKind::Standard, data.hovered == Some(HitId::AddLockedApp), data.pressed == Some(HitId::AddLockedApp), false, dpi, f_small, pal);
+                    data.hits.push((lock_rc, HitId::AddLockedApp));
+                    if lock_n > 0 {
+                        let clr_rc = pt(cust_rc.right - s(64, dpi), ry1 + s(2, dpi), s(52, dpi), s(22, dpi));
+                        draw_fluent_button(&mut cv, clr_rc, "Clear", ButtonKind::Subtle, data.hovered == Some(HitId::ClearLockedApps), data.pressed == Some(HitId::ClearLockedApps), false, dpi, f_small, pal);
+                        data.hits.push((clr_rc, HitId::ClearLockedApps));
+                    }
                 }
             }
 
@@ -2837,18 +3085,50 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 save_adaptive_edit(data, next);
             }
         }
+        HitId::AdaptiveSubRules => {
+            data.state.adaptive_subtab = AdaptiveSubTab::Rules;
+        }
+        HitId::AdaptiveSubRecent => {
+            data.state.adaptive_subtab = AdaptiveSubTab::Recent;
+            data.state.recent_cache = snapshot_recent_adaptive_routes();
+            let pages = data.state.recent_cache.len().div_ceil(2);
+            data.state.recent_page = data.state.recent_page.min(pages.saturating_sub(1));
+        }
+        HitId::AdaptiveSubTools => {
+            data.state.adaptive_subtab = AdaptiveSubTab::Tools;
+        }
         HitId::AddCustomRule => {
-            if let Some((pat, plane)) = prompt_custom_rule(hwnd) {
+            if let Some((pat, plane, target_vpn)) = prompt_custom_rule(hwnd) {
                 let mut next = data.state.adaptive.clone();
                 if let Some(existing) = next.custom_rules.iter_mut().find(|rule| rule.pattern == pat) {
                     existing.plane = plane;
+                    existing.target_vpn = target_vpn.clone();
                 } else {
-                    next.custom_rules.push(DomainRule { pattern: pat.clone(), plane });
+                    next.custom_rules.push(DomainRule {
+                        pattern: pat.clone(),
+                        plane,
+                        target_vpn: target_vpn.clone(),
+                    });
                 }
                 next.enabled = true;
                 if save_adaptive_edit(data, next) {
-                    data.state.status_banner = Some((format!("Saved rule: {pat} → {}", plane.short_label()), false));
+                    let via = match (plane, target_vpn.as_deref()) {
+                        (AdaptivePlane::Vpn, Some(pin)) => format!("VPN ({pin})"),
+                        _ => plane.short_label().to_string(),
+                    };
+                    data.state.status_banner = Some((format!("Saved rule: {pat} → {via}"), false));
                 }
+            }
+        }
+        HitId::TestDomainRule => {
+            if let Some(host) = prompt_test_domain(hwnd) {
+                let dec = resolve_route(&host, &data.state.adaptive);
+                let via = match (dec.plane, dec.target_vpn.as_deref()) {
+                    (AdaptivePlane::Vpn, Some(pin)) => format!("VPN ({pin})"),
+                    _ => dec.plane.short_label().to_string(),
+                };
+                data.state.status_banner =
+                    Some((format!("Test '{host}' → {via} ({})", dec.source), false));
             }
         }
         HitId::CustomPrevPage => data.state.custom_page = data.state.custom_page.saturating_sub(1),
@@ -2857,6 +3137,9 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             let mut next = data.state.adaptive.clone();
             if let Some(rule) = next.custom_rules.get_mut(idx) {
                 rule.plane = rule.plane.next();
+                if rule.plane != AdaptivePlane::Vpn {
+                    rule.target_vpn = None;
+                }
                 for _ in 0..2 {
                     match rule.plane {
                         AdaptivePlane::Warp if !is_native_warp_provisioned() => (),
@@ -2864,6 +3147,9 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                         _ => break,
                     }
                     rule.plane = rule.plane.next();
+                }
+                if rule.plane != AdaptivePlane::Vpn {
+                    rule.target_vpn = None;
                 }
                 save_adaptive_edit(data, next);
             }
@@ -2876,6 +3162,182 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 if save_adaptive_edit(data, next) {
                     data.state.custom_page = data.state.custom_page.min(pages.saturating_sub(1));
                 }
+            }
+        }
+        HitId::RecentRefresh => {
+            data.state.recent_cache = snapshot_recent_adaptive_routes();
+            let pages = data.state.recent_cache.len().div_ceil(2);
+            data.state.recent_page = data.state.recent_page.min(pages.saturating_sub(1));
+        }
+        HitId::RecentPrevPage => data.state.recent_page = data.state.recent_page.saturating_sub(1),
+        HitId::RecentNextPage => data.state.recent_page = data.state.recent_page.saturating_add(1),
+        HitId::RecentPin(idx, plane) => {
+            let Some(host) = data.state.recent_cache.get(idx).map(|ev| ev.host.clone()) else {
+                return;
+            };
+            let Some(pat) = normalize_domain_pattern(&host) else {
+                return;
+            };
+            let mut next = data.state.adaptive.clone();
+            if let Some(existing) = next.custom_rules.iter_mut().find(|rule| rule.pattern == pat) {
+                existing.plane = plane;
+                existing.target_vpn = None;
+            } else {
+                next.custom_rules.push(DomainRule {
+                    pattern: pat.clone(),
+                    plane,
+                    target_vpn: None,
+                });
+            }
+            next.enabled = true;
+            if save_adaptive_edit(data, next) {
+                data.state.status_banner =
+                    Some((format!("Pinned {pat} → {}", plane.short_label()), false));
+            }
+        }
+        HitId::ToggleFixedProxyPort => {
+            let mut next = data.state.adaptive.clone();
+            next.local_proxy_port = if next.local_proxy_port >= 1024 { 0 } else { 10808 };
+            if save_adaptive_edit(data, next) {
+                let msg = if data.state.adaptive.local_proxy_port >= 1024 {
+                    format!(
+                        "Fixed HTTP+SOCKS5 port set to 127.0.0.1:{}",
+                        data.state.adaptive.local_proxy_port
+                    )
+                } else {
+                    "Local proxy port set to Auto (ephemeral)".to_string()
+                };
+                data.state.status_banner = Some((msg, false));
+            }
+        }
+        HitId::CopyProxyEnv => {
+            let port = active_adaptive_proxy_port()
+                .or_else(|| {
+                    (data.state.adaptive.local_proxy_port >= 1024)
+                        .then_some(data.state.adaptive.local_proxy_port)
+                })
+                .unwrap_or(10808);
+            let env_line = format!("ALL_PROXY=socks5h://127.0.0.1:{port}");
+            crate::copy_text_to_clipboard(hwnd, &env_line);
+            data.state.status_banner = Some((format!("Copied: {env_line}"), false));
+        }
+        HitId::ImportRulelist => {
+            if let Some(path) = pick_single_open_file(
+                hwnd,
+                "Import Adaptive Rulelist",
+                "Rulelists (*.txt;*.rules)\0*.txt;*.rules\0All Files (*.*)\0*.*\0\0",
+            ) {
+                match std::fs::read_to_string(&path) {
+                    Ok(raw) if raw.len() <= 512 * 1024 => {
+                        let bare_plane = if is_native_warp_provisioned() {
+                            AdaptivePlane::Warp
+                        } else if vpn_lane_configured(&load_vpn_pool()) {
+                            AdaptivePlane::Vpn
+                        } else {
+                            AdaptivePlane::Direct
+                        };
+                        let mut next = data.state.adaptive.clone();
+                        let count = next.import_plain_rulelist(&raw, bare_plane);
+                        if count == 0 {
+                            data.state.status_banner =
+                                Some(("No valid domain or CIDR entries found in file.".into(), true));
+                        } else {
+                            next.enabled = true;
+                            if save_adaptive_edit(data, next) {
+                                data.state.status_banner =
+                                    Some((format!("Imported {count} Adaptive rule(s)."), false));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        data.state.status_banner =
+                            Some(("Rulelist file too large (max 512 KB).".into(), true));
+                    }
+                    Err(e) => {
+                        data.state.status_banner = Some((format!("Read failed: {e}"), true));
+                    }
+                }
+            }
+        }
+        HitId::ExportRulelist => {
+            if let Some(path) = pick_single_save_file(
+                hwnd,
+                "Export Adaptive Rulelist",
+                "Rulelist (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0",
+                "txt",
+                "larp-rules.txt",
+            ) {
+                let text = data.state.adaptive.export_plain_rulelist();
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        data.state.status_banner = Some((
+                            format!("Exported {} rule(s).", data.state.adaptive.custom_rules.len()),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        data.state.status_banner = Some((format!("Export failed: {e}"), true));
+                    }
+                }
+            }
+        }
+        HitId::AddLockedApp => {
+            if let Some(path) = pick_single_open_file(
+                hwnd,
+                "Select Application Executable to Lock to VPN/WARP",
+                "Executables (*.exe)\0*.exe\0\0",
+            ) {
+                let app_str = path.to_string_lossy().trim().to_string();
+                if app_str.is_empty() {
+                    return;
+                }
+                let mut next = data.state.adaptive.clone();
+                if !next
+                    .locked_apps
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&app_str))
+                {
+                    next.locked_apps.push(app_str.clone());
+                }
+                if save_adaptive_edit(data, next) {
+                    if data.state.killswitch_installed {
+                        let pool_str = vpn_pool_path().to_string_lossy().into_owned();
+                        let rules_str = adaptive_rules_path().to_string_lossy().into_owned();
+                        let args = format!(
+                            "--sync-killswitch-state --pool-path {} --rules-path {}",
+                            quote_win_arg(&pool_str),
+                            quote_win_arg(&rules_str)
+                        );
+                        let _ = launch_elevated_self(hwnd, &args);
+                        data.state.status_banner =
+                            Some(("Locked app added & syncing WFP Kill Switch...".into(), false));
+                    } else {
+                        data.state.status_banner = Some((
+                            "App added. Enable WFP Kill Switch in Network & Rules to enforce.".into(),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+        HitId::ClearLockedApps => {
+            let mut next = data.state.adaptive.clone();
+            if next.locked_apps.is_empty() {
+                return;
+            }
+            next.locked_apps.clear();
+            if save_adaptive_edit(data, next) {
+                if data.state.killswitch_installed {
+                    let pool_str = vpn_pool_path().to_string_lossy().into_owned();
+                    let rules_str = adaptive_rules_path().to_string_lossy().into_owned();
+                    let args = format!(
+                        "--sync-killswitch-state --pool-path {} --rules-path {}",
+                        quote_win_arg(&pool_str),
+                        quote_win_arg(&rules_str)
+                    );
+                    let _ = launch_elevated_self(hwnd, &args);
+                }
+                data.state.status_banner = Some(("Cleared per-app WFP locks.".into(), false));
             }
         }
         HitId::InstallWarp => {
@@ -3683,7 +4145,10 @@ mod tests {
             killswitch_installed: false,
             file_assoc_enabled: false,
             adaptive: AdaptiveConfig::default(),
+            adaptive_subtab: AdaptiveSubTab::Rules,
             custom_page: 0,
+            recent_page: 0,
+            recent_cache: Vec::new(),
             pool: Vec::new(),
             existing_pool_count: 0,
             pool_rtts: HashMap::new(),
@@ -3806,5 +4271,14 @@ mod tests {
             st.status_banner.as_ref().unwrap().0,
             "AmneziaWG installed — ready to configure."
         );
+    }
+
+    #[test]
+    fn adaptive_subtabs_start_on_rules_and_preserve_page_bounds() {
+        let mut st = sample_state();
+        assert_eq!(st.adaptive_subtab, AdaptiveSubTab::Rules);
+        assert_eq!(st.recent_page, 0);
+        st.adaptive_subtab = AdaptiveSubTab::Tools;
+        assert_eq!(st.adaptive_subtab, AdaptiveSubTab::Tools);
     }
 }

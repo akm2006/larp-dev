@@ -12,6 +12,7 @@ use crate::killswitch::{
 };
 use crate::masque::run_masque_service;
 use crate::ovpn_svc::{is_valid_tunnel_name, run_ovpn_service};
+use crate::rules::{adaptive_rules_path, AdaptiveConfig};
 use crate::pool::{
     load_vpn_pool_from, resolve_endpoint_addrs, save_vpn_pool_to, vpn_pool_path, TunnelEngine,
     VpnServer,
@@ -64,8 +65,8 @@ use windows::Win32::System::Services::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, OpenProcessToken};
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_DONTADDTORECENT, OFN_EXPLORER,
+    OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Shell::{
     SHChangeNotify, ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS,
@@ -953,6 +954,61 @@ pub fn pick_conf_files(hwnd: HWND) -> Vec<PathBuf> {
     }
 }
 
+pub fn pick_single_open_file(hwnd: HWND, title: &str, filter_pairs: &str) -> Option<PathBuf> {
+    let filter: Vec<u16> = filter_pairs.encode_utf16().collect();
+    let wtitle = to_wide(title);
+    let mut file_buf = vec![0u16; 4096];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(wtitle.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    unsafe {
+        GetOpenFileNameW(&mut ofn)
+            .as_bool()
+            .then(|| parse_open_filename_buffer(&file_buf).into_iter().next())
+            .flatten()
+    }
+}
+
+pub fn pick_single_save_file(
+    hwnd: HWND,
+    title: &str,
+    filter_pairs: &str,
+    default_ext: &str,
+    default_name: &str,
+) -> Option<PathBuf> {
+    let filter: Vec<u16> = filter_pairs.encode_utf16().collect();
+    let wtitle = to_wide(title);
+    let wext = to_wide(default_ext);
+    let mut file_buf = vec![0u16; 4096];
+    for (dst, src) in file_buf.iter_mut().zip(default_name.encode_utf16()) {
+        *dst = src;
+    }
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(wtitle.as_ptr()),
+        lpstrDefExt: PCWSTR(wext.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_DONTADDTORECENT,
+        ..Default::default()
+    };
+    unsafe {
+        GetSaveFileNameW(&mut ofn)
+            .as_bool()
+            .then(|| parse_open_filename_buffer(&file_buf).into_iter().next())
+            .flatten()
+    }
+}
+
 /// Quotes an argument accurately per Win32 CommandLineToArgvW backslash/quote rules.
 pub fn quote_win_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
@@ -1305,11 +1361,9 @@ pub fn run_sync_service_host(pool_path: &Path) -> Result<(), String> {
             if !candidates.contains(&entry.service_name) {
                 candidates.push(entry.service_name.clone());
             }
-            if entry.engine == TunnelEngine::NativeWg {
-                let sec = format!("{}_sec", entry.service_name);
-                if !candidates.contains(&sec) {
-                    candidates.push(sec);
-                }
+            let sec = format!("{}_sec", entry.service_name);
+            if !candidates.contains(&sec) {
+                candidates.push(sec);
             }
         }
     }
@@ -1336,7 +1390,35 @@ pub fn run_sync_service_host(pool_path: &Path) -> Result<(), String> {
     result
 }
 
-fn write_killswitch_state_from_pool(pool: &[VpnServer]) {
+fn load_validated_locked_apps(rules_path: Option<&Path>) -> Vec<String> {
+    let path = rules_path
+        .map(PathBuf::from)
+        .unwrap_or_else(adaptive_rules_path);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for app in AdaptiveConfig::parse(&raw).locked_apps {
+        let trimmed = app.trim();
+        let p = Path::new(trimmed);
+        if trimmed.is_empty()
+            || trimmed.contains(['\r', '\n', '\0'])
+            || !p.is_absolute()
+            || !p.is_file()
+        {
+            continue;
+        }
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn write_killswitch_state_from_pool(pool: &[VpnServer], rules_path: Option<&Path>) {
     let mut endpoints: Vec<IpAddr> = Vec::new();
     for s in pool {
         for addr in resolve_endpoint_addrs(&s.endpoint_ip, s.endpoint_port) {
@@ -1347,10 +1429,29 @@ fn write_killswitch_state_from_pool(pool: &[VpnServer]) {
     }
     let rules = KillSwitchRules {
         allow_warp: true,
+        global_block: true,
         endpoints,
+        locked_apps: load_validated_locked_apps(rules_path),
     };
     let text = serialize_killswitch_state(&rules);
     let _ = fs::write(killswitch_state_path(), text);
+}
+
+pub fn run_sync_killswitch_state(pool_path: &Path, rules_path: Option<&Path>) -> Result<(), String> {
+    if query_state(SVC_KILLSWITCH) == SvcState::Missing {
+        return Err("WFP Kill Switch service is not provisioned yet".to_string());
+    }
+    let pool = load_vpn_pool_from(pool_path);
+    write_killswitch_state_from_pool(&pool, rules_path);
+    if matches!(
+        query_state(SVC_KILLSWITCH),
+        SvcState::Running | SvcState::Pending
+    ) {
+        let _ = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6));
+    }
+    append_setup_log("Synced killswitch.state endpoints and Per-App Leak Lock rules");
+    notify_running_tray_reload();
+    Ok(())
 }
 
 fn notify_running_tray_reload() {
@@ -1528,15 +1629,24 @@ pub fn run_import(
                 ));
             }
             let svc_name = service_name_for(TunnelEngine::OpenVpn, &tunnel_name);
+            let svc_sec = format!("{svc_name}_sec");
             let ovpn_dst = pd_dir.join(format!("{tunnel_name}.ovpn"));
             let _ = stop_service_and_wait(&svc_name, Duration::from_secs(8));
+            let _ = stop_service_and_wait(&svc_sec, Duration::from_secs(8));
             fs::write(&ovpn_dst, &parsed.sanitized_text)
                 .map_err(|e| format!("Failed writing {}: {e}", ovpn_dst.display()))?;
             let bin_cmd = format!("\"{}\" --ovpn-service {tunnel_name}", svc_host.display());
+            let bin_sec = format!("\"{}\" --ovpn-service-sec {tunnel_name}", svc_host.display());
             create_or_update_demand_service(
                 &svc_name,
                 &format!("LARP OpenVPN Tunnel ({})", parsed.label),
                 &bin_cmd,
+                user_sid,
+            )?;
+            create_or_update_demand_service(
+                &svc_sec,
+                &format!("LARP Adaptive OpenVPN ({})", parsed.label),
+                &bin_sec,
                 user_sid,
             )?;
             (parsed, svc_name)
@@ -1616,14 +1726,16 @@ pub fn run_import(
     }
 
     for svc in &imported_services {
-        if query_state(svc) != SvcState::Stopped {
-            if let Err(e) = stop_service_and_wait(svc, Duration::from_secs(8)) {
-                append_setup_log(&format!("Final stop sweep warning for {svc}: {e}"));
+        for target_svc in [svc.as_str(), &format!("{svc}_sec")] {
+            if !matches!(query_state(target_svc), SvcState::Stopped | SvcState::Missing) {
+                if let Err(e) = stop_service_and_wait(target_svc, Duration::from_secs(8)) {
+                    append_setup_log(&format!("Final stop sweep warning for {target_svc}: {e}"));
+                }
             }
         }
     }
 
-    write_killswitch_state_from_pool(&pool);
+    write_killswitch_state_from_pool(&pool, None);
     save_vpn_pool_to(pool_path, &pool)?;
     notify_running_tray_reload();
     Ok(())
@@ -1639,7 +1751,10 @@ fn managed_tunnel_name(server: &VpnServer) -> Result<String, String> {
 
 fn remove_managed_tunnel(server: &VpnServer, tunnel: &str) -> Result<(), String> {
     match server.engine {
-        TunnelEngine::OpenVpn => delete_service_if_exists(&server.service_name),
+        TunnelEngine::OpenVpn => {
+            delete_service_if_exists(&format!("{}_sec", server.service_name))?;
+            delete_service_if_exists(&server.service_name)
+        }
         TunnelEngine::NativeWg => {
             delete_service_if_exists(&format!("{}_sec", server.service_name))?;
             delete_service_if_exists(&server.service_name)
@@ -1683,9 +1798,12 @@ pub fn run_remove(id: &str, pool_path: &Path) -> Result<(), String> {
     for extension in files {
         remove_file_if_present(&config_dir.join(format!("{tunnel}.{extension}")))?;
     }
+    if server.engine == TunnelEngine::OpenVpn {
+        remove_file_if_present(&config_dir.join(format!("{tunnel}_sec.ovpn.log")))?;
+    }
     pool.remove(idx);
     save_vpn_pool_to(pool_path, &pool)?;
-    write_killswitch_state_from_pool(&pool);
+    write_killswitch_state_from_pool(&pool, None);
     notify_running_tray_reload();
     append_setup_log(&format!("Removed tunnel {id}"));
     Ok(())
@@ -3079,19 +3197,23 @@ fn upgrade_native_pool(user_sid: &str, pool_path: &Path) -> Result<(), String> {
             append_setup_log(&format!("Native upgrade completed; could not remove old service {service}: {error}"));
         }
     }
-    write_killswitch_state_from_pool(&pool);
+    write_killswitch_state_from_pool(&pool, None);
     notify_running_tray_reload();
     Ok(())
 }
 
-pub fn run_enable_killswitch(user_sid: &str, pool_path: &Path) -> Result<(), String> {
+pub fn run_enable_killswitch(
+    user_sid: &str,
+    pool_path: &Path,
+    rules_path: Option<&Path>,
+) -> Result<(), String> {
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
     }
     let pd_dir = ensure_locked_programdata_dir()?;
     let svc_host = sync_locked_service_host_binary(&pd_dir)?;
     let pool = load_vpn_pool_from(pool_path);
-    write_killswitch_state_from_pool(&pool);
+    write_killswitch_state_from_pool(&pool, rules_path);
     let bin_cmd = format!("\"{}\" --killswitch-service", svc_host.display());
     create_or_update_demand_service(
         SVC_KILLSWITCH,
@@ -3442,11 +3564,13 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut disable_warp = false;
     let mut enable_killswitch = false;
     let mut disable_killswitch = false;
+    let mut sync_killswitch_state = false;
     let mut uninstall = false;
     let mut force_mtu = false;
     let mut show_wizard = false;
     let mut show_flyout = false;
     let mut ovpn_service: Option<String> = None;
+    let mut ovpn_service_sec: Option<String> = None;
     let mut wg_service: Option<String> = None;
     let mut wg_service_sec: Option<String> = None;
     let mut masque_service = false;
@@ -3454,6 +3578,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut ovpn_auth_file: Option<PathBuf> = None;
     let mut user_sid: Option<String> = None;
     let mut pool_path: Option<PathBuf> = None;
+    let mut rules_path: Option<PathBuf> = None;
     let mut open_files: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -3462,6 +3587,13 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             "--ovpn-service" => {
                 if let Some(name) = args.get(i + 1) {
                     ovpn_service = Some(name.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--ovpn-service-sec" => {
+                if let Some(name) = args.get(i + 1) {
+                    ovpn_service_sec = Some(name.clone());
                     i += 2;
                     continue;
                 }
@@ -3566,6 +3698,13 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
                     continue;
                 }
             }
+            "--rules-path" => {
+                if let Some(v) = args.get(i + 1) {
+                    rules_path = Some(PathBuf::from(v));
+                    i += 2;
+                    continue;
+                }
+            }
             "--mtu-1280" => force_mtu = true,
             "--enable-warp" => enable_warp = true,
             "--provision-warp" => provision_warp = true,
@@ -3582,6 +3721,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             }
             "--rescan-warp" => rescan_warp = true,
             "--sync-service-host" => sync_service_host = true,
+            "--sync-killswitch-state" => sync_killswitch_state = true,
             "--upgrade-native-pool" => upgrade_native = true,
             "--install-ovpn-headless" => install_ovpn_headless = true,
             "--install-awg-headless" => install_awg_headless = true,
@@ -3604,7 +3744,10 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     }
 
     if let Some(ref tunnel_name) = ovpn_service {
-        return Some(CliStartupAction::Exit(run_ovpn_service(tunnel_name)));
+        return Some(CliStartupAction::Exit(run_ovpn_service(tunnel_name, false)));
+    }
+    if let Some(ref tunnel_name) = ovpn_service_sec {
+        return Some(CliStartupAction::Exit(run_ovpn_service(tunnel_name, true)));
     }
     if let Some(ref tunnel_name) = wg_service {
         return Some(CliStartupAction::Exit(run_wg_service(tunnel_name, false)));
@@ -3720,7 +3863,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             );
         }
         if combined.is_ok() && enable_killswitch {
-            combined = run_enable_killswitch(sid, &resolved_pool);
+            combined = run_enable_killswitch(sid, &resolved_pool, rules_path.as_deref());
         }
         combined
     } else if upgrade_native {
@@ -3732,6 +3875,8 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
         run_rescan_warp()
     } else if sync_service_host {
         run_sync_service_host(&resolved_pool)
+    } else if sync_killswitch_state {
+        run_sync_killswitch_state(&resolved_pool, rules_path.as_deref())
     } else if install_ovpn_headless {
         run_install_ovpn_headless()
     } else if install_awg_headless {
