@@ -18,12 +18,12 @@ use crate::pool::{
 };
 use crate::scm::{
     create_or_update_demand_service, delete_service_if_exists, get_service_sddl,
-    grant_user_service_control_sddl, query_state, set_service_sddl, start_service_and_wait, stop_service_and_wait,
-    SvcState,
+    grant_user_service_control_sddl, query_state, set_service_demand_start, set_service_sddl,
+    start_service_and_wait, stop_service_and_wait, SvcState,
 };
 use crate::warp_native::{
-    is_native_warp_provisioned, load_warp_account, provision_native_warp, rescan_native_warp_endpoint,
-    warp_wg_conf_path,
+    current_native_warp_endpoint, is_native_warp_provisioned, load_warp_account,
+    provision_native_warp, rank_warp_endpoints, set_native_warp_endpoint, warp_wg_conf_path,
 };
 use crate::wgnt::run_wg_service;
 use std::ffi::c_void;
@@ -1235,6 +1235,15 @@ fn sync_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
     replace_protected_file(dst, &bytes)
 }
 
+const HKLM_LARP_KEY: &str = r"SOFTWARE\LARP";
+const SVC_HOST_SHA_VAL: &str = "SvcHostSha256";
+const CF_WARP_MSI_URL: &str =
+    "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi";
+const CF_WARP_ALLOWED_HOSTS: &[&str] = &[
+    "1111-releases.cloudflareclient.com",
+    "downloads.cloudflareclient.com",
+];
+
 /// Copies the running exe + embedded driver DLLs into ACL-locked `C:\ProgramData\LARP` so LOCALSYSTEM services never load user-writable binaries.
 fn sync_locked_service_host_binary(_pd_dir: &Path) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
@@ -1246,7 +1255,85 @@ fn sync_locked_service_host_binary(_pd_dir: &Path) -> Result<PathBuf, String> {
     if let Some(wt_dll) = wintun_dll_path() {
         sync_file_atomically(&wt_dll, Path::new(PROGRAMDATA_WINTUN_DLL))?;
     }
+    if let Ok(sha) = sha256_file_hex(&dst) {
+        let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(SVC_HOST_SHA_VAL), &sha);
+    }
     Ok(dst)
+}
+
+pub fn is_service_host_outdated() -> bool {
+    let pool = load_vpn_pool_from(&vpn_pool_path());
+    let has_larp_hosted = [
+        SVC_NATIVE_WARP,
+        SVC_NATIVE_WARP_SEC,
+        SVC_MASQUE_WARP,
+        SVC_KILLSWITCH,
+    ]
+    .into_iter()
+    .any(|svc| query_state(svc) != SvcState::Missing)
+        || pool.iter().any(|entry| {
+            matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
+                && query_state(&entry.service_name) != SvcState::Missing
+        });
+    if !has_larp_hosted {
+        return false;
+    }
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(cur_sha) = sha256_file_hex(&cur) else {
+        return false;
+    };
+    let Some(recorded) = read_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(SVC_HOST_SHA_VAL))
+    else {
+        return true;
+    };
+    !recorded.eq_ignore_ascii_case(&cur_sha)
+}
+
+pub fn run_sync_service_host(pool_path: &Path) -> Result<(), String> {
+    let pd_dir = ensure_locked_programdata_dir()?;
+    let pool = load_vpn_pool_from(pool_path);
+    let mut candidates: Vec<String> = vec![
+        SVC_NATIVE_WARP_SEC.to_string(),
+        SVC_NATIVE_WARP.to_string(),
+        SVC_MASQUE_WARP.to_string(),
+        SVC_KILLSWITCH.to_string(),
+    ];
+    for entry in &pool {
+        if matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn) {
+            if !candidates.contains(&entry.service_name) {
+                candidates.push(entry.service_name.clone());
+            }
+            if entry.engine == TunnelEngine::NativeWg {
+                let sec = format!("{}_sec", entry.service_name);
+                if !candidates.contains(&sec) {
+                    candidates.push(sec);
+                }
+            }
+        }
+    }
+    let mut to_restart = Vec::new();
+    for svc in &candidates {
+        if matches!(query_state(svc), SvcState::Running | SvcState::Pending) {
+            stop_service_and_wait(svc, Duration::from_secs(8))?;
+            to_restart.push(svc.clone());
+        }
+    }
+    sync_locked_service_host_binary(&pd_dir)?;
+    let mut result = Ok(());
+    for svc in to_restart.into_iter().rev() {
+        if let Err(err) = start_service_and_wait(&svc, Duration::from_secs(10)) {
+            let msg = format!("Could not restart {svc}: {err}");
+            result = Err(match result {
+                Ok(()) => msg,
+                Err(prior) => format!("{prior}. {msg}"),
+            });
+        }
+    }
+    append_setup_log("Synced service host binary and drivers into C:\\ProgramData\\LARP");
+    notify_running_tray_reload();
+    result
 }
 
 fn write_killswitch_state_from_pool(pool: &[VpnServer]) {
@@ -1493,7 +1580,7 @@ pub fn run_import(
                     .map_err(|e| format!("Failed writing {}: {e}", conf_dst.display()))?;
                 let conf_str = conf_dst.to_string_lossy().into_owned();
                 run_hidden(&exe, &["/installtunnelservice", &conf_str])?;
-                let _ = run_hidden(Path::new("sc.exe"), &["config", &svc_name, "start=", "demand"]);
+                let _ = set_service_demand_start(&svc_name);
                 if let Err(e) = stop_service_and_wait(&svc_name, Duration::from_secs(12)) {
                     append_setup_log(&format!("Warning stopping newly imported {svc_name}: {e}"));
                 }
@@ -1783,7 +1870,7 @@ pub fn run_enable_warp(user_sid: &str) -> Result<(), String> {
         fs::write(&bak_path, &current_sddl)
             .map_err(|e| format!("Failed saving SDDL backup: {e}"))?;
     }
-    let _ = run_hidden(Path::new("sc.exe"), &["config", SVC_CF_WARP, "start=", "demand"]);
+    let _ = set_service_demand_start(SVC_CF_WARP);
     let new_sddl = grant_user_service_control_sddl(&current_sddl, user_sid)?;
     set_service_sddl(SVC_CF_WARP, &new_sddl)?;
     disable_warp_gui_autostart_if_present(&pd_dir);
@@ -1822,23 +1909,16 @@ pub fn run_install_warp(user_sid: &str) -> Result<(), String> {
             }
         }
         if !installed {
-            let msi = std::env::temp_dir().join("larp_cf_warp.msi");
+            let pd_dir = ensure_locked_programdata_dir()?;
+            let tmp_dir = pd_dir.join("tmp");
+            fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("Failed creating staging dir {}: {e}", tmp_dir.display()))?;
+            let msi = tmp_dir.join("larp_cf_warp.msi");
+            let _msi_guard = TempFileGuard(msi.clone());
+            winhttp_download_file(CF_WARP_MSI_URL, CF_WARP_ALLOWED_HOSTS, &msi, 128 * 1024 * 1024)?;
+            verify_authenticode_signature(&msi)?;
             let msi_s = msi.to_string_lossy().into_owned();
-            let dl_script = format!(
-                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-                 Invoke-WebRequest -UseBasicParsing -Uri 'https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi' -OutFile '{}'",
-                msi_s.replace('\'', "''")
-            );
-            run_hidden(
-                Path::new("powershell.exe"),
-                &["-NoProfile", "-Command", &dl_script],
-            )?;
-            let msi_res = run_hidden(
-                Path::new("msiexec.exe"),
-                &["/i", &msi_s, "/qn", "/norestart"],
-            );
-            let _ = fs::remove_file(&msi);
-            msi_res?;
+            run_hidden(Path::new("msiexec.exe"), &["/i", &msi_s, "/qn", "/norestart"])?;
         }
     }
     run_enable_warp(user_sid)
@@ -2878,8 +2958,37 @@ pub fn run_rescan_warp() -> Result<(), String> {
     with_native_warp_stopped(|| {
         let pd_dir = ensure_locked_programdata_dir()?;
         sync_locked_service_host_binary(&pd_dir)?;
-        rescan_native_warp_endpoint()?;
-        Ok(())
+        let previous_ep = current_native_warp_endpoint();
+        let ranked = rank_warp_endpoints();
+        if ranked.is_empty() {
+            return Err("No edge responded to the scan. Kept the saved WARP endpoint.".to_string());
+        }
+        for (ep, rtt) in ranked.iter().take(3) {
+            set_native_warp_endpoint(ep)?;
+            if start_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(8)).is_ok() {
+                let mut verified_colo: Option<String> = None;
+                for delay_ms in [350u64, 650, 950] {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    if let Some(trace) = crate::probe::probe_trace() {
+                        if matches!(trace.warp.as_str(), "on" | "plus") {
+                            verified_colo = Some(trace.colo);
+                            break;
+                        }
+                    }
+                }
+                let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(8));
+                if let Some(colo) = verified_colo {
+                    append_setup_log(&format!(
+                        "Verified WARP edge {ep} ({rtt} ms median, colo={colo})"
+                    ));
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(ref prev) = previous_ep {
+            let _ = set_native_warp_endpoint(prev);
+        }
+        Err("No low-RTT edge completed a live WARP handshake; kept the saved endpoint.".to_string())
     })
 }
 
@@ -3036,11 +3145,15 @@ pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
 }
 
 fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
+    set_reg_sz(HKEY_CURRENT_USER, subkey, value_name, data)
+}
+
+fn set_reg_sz(root: HKEY, subkey: &str, value_name: Option<&str>, data: &str) -> Result<(), String> {
     unsafe {
         let mut hkey = HKEY::default();
         let wsub = to_wide(subkey);
         RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             PCWSTR(wsub.as_ptr()),
             0,
             PCWSTR::null(),
@@ -3320,6 +3433,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut renew_warp = false;
     let mut warp_license: Option<String> = None;
     let mut rescan_warp = false;
+    let mut sync_service_host = false;
     let mut upgrade_native = false;
     let mut install_ovpn_headless = false;
     let mut install_awg_headless = false;
@@ -3467,6 +3581,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
                 }
             }
             "--rescan-warp" => rescan_warp = true,
+            "--sync-service-host" => sync_service_host = true,
             "--upgrade-native-pool" => upgrade_native = true,
             "--install-ovpn-headless" => install_ovpn_headless = true,
             "--install-awg-headless" => install_awg_headless = true,
@@ -3615,6 +3730,8 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
         }
     } else if rescan_warp {
         run_rescan_warp()
+    } else if sync_service_host {
+        run_sync_service_host(&resolved_pool)
     } else if install_ovpn_headless {
         run_install_ovpn_headless()
     } else if install_awg_headless {

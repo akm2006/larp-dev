@@ -387,8 +387,19 @@ fn strip_port_from_ep(ep: &str) -> &str {
     ep
 }
 
-/// Probes curated Cloudflare WARP Anycast ingress ranges in parallel (~300 ms) and returns lowest-RTT `ip:2408`.
-pub fn scan_best_warp_endpoint() -> (String, Option<u32>) {
+/// Computes median RTT (ms) when at least 2 of 3 samples succeed; drops single-packet blips.
+pub fn median_rtt(samples: &[u32]) -> Option<u32> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    Some(sorted[sorted.len() / 2])
+}
+
+/// Probes curated Cloudflare WARP Anycast ingress ranges (3 ICMP samples each, >=2 replies)
+/// and returns reachable `ip:2408` endpoints sorted ascending by median RTT.
+pub fn rank_warp_endpoints() -> Vec<(String, u32)> {
     const CANDIDATES: &[&str] = &[
         "162.159.192.1",
         "162.159.192.2",
@@ -411,23 +422,26 @@ pub fn scan_best_warp_endpoint() -> (String, Option<u32>) {
         .map(|&ip_str| {
             std::thread::spawn(move || {
                 let ip: Ipv4Addr = ip_str.parse().unwrap();
-                let rtt = ping_ipv4(ip, 350);
-                (ip_str, rtt)
+                let mut samples = Vec::with_capacity(3);
+                for n in 0..3 {
+                    if n > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    if let Some(ms) = ping_ipv4(ip, 350) {
+                        samples.push(ms);
+                    }
+                }
+                median_rtt(&samples).map(|rtt| (format!("{ip_str}:2408"), rtt))
             })
         })
         .collect();
 
-    let mut best_ip = "162.159.193.10";
-    let mut best_rtt: Option<u32> = None;
-    for h in handles {
-        if let Ok((ip, Some(ms))) = h.join() {
-            if best_rtt.map_or(true, |cur| ms < cur) {
-                best_rtt = Some(ms);
-                best_ip = ip;
-            }
-        }
-    }
-    (format!("{best_ip}:2408"), best_rtt)
+    let mut ranked: Vec<(String, u32)> = handles
+        .into_iter()
+        .filter_map(|h| h.join().ok().flatten())
+        .collect();
+    ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
 }
 
 pub fn serialize_warp_account(acc: &WarpAccount) -> String {
@@ -602,8 +616,15 @@ pub fn provision_native_warp(license_key: Option<&str>) -> Result<WarpAccount, S
     Ok(acc)
 }
 
-/// Re-scans Cloudflare Anycast ingress IPs and updates `larp_warp.conf` endpoint.
-pub fn rescan_native_warp_endpoint() -> Result<(String, Option<u32>), String> {
+/// Reads the currently configured native WARP WireGuard endpoint from `warp_account.ini`.
+pub fn current_native_warp_endpoint() -> Option<String> {
+    let raw = fs::read_to_string(warp_account_path()).ok()?;
+    let ep = parse_warp_account(&raw).wg_endpoint;
+    (!ep.is_empty()).then_some(ep)
+}
+
+/// Atomically updates `wg_endpoint` in `warp_account.ini` and `larp_warp.conf`.
+pub fn set_native_warp_endpoint(endpoint: &str) -> Result<(), String> {
     let path = warp_account_path();
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("Native WARP not provisioned ({}): {e}", path.display()))?;
@@ -611,14 +632,8 @@ pub fn rescan_native_warp_endpoint() -> Result<(String, Option<u32>), String> {
     if acc.wg_private_key.is_empty() {
         return Err("Missing native WARP keypair".to_string());
     }
-    let (best_ep, rtt) = scan_best_warp_endpoint();
-    if rtt.is_none() {
-        return Err("No edge responded to the scan. Kept the saved WARP endpoint.".to_string());
-    }
-    acc.wg_endpoint = best_ep.clone();
-    write_warp_account_and_config(&acc)?;
-    append_warp_log(&format!("Rescanned native WARP endpoint -> {best_ep} ({rtt:?} ms)"));
-    Ok((best_ep, rtt))
+    acc.wg_endpoint = endpoint.to_string();
+    write_warp_account_and_config(&acc)
 }
 
 fn write_warp_account_and_config(acc: &WarpAccount) -> Result<(), String> {
@@ -723,5 +738,13 @@ mod tests {
         assert!(conf.contains("PrivateKey = PRIV="));
         assert!(conf.contains("172.16.0.2/32, 2606:4700:110::2/128"));
         assert!(conf.contains("Endpoint = 162.159.193.10:2408"));
+    }
+
+    #[test]
+    fn computes_median_rtt_and_requires_two_replies() {
+        assert_eq!(median_rtt(&[]), None);
+        assert_eq!(median_rtt(&[42]), None);
+        assert_eq!(median_rtt(&[40, 120]), Some(120));
+        assert_eq!(median_rtt(&[190, 38, 41]), Some(41));
     }
 }

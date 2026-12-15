@@ -19,9 +19,10 @@ use crate::rules::{
 use crate::scm::{query_state, SvcState};
 use crate::setup::{
     are_file_associations_registered, can_control_warp_without_admin, current_user_sid,
-    launch_elevated_self, launch_tracked_setup, launch_winget_install, open_url, pick_conf_files, quote_win_arg, SetupProcess,
-    register_file_associations, staged_files_engine_requirements, staged_files_need_ovpn_auth,
-    unregister_file_associations, warp_backend_status,
+    is_service_host_outdated, launch_elevated_self, launch_tracked_setup, launch_winget_install,
+    open_url, pick_conf_files, quote_win_arg, register_file_associations,
+    staged_files_engine_requirements, staged_files_need_ovpn_auth, unregister_file_associations,
+    warp_backend_status, SetupProcess,
 };
 use crate::warp_native::is_native_warp_provisioned;
 use std::collections::HashMap;
@@ -93,6 +94,7 @@ enum HitId {
     OptimizeOvpn,
     InstallAwg,
     OptimizeAwg,
+    SyncServiceHost,
     ToggleAdaptiveEnabled,
     PresetOff,
     PresetPrivacy,
@@ -154,6 +156,7 @@ pub struct WizardState {
     pub awg_installed: bool,
     pub ovpn_state: OvpnEngineState,
     pub awg_state: AwgEngineState,
+    pub svc_host_outdated: bool,
     pub legacy_idle_services: Vec<&'static str>,
     pub killswitch_installed: bool,
     pub file_assoc_enabled: bool,
@@ -194,6 +197,7 @@ impl WizardState {
         let awg_state = awg_engine_state();
         let ovpn_installed = ovpn_state != OvpnEngineState::NotInstalled;
         let awg_installed = awg_state != AwgEngineState::NotInstalled;
+        let svc_host_outdated = is_service_host_outdated();
         let legacy_idle_services = detect_legacy_idle_services();
         let killswitch_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
         let pool = load_vpn_pool();
@@ -220,6 +224,7 @@ impl WizardState {
             awg_installed,
             ovpn_state,
             awg_state,
+            svc_host_outdated,
             legacy_idle_services,
             killswitch_installed,
             file_assoc_enabled: are_file_associations_registered(),
@@ -297,6 +302,7 @@ impl WizardState {
         self.awg_state = awg_engine_state();
         self.ovpn_installed = self.ovpn_state != OvpnEngineState::NotInstalled;
         self.awg_installed = self.awg_state != AwgEngineState::NotInstalled;
+        self.svc_host_outdated = is_service_host_outdated();
         self.legacy_idle_services = detect_legacy_idle_services();
         self.killswitch_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
         self.file_assoc_enabled = are_file_associations_registered();
@@ -1375,7 +1381,34 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 }
             }
 
-            if !data.state.legacy_idle_services.is_empty() {
+            if data.state.svc_host_outdated {
+                let hy = top_y + s(378, dpi);
+                let hrc = pt(pane_x, hy, pane_w, s(36, dpi));
+                cv.round_box(hrc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                draw_status_dot(&mut cv, hrc.left + s(16, dpi), hy + s(18, dpi), s(6, dpi), pal.status_warn);
+                let bw = s(132, dpi);
+                let brc = pt(hrc.right - s(12, dpi) - bw, hy + s(5, dpi), bw, s(26, dpi));
+                cv.text_line(
+                    pt(hrc.left + s(28, dpi), hy + s(9, dpi), pane_w - bw - s(48, dpi), s(18, dpi)),
+                    "Service host binary outdated — sync C:\\ProgramData\\LARP\\larp-svc.exe",
+                    pal.status_warn,
+                    f_small,
+                    0,
+                );
+                draw_fluent_button(
+                    &mut cv,
+                    brc,
+                    "Sync Host (1 UAC)",
+                    ButtonKind::Standard,
+                    data.hovered == Some(HitId::SyncServiceHost),
+                    data.pressed == Some(HitId::SyncServiceHost),
+                    data.native_setup.is_some(),
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                data.hits.push((brc, HitId::SyncServiceHost));
+            } else if !data.state.legacy_idle_services.is_empty() {
                 let hy = top_y + s(378, dpi);
                 let hrc = pt(pane_x, hy, pane_w, s(36, dpi));
                 cv.round_box(hrc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
@@ -2706,7 +2739,8 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
         | HitId::InstallOvpn
         | HitId::OptimizeOvpn
         | HitId::InstallAwg
-        | HitId::OptimizeAwg => {
+        | HitId::OptimizeAwg
+        | HitId::SyncServiceHost => {
             if data.native_setup.is_some() { return; }
             let needs_sid = matches!(
                 hit,
@@ -2725,12 +2759,16 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             };
             let (args, progress) = match hit {
                 HitId::ProvisionWarp => (format!("--provision-warp --user-sid {sid}"), "Setting up Native WARP…"),
-                HitId::RescanWarp => ("--rescan-warp".to_owned(), "Scanning WARP endpoints…"),
+                HitId::RescanWarp => ("--rescan-warp".to_owned(), "Scanning & verifying WARP edges…"),
                 HitId::RenewWarp => (format!("--renew-native-warp --user-sid {sid}"), "Renewing Native WARP enrollment…"),
                 HitId::InstallOvpn => ("--install-ovpn-headless".to_owned(), "Downloading & installing Headless OpenVPN 2.7 DCO (1 UAC)…"),
                 HitId::OptimizeOvpn => ("--optimize-ovpn".to_owned(), "Stripping OpenVPN GUI & idle services…"),
                 HitId::InstallAwg => ("--install-awg-headless".to_owned(), "Downloading & installing Headless AmneziaWG 3.1 (1 UAC)…"),
                 HitId::OptimizeAwg => ("--optimize-awg".to_owned(), "Removing AmneziaWGManager idle service…"),
+                HitId::SyncServiceHost => {
+                    let pool = quote_win_arg(&vpn_pool_path().to_string_lossy());
+                    (format!("--sync-service-host --pool-path {pool}"), "Updating LARP service host binary (1 UAC)…")
+                }
                 _ => {
                     let pool = quote_win_arg(&vpn_pool_path().to_string_lossy());
                     (format!("--upgrade-native-pool --user-sid {sid} --pool-path {pool}"), "Upgrading WireGuard profiles…")
@@ -3395,6 +3433,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                             (Ok(0), HitId::OptimizeOvpn) => ("OpenVPN switched to Headless DCO — GUI & idle services removed.", false),
                             (Ok(0), HitId::InstallAwg) => ("Headless AmneziaWG 3.1 installed — zero manager service.", false),
                             (Ok(0), HitId::OptimizeAwg) => ("AmneziaWG switched to Headless — manager service removed.", false),
+                            (Ok(0), HitId::SyncServiceHost) => ("Service host binary updated to match LARP.", false),
                             (Ok(0), _) => ("WireGuard profile upgrade complete.", false),
                             (Ok(_), HitId::InstallOvpn) => ("OpenVPN headless install failed — check setup.log or install manually.", true),
                             (Ok(_), HitId::InstallAwg) => ("AmneziaWG headless install failed — check setup.log or install manually.", true),
@@ -3639,6 +3678,7 @@ mod tests {
             awg_installed: false,
             ovpn_state: OvpnEngineState::NotInstalled,
             awg_state: AwgEngineState::NotInstalled,
+            svc_host_outdated: false,
             legacy_idle_services: Vec::new(),
             killswitch_installed: false,
             file_assoc_enabled: false,

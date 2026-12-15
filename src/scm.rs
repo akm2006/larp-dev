@@ -24,9 +24,10 @@ use windows::Win32::System::Services::{
     QueryServiceStatus, SetServiceObjectSecurity, StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
     SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP,
     SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_DELETE_PENDING, SERVICE_NOTIFY_RUNNING,
-    SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_NOTIFY_STOPPED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_NOTIFY_STOPPED, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_WIN32_OWN_PROCESS, ENUM_SERVICE_TYPE,
+    SERVICE_ERROR,
 };
 use windows::Win32::System::Threading::{SleepEx, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -349,6 +350,34 @@ pub fn service_matches_expected(service_name: &str, expected_bin_path: &str) -> 
         let account = (*config).lpServiceStartName.to_string().unwrap_or_default();
         existing_command.eq_ignore_ascii_case(expected_bin_path)
             && account.eq_ignore_ascii_case("LocalSystem")
+    }
+}
+
+pub fn set_service_demand_start(service_name: &str) -> Result<(), String> {
+    unsafe {
+        let scm = ScHandle(
+            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map_err(|e| format!("OpenSCManager failed: {e}"))?,
+        );
+        let w_name = to_wide(service_name);
+        let svc = ScHandle(
+            OpenServiceW(scm.0, PCWSTR(w_name.as_ptr()), SERVICE_CHANGE_CONFIG)
+                .map_err(|e| format_win32_err("OpenService(CHANGE_CONFIG)", service_name, &e))?,
+        );
+        ChangeServiceConfigW(
+            svc.0,
+            ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR(SERVICE_NO_CHANGE),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+        .map_err(|e| format_win32_err("ChangeServiceConfigW(DEMAND)", service_name, &e))
     }
 }
 
@@ -685,5 +714,6 @@ mod tests {
             "LarpNonExistentAuditService_99999",
             r#""C:\ProgramData\LARP\larp-svc.exe" --wg-service larp_test"#
         ));
+        assert!(set_service_demand_start("LarpNonExistentAuditService_99999").is_err());
     }
 }

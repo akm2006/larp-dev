@@ -1,11 +1,11 @@
 use crate::config::{local_timestamp, openvpn_exe_path, to_wide, PROGRAMDATA_DIR};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR};
 use windows::Win32::System::Services::{
@@ -15,11 +15,14 @@ use windows::Win32::System::Services::{
     SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
     SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::System::Threading::{
+    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static OVPN_STOP_REQ: AtomicBool = AtomicBool::new(false);
+static OVPN_STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
 static OVPN_TUNNEL_NAME: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static OVPN_STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
@@ -73,6 +76,10 @@ unsafe extern "system" fn ovpn_ctrl_handler(
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             OVPN_STOP_REQ.store(true, Ordering::SeqCst);
+            let ev = OVPN_STOP_EVENT.load(Ordering::SeqCst);
+            if ev != 0 {
+                let _ = SetEvent(HANDLE(ev as *mut core::ffi::c_void));
+            }
             set_ovpn_status(SERVICE_STOP_PENDING, 8000, 0);
             NO_ERROR.0
         }
@@ -119,6 +126,16 @@ unsafe extern "system" fn ovpn_service_main(
             return;
         }
     };
+    let stop_ev = match CreateEventW(None, true, false, PCWSTR::null()) {
+        Ok(h) => h,
+        Err(e) => {
+            append_svc_log(&format!("CreateEventW(stop) failed: {e}"));
+            let _ = CloseHandle(exit_ev);
+            set_ovpn_status(SERVICE_STOPPED, 0, 5);
+            return;
+        }
+    };
+    OVPN_STOP_EVENT.store(stop_ev.0 as isize, Ordering::SeqCst);
 
     let ovpn_log = PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn.log"));
     append_svc_log(&format!(
@@ -145,6 +162,8 @@ unsafe extern "system" fn ovpn_service_main(
         Ok(c) => c,
         Err(e) => {
             append_svc_log(&format!("Failed spawning openvpn.exe: {e}"));
+            OVPN_STOP_EVENT.store(0, Ordering::SeqCst);
+            let _ = CloseHandle(stop_ev);
             let _ = CloseHandle(exit_ev);
             set_ovpn_status(SERVICE_STOPPED, 0, 5);
             return;
@@ -154,40 +173,31 @@ unsafe extern "system" fn ovpn_service_main(
     set_ovpn_status(SERVICE_RUNNING, 0, 0);
     let mut exit_code: u32 = 0;
 
-    loop {
-        if OVPN_STOP_REQ.load(Ordering::SeqCst) {
-            let _ = SetEvent(exit_ev);
-            let deadline = Instant::now();
-            while deadline.elapsed() < Duration::from_secs(6) {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                    Err(_) => break,
-                }
-            }
-            if let Ok(None) = child.try_wait() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            break;
-        }
+    if !OVPN_STOP_REQ.load(Ordering::SeqCst) {
+        let handles = [stop_ev, HANDLE(child.as_raw_handle())];
+        let _ = WaitForMultipleObjects(&handles, false, INFINITE);
+    }
 
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                if !st.success() {
-                    exit_code = st.code().unwrap_or(1) as u32;
-                    append_svc_log(&format!("{tunnel_name} exited unexpectedly: {st}"));
-                }
-                break;
+    if OVPN_STOP_REQ.load(Ordering::SeqCst) {
+        let _ = SetEvent(exit_ev);
+        let _ = WaitForSingleObject(HANDLE(child.as_raw_handle()), 6000);
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    } else {
+        match child.wait() {
+            Ok(st) if !st.success() => {
+                exit_code = st.code().unwrap_or(1) as u32;
+                append_svc_log(&format!("{tunnel_name} exited unexpectedly: {st}"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => {
-                exit_code = 1;
-                break;
-            }
+            Ok(_) => {}
+            Err(_) => exit_code = 1,
         }
     }
 
+    OVPN_STOP_EVENT.store(0, Ordering::SeqCst);
+    let _ = CloseHandle(stop_ev);
     let _ = CloseHandle(HANDLE(exit_ev.0));
     set_ovpn_status(SERVICE_STOPPED, 0, exit_code);
 }
@@ -200,6 +210,7 @@ pub fn run_ovpn_service(tunnel_name: &str) -> i32 {
     }
     *OVPN_TUNNEL_NAME.lock().unwrap() = tunnel_name.to_string();
     OVPN_STOP_REQ.store(false, Ordering::SeqCst);
+    OVPN_STOP_EVENT.store(0, Ordering::SeqCst);
 
     unsafe {
         let svc_name = format!("LarpOvpnTunnel${tunnel_name}");

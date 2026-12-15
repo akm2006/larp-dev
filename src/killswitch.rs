@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HANDLE, NO_ERROR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmSubLayerAdd0, FWPM_CONDITION_FLAGS, FWPM_CONDITION_INTERFACE_TYPE, FWPM_CONDITION_IP_PROTOCOL,
     FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
@@ -24,12 +24,14 @@ use windows::Win32::System::Services::{
     SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
     SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
 
 const KS_STATE_FILE: &str = "killswitch.state";
 const IF_TYPE_PROP_VIRTUAL: u32 = 53;
 const IF_TYPE_TUNNEL: u32 = 131;
 
 static KS_STOP_REQ: AtomicBool = AtomicBool::new(false);
+static KS_STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
 static KS_STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 const LARP_KS_SUBLAYER_GUID: GUID = GUID::from_u128(0x9b5a6842_3d81_48b0_a453_112233445566);
@@ -124,6 +126,10 @@ unsafe extern "system" fn ks_ctrl_handler(
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             KS_STOP_REQ.store(true, Ordering::SeqCst);
+            let ev = KS_STOP_EVENT.load(Ordering::SeqCst);
+            if ev != 0 {
+                let _ = SetEvent(HANDLE(ev as *mut core::ffi::c_void));
+            }
             set_ks_status(SERVICE_STOP_PENDING, 4000, 0);
             NO_ERROR.0
         }
@@ -409,6 +415,13 @@ unsafe extern "system" fn ks_service_main(
         return;
     }
 
+    let Ok(stop_ev) = CreateEventW(None, true, false, PCWSTR::null()) else {
+        let _ = FwpmEngineClose0(engine);
+        set_ks_status(SERVICE_STOPPED, 0, 5);
+        return;
+    };
+    KS_STOP_EVENT.store(stop_ev.0 as isize, Ordering::SeqCst);
+
     set_ks_status(SERVICE_RUNNING, 0, 0);
     append_ks_log(&format!(
         "Dynamic WFP killswitch engaged (allow_warp={}, endpoints={})",
@@ -416,10 +429,12 @@ unsafe extern "system" fn ks_service_main(
         rules.endpoints.len()
     ));
 
-    while !KS_STOP_REQ.load(Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(120));
+    if !KS_STOP_REQ.load(Ordering::SeqCst) {
+        let _ = WaitForSingleObject(stop_ev, INFINITE);
     }
 
+    KS_STOP_EVENT.store(0, Ordering::SeqCst);
+    let _ = CloseHandle(stop_ev);
     let _ = FwpmEngineClose0(engine);
     append_ks_log("Dynamic WFP killswitch released");
     set_ks_status(SERVICE_STOPPED, 0, 0);
