@@ -16,6 +16,11 @@ pub const SVC_NATIVE_WARP: &str = "LarpWgTunnel$larp_warp";
 pub const SVC_NATIVE_WARP_SEC: &str = "LarpWgTunnel$larp_warp_sec";
 pub const SVC_MASQUE_WARP: &str = "LarpMasqueTunnel$warp";
 pub const SVC_KILLSWITCH: &str = "LarpKillSwitch";
+pub const SVC_OPENVPN_LEGACY: &str = "OpenVPNService";
+pub const SVC_OPENVPN_INTERACTIVE: &str = "OpenVPNServiceInteractive";
+pub const SVC_AMNEZIAWG_MANAGER: &str = "AmneziaWGManager";
+pub const SVC_WIREGUARD_MANAGER: &str = "WireGuardManager";
+const OVPN_GUI_RUN_VALUE: &str = "OpenVPN-GUI";
 pub const PROGRAMDATA_DIR: &str = r"C:\ProgramData\LARP";
 pub const PROGRAMDATA_SVC_EXE: &str = r"C:\ProgramData\LARP\larp-svc.exe";
 pub const PROGRAMDATA_WG_DLL: &str = r"C:\ProgramData\LARP\wireguard.dll";
@@ -296,6 +301,142 @@ pub fn openvpn_exe_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn openvpn_gui_exe_path() -> Option<PathBuf> {
+    for candidate in [
+        r"C:\Program Files\OpenVPN\bin\openvpn-gui.exe",
+        r"C:\Program Files (x86)\OpenVPN\bin\openvpn-gui.exe",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OvpnEngineState {
+    NotInstalled,
+    GuiBloatPresent,
+    HeadlessReady,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AwgEngineState {
+    NotInstalled,
+    ManagerBloatPresent,
+    HeadlessReady,
+}
+
+pub fn classify_ovpn_state(
+    exe_present: bool,
+    gui_exe_present: bool,
+    ovpn_svc_present: bool,
+    ovpn_interactive_present: bool,
+    autorun_present: bool,
+) -> OvpnEngineState {
+    if !exe_present {
+        OvpnEngineState::NotInstalled
+    } else if gui_exe_present || ovpn_svc_present || ovpn_interactive_present || autorun_present {
+        OvpnEngineState::GuiBloatPresent
+    } else {
+        OvpnEngineState::HeadlessReady
+    }
+}
+
+pub fn classify_awg_state(exe_present: bool, manager_svc_present: bool) -> AwgEngineState {
+    if !exe_present {
+        AwgEngineState::NotInstalled
+    } else if manager_svc_present {
+        AwgEngineState::ManagerBloatPresent
+    } else {
+        AwgEngineState::HeadlessReady
+    }
+}
+
+pub fn is_openvpn_gui_autorun_present() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = to_wide(RUN_KEY);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let val_name = to_wide(OVPN_GUI_RUN_VALUE);
+        let exists =
+            RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok();
+        let _ = RegCloseKey(hkey);
+        exists
+    }
+}
+
+pub fn remove_openvpn_gui_autorun() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        let subkey = to_wide(RUN_KEY);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ | KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return true;
+        }
+        let val_name = to_wide(OVPN_GUI_RUN_VALUE);
+        let exists =
+            RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok();
+        let ok = if exists {
+            RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())).is_ok()
+        } else {
+            true
+        };
+        let _ = RegCloseKey(hkey);
+        ok
+    }
+}
+
+pub fn ovpn_engine_state() -> OvpnEngineState {
+    use crate::scm::{query_state, SvcState};
+    classify_ovpn_state(
+        openvpn_exe_path().is_some(),
+        openvpn_gui_exe_path().is_some(),
+        query_state(SVC_OPENVPN_LEGACY) != SvcState::Missing,
+        query_state(SVC_OPENVPN_INTERACTIVE) != SvcState::Missing,
+        is_openvpn_gui_autorun_present(),
+    )
+}
+
+pub fn awg_engine_state() -> AwgEngineState {
+    use crate::scm::{query_state, SvcState};
+    classify_awg_state(
+        amneziawg_exe_path().is_some(),
+        query_state(SVC_AMNEZIAWG_MANAGER) != SvcState::Missing,
+    )
+}
+
+pub fn detect_legacy_idle_services() -> Vec<&'static str> {
+    use crate::scm::{query_state, SvcState};
+    [
+        SVC_OPENVPN_LEGACY,
+        SVC_OPENVPN_INTERACTIVE,
+        SVC_AMNEZIAWG_MANAGER,
+        SVC_WIREGUARD_MANAGER,
+    ]
+    .into_iter()
+    .filter(|svc| query_state(svc) == SvcState::Running)
+    .collect()
 }
 
 fn find_bundled_driver_dll(name: &str) -> Option<PathBuf> {
@@ -686,5 +827,37 @@ mod tests {
         let cfg = AppConfig::parse(raw);
         assert_eq!(cfg.theme, ThemeMode::Light);
         assert_eq!(cfg.startup_mode, StartupMode::Normal);
+    }
+
+    #[test]
+    fn classifies_openvpn_and_amneziawg_headless_states() {
+        assert_eq!(
+            classify_ovpn_state(false, true, true, true, true),
+            OvpnEngineState::NotInstalled
+        );
+        assert_eq!(
+            classify_ovpn_state(true, false, false, false, false),
+            OvpnEngineState::HeadlessReady
+        );
+        assert_eq!(
+            classify_ovpn_state(true, true, false, false, false),
+            OvpnEngineState::GuiBloatPresent
+        );
+        assert_eq!(
+            classify_ovpn_state(true, false, true, false, false),
+            OvpnEngineState::GuiBloatPresent
+        );
+        assert_eq!(
+            classify_ovpn_state(true, false, false, true, false),
+            OvpnEngineState::GuiBloatPresent
+        );
+        assert_eq!(
+            classify_ovpn_state(true, false, false, false, true),
+            OvpnEngineState::GuiBloatPresent
+        );
+
+        assert_eq!(classify_awg_state(false, true), AwgEngineState::NotInstalled);
+        assert_eq!(classify_awg_state(true, true), AwgEngineState::ManagerBloatPresent);
+        assert_eq!(classify_awg_state(true, false), AwgEngineState::HeadlessReady);
     }
 }

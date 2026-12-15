@@ -1,10 +1,11 @@
 use crate::adaptive::restore_system_pac;
 use crate::config::{
-    amneziawg_exe_path, app_data_dir, local_timestamp, openvpn_exe_path, set_autostart, to_wide,
-    warp_cli_path, wireguard_dll_path, wireguard_exe_path, wintun_dll_path, WarpBackendStatus,
-    APP_VERSION, PROGRAMDATA_DIR, PROGRAMDATA_SVC_EXE, PROGRAMDATA_WG_DLL,
-    PROGRAMDATA_WINTUN_DLL, SVC_CF_WARP, SVC_KILLSWITCH, SVC_MASQUE_WARP, SVC_NATIVE_WARP,
-    SVC_NATIVE_WARP_SEC,
+    amneziawg_exe_path, app_data_dir, local_timestamp, openvpn_exe_path,
+    remove_openvpn_gui_autorun, set_autostart, to_wide, warp_cli_path, wireguard_dll_path,
+    wireguard_exe_path, wintun_dll_path, WarpBackendStatus, APP_VERSION, PROGRAMDATA_DIR,
+    PROGRAMDATA_SVC_EXE, PROGRAMDATA_WG_DLL, PROGRAMDATA_WINTUN_DLL, SVC_AMNEZIAWG_MANAGER,
+    SVC_CF_WARP, SVC_KILLSWITCH, SVC_MASQUE_WARP, SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC,
+    SVC_OPENVPN_INTERACTIVE, SVC_OPENVPN_LEGACY,
 };
 use crate::killswitch::{
     killswitch_state_path, run_killswitch_service, serialize_killswitch_state, KillSwitchRules,
@@ -39,8 +40,8 @@ use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_EXPAND_SZ,
     REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
@@ -997,20 +998,26 @@ pub fn has_winget() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+pub fn winget_install_command(package_id: &str) -> Result<String, String> {
+    let extra = match package_id {
+        "Cloudflare.Warp" => " --silent --override \"/qn /norestart\"",
+        "WireGuard.WireGuard" => " --silent",
+        "OpenVPNTechnologies.OpenVPN" => {
+            " --silent --override \"/qn /norestart ADDLOCAL=OpenVPN,Drivers,Drivers.OvpnDco,Drivers.TAPWindows6\""
+        }
+        "Amnezia.AmneziaWG" => " --silent --override \"DO_NOT_LAUNCH=1 /qn /norestart\"",
+        _ => return Err(format!("Disallowed package id: {package_id}")),
+    };
+    Ok(format!(
+        "winget install -e --id {package_id} --accept-package-agreements --accept-source-agreements{extra}"
+    ))
+}
+
 pub fn launch_winget_install(package_id: &str) -> Result<(), String> {
-    if !matches!(
-        package_id,
-        "Cloudflare.Warp" | "WireGuard.WireGuard" | "OpenVPNTechnologies.OpenVPN"
-    ) {
-        return Err(format!("Disallowed package id: {package_id}"));
-    }
+    let install_cmd = winget_install_command(package_id)?;
     if has_winget() {
-        let extra = match package_id {
-            "Cloudflare.Warp" => " --silent --override \"/qn /norestart\"",
-            _ => " --silent",
-        };
         let cmd_str = format!(
-            "winget install -e --id {package_id} --accept-package-agreements --accept-source-agreements{extra} & echo. & echo Installation finished. You can close this window - LARP updates automatically. & pause"
+            "{install_cmd} & echo. & echo Installation finished. You can close this window - LARP updates automatically. & pause"
         );
         Command::new("cmd.exe")
             .args(["/c", &cmd_str])
@@ -1021,6 +1028,7 @@ pub fn launch_winget_install(package_id: &str) -> Result<(), String> {
         let fallback_url = match package_id {
             "Cloudflare.Warp" => "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi",
             "WireGuard.WireGuard" => "https://download.wireguard.com/windows-client/wireguard-installer.exe",
+            "Amnezia.AmneziaWG" => "https://github.com/amnezia-vpn/amneziawg-windows-client/releases",
             _ => "https://openvpn.net/community-downloads/",
         };
         open_url(HWND::default(), fallback_url);
@@ -1912,6 +1920,172 @@ fn provision_warp_services(user_sid: &str, license_key: Option<&str>, renew: boo
     Ok(())
 }
 
+pub fn is_valid_msi_guid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if idx == 0 || idx == 37 {
+            continue;
+        }
+        if matches!(idx, 9 | 14 | 19 | 24) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_openvpn_uninstall_entry(display_name: &str, uninstall_string: &str) -> bool {
+    display_name
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("openvpn")
+        && uninstall_string.to_ascii_lowercase().contains("msiexec")
+}
+
+fn find_openvpn_msi_product_codes() -> Vec<String> {
+    let mut codes = Vec::new();
+    for root_subkey in [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ] {
+        unsafe {
+            let mut hkey = HKEY::default();
+            let w_sub = to_wide(root_subkey);
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(w_sub.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 260];
+                let mut name_len = name_buf.len() as u32;
+                let res = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                );
+                if res.is_err() {
+                    break;
+                }
+                idx += 1;
+                let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if !is_valid_msi_guid(&sub_name) {
+                    continue;
+                }
+                let entry_key = format!(r"{root_subkey}\{sub_name}");
+                let Some(display_name) = read_reg_sz(HKEY_LOCAL_MACHINE, &entry_key, Some("DisplayName")) else {
+                    continue;
+                };
+                let uninstall_str = read_reg_sz(HKEY_LOCAL_MACHINE, &entry_key, Some("UninstallString"))
+                    .unwrap_or_default();
+                if is_openvpn_uninstall_entry(&display_name, &uninstall_str) && !codes.contains(&sub_name) {
+                    codes.push(sub_name);
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    codes
+}
+
+pub fn run_optimize_ovpn() -> Result<(), String> {
+    if openvpn_exe_path().is_none() {
+        return Err("OpenVPN is not installed".to_string());
+    }
+    let _ = Command::new("taskkill.exe")
+        .args(["/IM", "openvpn-gui.exe", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    for svc in [SVC_OPENVPN_LEGACY, SVC_OPENVPN_INTERACTIVE] {
+        if query_state(svc) == SvcState::Running {
+            let _ = stop_service_and_wait(svc, Duration::from_secs(8));
+        }
+    }
+
+    let codes = find_openvpn_msi_product_codes();
+    for code in &codes {
+        let status = Command::new("msiexec.exe")
+            .args([
+                "/i",
+                code,
+                "/qn",
+                "/norestart",
+                "REMOVE=OpenVPN.GUI,OpenVPN.GUI.OnLogon,OpenVPN.Service,OpenVPN.Documentation,OpenVPN.SampleCfg,OpenVPN.PLAP.Register",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed launching msiexec for {code}: {e}"))?;
+        let raw = status.code().unwrap_or(-1);
+        if !matches!(raw, 0 | 3010 | 1641) {
+            return Err(format!("OpenVPN GUI removal exited with msiexec code {raw}"));
+        }
+    }
+
+    for svc in [SVC_OPENVPN_LEGACY, SVC_OPENVPN_INTERACTIVE] {
+        if query_state(svc) != SvcState::Missing {
+            delete_service_if_exists(svc)?;
+        }
+    }
+    let _ = remove_openvpn_gui_autorun();
+    if openvpn_exe_path().is_none() {
+        return Err("OpenVPN core executable disappeared during optimization".to_string());
+    }
+    append_setup_log(&format!(
+        "Stripped OpenVPN GUI/services headlessly (MSI count: {})",
+        codes.len()
+    ));
+    notify_running_tray_reload();
+    Ok(())
+}
+
+pub fn run_optimize_awg() -> Result<(), String> {
+    let Some(awg_exe) = amneziawg_exe_path() else {
+        return Err("AmneziaWG is not installed".to_string());
+    };
+    if query_state(SVC_AMNEZIAWG_MANAGER) == SvcState::Running {
+        let _ = stop_service_and_wait(SVC_AMNEZIAWG_MANAGER, Duration::from_secs(8));
+    }
+    // Never terminate `amneziawg.exe` globally — active AmneziaWGTunnel$ services run it too.
+    let _ = Command::new(&awg_exe)
+        .arg("/uninstallmanagerservice")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if query_state(SVC_AMNEZIAWG_MANAGER) != SvcState::Missing {
+        delete_service_if_exists(SVC_AMNEZIAWG_MANAGER)?;
+    }
+    append_setup_log("Removed AmneziaWGManager idle service cleanly");
+    notify_running_tray_reload();
+    Ok(())
+}
+
 pub fn run_rescan_warp() -> Result<(), String> {
     with_native_warp_stopped(|| {
         let pd_dir = ensure_locked_programdata_dir()?;
@@ -2359,6 +2533,8 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut warp_license: Option<String> = None;
     let mut rescan_warp = false;
     let mut upgrade_native = false;
+    let mut optimize_ovpn = false;
+    let mut optimize_awg = false;
     let mut disable_warp = false;
     let mut enable_killswitch = false;
     let mut disable_killswitch = false;
@@ -2502,6 +2678,8 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             }
             "--rescan-warp" => rescan_warp = true,
             "--upgrade-native-pool" => upgrade_native = true,
+            "--optimize-ovpn" => optimize_ovpn = true,
+            "--optimize-awg" => optimize_awg = true,
             "--install-warp" => install_warp = true,
             "--disable-warp" => disable_warp = true,
             "--enable-killswitch" => enable_killswitch = true,
@@ -2645,6 +2823,10 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
         }
     } else if rescan_warp {
         run_rescan_warp()
+    } else if optimize_ovpn {
+        run_optimize_ovpn()
+    } else if optimize_awg {
+        run_optimize_awg()
     } else if let Some(ref id) = remove_id {
         run_remove(id, &resolved_pool)
     } else if let Some((ref id, ref lbl)) = rename_pair {
@@ -2855,5 +3037,35 @@ mod tests {
             extract_endpoint_host("vpn.example.com:51820").as_deref(),
             Ok("vpn.example.com")
         );
+    }
+
+    #[test]
+    fn builds_headless_winget_commands_and_validates_msi_guids() {
+        let ovpn = winget_install_command("OpenVPNTechnologies.OpenVPN").unwrap();
+        assert!(ovpn.contains("ADDLOCAL=OpenVPN,Drivers,Drivers.OvpnDco,Drivers.TAPWindows6"));
+        assert!(!ovpn.contains("OpenVPN.GUI"));
+        assert!(!ovpn.contains("OpenVPN.Service"));
+
+        let awg = winget_install_command("Amnezia.AmneziaWG").unwrap();
+        assert!(awg.contains("DO_NOT_LAUNCH=1 /qn /norestart"));
+        assert!(winget_install_command("Evil.Package").is_err());
+
+        assert!(is_valid_msi_guid("{076142F8-FC05-4567-B85D-064A32E6745E}"));
+        assert!(is_valid_msi_guid("{076142f8-fc05-4567-b85d-064a32e6745e}"));
+        assert!(!is_valid_msi_guid("076142F8-FC05-4567-B85D-064A32E6745E"));
+        assert!(!is_valid_msi_guid("{076142F8-FC05-4567-B85D-064A32E6745E} && calc"));
+
+        assert!(is_openvpn_uninstall_entry(
+            "OpenVPN 2.7.1001",
+            r"MsiExec.exe /X{076142F8-FC05-4567-B85D-064A32E6745E}"
+        ));
+        assert!(!is_openvpn_uninstall_entry(
+            "OpenVPN Connect",
+            r"C:\Program Files\OpenVPN Connect\uninstall.exe"
+        ));
+        assert!(!is_openvpn_uninstall_entry(
+            "Other VPN",
+            r"MsiExec.exe /X{076142F8-FC05-4567-B85D-064A32E6745E}"
+        ));
     }
 }

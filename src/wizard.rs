@@ -1,7 +1,8 @@
 use crate::config::{
-    amneziawg_exe_path, is_autostart_enabled, is_system_apps_light_theme, log_line,
-    openvpn_exe_path, set_autostart, to_wide, warp_cli_path, wireguard_dll_path,
-    wireguard_exe_path, AppConfig, Mode, StartupMode, ThemeMode, WarpBackendStatus,
+    awg_engine_state, detect_legacy_idle_services, is_autostart_enabled,
+    is_system_apps_light_theme, log_line, ovpn_engine_state, remove_openvpn_gui_autorun,
+    set_autostart, to_wide, warp_cli_path, wireguard_dll_path, wireguard_exe_path, AppConfig,
+    AwgEngineState, Mode, OvpnEngineState, StartupMode, ThemeMode, WarpBackendStatus,
     WarpTransport, APP_VERSION, SVC_CF_WARP, SVC_KILLSWITCH,
 };
 use crate::fluent::{
@@ -89,7 +90,9 @@ enum HitId {
     UnlockWarp,
     InstallWg,
     InstallOvpn,
-    DownloadAwg,
+    OptimizeOvpn,
+    InstallAwg,
+    OptimizeAwg,
     ToggleAdaptiveEnabled,
     PresetOff,
     PresetPrivacy,
@@ -149,6 +152,9 @@ pub struct WizardState {
     pub wg_installed: bool,
     pub ovpn_installed: bool,
     pub awg_installed: bool,
+    pub ovpn_state: OvpnEngineState,
+    pub awg_state: AwgEngineState,
+    pub legacy_idle_services: Vec<&'static str>,
     pub killswitch_installed: bool,
     pub file_assoc_enabled: bool,
     pub adaptive: AdaptiveConfig,
@@ -171,6 +177,7 @@ pub struct WizardState {
     pub installing_warp: bool,
     pub installing_wg: bool,
     pub installing_ovpn: bool,
+    pub installing_awg: bool,
     pub status_banner: Option<(String, bool)>,
 }
 
@@ -183,8 +190,11 @@ impl WizardState {
         let warp_service_present = query_state(SVC_CF_WARP) != SvcState::Missing;
         let warp_unlocked = can_control_warp_without_admin();
         let wg_installed = wireguard_exe_path().is_some();
-        let ovpn_installed = openvpn_exe_path().is_some();
-        let awg_installed = amneziawg_exe_path().is_some();
+        let ovpn_state = ovpn_engine_state();
+        let awg_state = awg_engine_state();
+        let ovpn_installed = ovpn_state != OvpnEngineState::NotInstalled;
+        let awg_installed = awg_state != AwgEngineState::NotInstalled;
+        let legacy_idle_services = detect_legacy_idle_services();
         let killswitch_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
         let pool = load_vpn_pool();
         let existing_pool_count = pool.len();
@@ -208,6 +218,9 @@ impl WizardState {
             wg_installed,
             ovpn_installed,
             awg_installed,
+            ovpn_state,
+            awg_state,
+            legacy_idle_services,
             killswitch_installed,
             file_assoc_enabled: are_file_associations_registered(),
             adaptive: AdaptiveConfig::load(),
@@ -230,6 +243,7 @@ impl WizardState {
             installing_warp: false,
             installing_wg: false,
             installing_ovpn: false,
+            installing_awg: false,
             status_banner: None,
         }
     }
@@ -238,6 +252,7 @@ impl WizardState {
         let warp_ready = self.warp_installed || self.warp_service_present;
         let wg_ready = self.wg_installed;
         let ovpn_ready = self.ovpn_installed;
+        let awg_ready = self.awg_installed;
         let mut finished = Vec::new();
 
         if self.installing_warp && warp_ready {
@@ -252,9 +267,14 @@ impl WizardState {
             self.installing_ovpn = false;
             finished.push("OpenVPN");
         }
+        if self.installing_awg && awg_ready {
+            self.installing_awg = false;
+            finished.push("AmneziaWG");
+        }
 
         if !finished.is_empty() {
-            let still = self.installing_warp || self.installing_wg || self.installing_ovpn;
+            let still =
+                self.installing_warp || self.installing_wg || self.installing_ovpn || self.installing_awg;
             let msg = if still {
                 format!("{} installed. Remaining installs still running...", finished.join(", "))
             } else {
@@ -273,8 +293,11 @@ impl WizardState {
         self.warp_service_present = query_state(SVC_CF_WARP) != SvcState::Missing;
         self.warp_unlocked = can_control_warp_without_admin();
         self.wg_installed = wireguard_exe_path().is_some();
-        self.ovpn_installed = openvpn_exe_path().is_some();
-        self.awg_installed = amneziawg_exe_path().is_some();
+        self.ovpn_state = ovpn_engine_state();
+        self.awg_state = awg_engine_state();
+        self.ovpn_installed = self.ovpn_state != OvpnEngineState::NotInstalled;
+        self.awg_installed = self.awg_state != AwgEngineState::NotInstalled;
+        self.legacy_idle_services = detect_legacy_idle_services();
         self.killswitch_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
         self.file_assoc_enabled = are_file_associations_registered();
         self.adaptive = AdaptiveConfig::load();
@@ -1165,95 +1188,204 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 }
             }
 
-            // 3. Optional On-Demand Plugins (OpenVPN .ovpn / AmneziaWG)
+            // 3. Optional Protocol Engines (OpenVPN .ovpn / AmneziaWG DPI)
             {
                 let cy = top_y + s(238, dpi);
-                let ch3 = s(92, dpi);
+                let ch3 = s(132, dpi);
                 let crc = pt(pane_x, cy, pane_w, ch3);
                 cv.round_box(crc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
                 cv.text_line(
                     pt(crc.left + s(16, dpi), cy + s(9, dpi), pane_w - s(32, dpi), s(18, dpi)),
-                    "Optional format plugins (skip unless you need them)",
+                    "Optional protocol engines (headless — skip unless you need them)",
                     pal.text,
                     f_card,
                     0,
                 );
 
-                let half_w = (pane_w - s(40, dpi)) / 2;
-                let row_y = cy + s(34, dpi);
-                // OpenVPN
+                // Row 1: OpenVPN (.ovpn)
+                let r1_y = cy + s(34, dpi);
+                let ovpn_sub = match data.state.ovpn_state {
+                    OvpnEngineState::HeadlessReady => "Headless 2.7 DCO · zero GUI or idle services",
+                    OvpnEngineState::GuiBloatPresent => "GUI & idle services active — safe to strip",
+                    OvpnEngineState::NotInstalled => "Headless 2.7 DCO — installs without GUI or services",
+                };
+                let ovpn_text_w = if data.state.ovpn_state == OvpnEngineState::GuiBloatPresent {
+                    pane_w - s(248, dpi)
+                } else {
+                    pane_w - s(160, dpi)
+                };
                 cv.text_line(
-                    pt(crc.left + s(16, dpi), row_y, half_w - s(88, dpi), s(22, dpi)),
+                    pt(crc.left + s(16, dpi), r1_y, ovpn_text_w, s(18, dpi)),
                     "OpenVPN (.ovpn)",
-                    pal.text_sec,
-                    f_small,
+                    pal.text,
+                    f_body,
                     0,
                 );
-                if data.state.ovpn_installed {
-                    draw_status_dot(&mut cv, crc.left + half_w - s(64, dpi), row_y + s(11, dpi), s(6, dpi), pal.status_ok);
-                    cv.text_line(
-                        pt(crc.left + half_w - s(54, dpi), row_y, s(60, dpi), s(22, dpi)),
-                        "Ready",
-                        pal.text_sec,
-                        f_small,
-                        0,
-                    );
-                } else {
-                    let orc = pt(crc.left + half_w - s(76, dpi), row_y - s(1, dpi), s(76, dpi), s(24, dpi));
-                    draw_fluent_button(
-                        &mut cv,
-                        orc,
-                        "Install",
-                        ButtonKind::Standard,
-                        data.hovered == Some(HitId::InstallOvpn),
-                        data.pressed == Some(HitId::InstallOvpn),
-                        false,
-                        dpi,
-                        f_small,
-                        pal,
-                    );
-                    data.hits.push((orc, HitId::InstallOvpn));
-                }
-
-                // AmneziaWG
-                let rx = crc.left + s(24, dpi) + half_w;
                 cv.text_line(
-                    pt(rx, row_y, half_w - s(88, dpi), s(22, dpi)),
-                    "AmneziaWG (DPI)",
-                    pal.text_sec,
-                    f_small,
-                    0,
-                );
-                if data.state.awg_installed {
-                    draw_status_dot(&mut cv, rx + half_w - s(64, dpi), row_y + s(11, dpi), s(6, dpi), pal.status_ok);
-                    cv.text_line(
-                        pt(rx + half_w - s(54, dpi), row_y, s(60, dpi), s(22, dpi)),
-                        "Ready",
-                        pal.text_sec,
-                        f_small,
-                        0,
-                    );
-                } else {
-                    let arc = pt(rx + half_w - s(76, dpi), row_y - s(1, dpi), s(76, dpi), s(24, dpi));
-                    draw_fluent_button(
-                        &mut cv,
-                        arc,
-                        "Download",
-                        ButtonKind::Standard,
-                        data.hovered == Some(HitId::DownloadAwg),
-                        data.pressed == Some(HitId::DownloadAwg),
-                        false,
-                        dpi,
-                        f_small,
-                        pal,
-                    );
-                    data.hits.push((arc, HitId::DownloadAwg));
-                }
-
-                cv.text_line(
-                    pt(crc.left + s(16, dpi), cy + s(64, dpi), pane_w - s(32, dpi), s(18, dpi)),
-                    "Only prompted if you import .ovpn or obfuscated AmneziaWG profiles.",
+                    pt(crc.left + s(16, dpi), r1_y + s(18, dpi), ovpn_text_w, s(16, dpi)),
+                    ovpn_sub,
                     pal.text_muted,
+                    f_small,
+                    0,
+                );
+                match data.state.ovpn_state {
+                    OvpnEngineState::HeadlessReady => {
+                        let sx = crc.right - s(126, dpi);
+                        draw_status_dot(&mut cv, sx, r1_y + s(17, dpi), s(6, dpi), pal.status_ok);
+                        cv.text_line(
+                            pt(sx + s(10, dpi), r1_y + s(7, dpi), s(108, dpi), s(20, dpi)),
+                            "Headless Ready",
+                            pal.text_sec,
+                            f_small,
+                            0,
+                        );
+                    }
+                    OvpnEngineState::GuiBloatPresent => {
+                        let bw = s(126, dpi);
+                        let brc = pt(crc.right - s(16, dpi) - bw, r1_y + s(5, dpi), bw, s(26, dpi));
+                        let sx = brc.left - s(84, dpi);
+                        draw_status_dot(&mut cv, sx, r1_y + s(17, dpi), s(6, dpi), pal.status_warn);
+                        cv.text_line(
+                            pt(sx + s(10, dpi), r1_y + s(7, dpi), s(68, dpi), s(20, dpi)),
+                            "GUI active",
+                            pal.status_warn,
+                            f_small,
+                            0,
+                        );
+                        draw_fluent_button(
+                            &mut cv,
+                            brc,
+                            "Strip GUI (1 UAC)",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::OptimizeOvpn),
+                            data.pressed == Some(HitId::OptimizeOvpn),
+                            data.native_setup.is_some(),
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((brc, HitId::OptimizeOvpn));
+                    }
+                    OvpnEngineState::NotInstalled => {
+                        let bw = s(126, dpi);
+                        let brc = pt(crc.right - s(16, dpi) - bw, r1_y + s(5, dpi), bw, s(26, dpi));
+                        draw_fluent_button(
+                            &mut cv,
+                            brc,
+                            "Install Headless",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::InstallOvpn),
+                            data.pressed == Some(HitId::InstallOvpn),
+                            false,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((brc, HitId::InstallOvpn));
+                    }
+                }
+
+                // Hairline separator between OpenVPN and AmneziaWG rows
+                cv.fill_rect(
+                    pt(crc.left + s(16, dpi), cy + s(80, dpi), pane_w - s(32, dpi), 1),
+                    pal.stroke,
+                );
+
+                // Row 2: AmneziaWG (DPI)
+                let r2_y = cy + s(88, dpi);
+                let awg_sub = match data.state.awg_state {
+                    AwgEngineState::HeadlessReady => "Headless 3.1+ engine · zero manager service",
+                    AwgEngineState::ManagerBloatPresent => "Idle manager service active — safe to strip",
+                    AwgEngineState::NotInstalled => "Headless 3.1+ engine · DPI obfuscation",
+                };
+                let awg_text_w = if data.state.awg_state == AwgEngineState::ManagerBloatPresent {
+                    pane_w - s(274, dpi)
+                } else {
+                    pane_w - s(160, dpi)
+                };
+                cv.text_line(
+                    pt(crc.left + s(16, dpi), r2_y, awg_text_w, s(18, dpi)),
+                    "AmneziaWG (DPI)",
+                    pal.text,
+                    f_body,
+                    0,
+                );
+                cv.text_line(
+                    pt(crc.left + s(16, dpi), r2_y + s(18, dpi), awg_text_w, s(16, dpi)),
+                    awg_sub,
+                    pal.text_muted,
+                    f_small,
+                    0,
+                );
+                match data.state.awg_state {
+                    AwgEngineState::HeadlessReady => {
+                        let sx = crc.right - s(126, dpi);
+                        draw_status_dot(&mut cv, sx, r2_y + s(17, dpi), s(6, dpi), pal.status_ok);
+                        cv.text_line(
+                            pt(sx + s(10, dpi), r2_y + s(7, dpi), s(108, dpi), s(20, dpi)),
+                            "Headless Ready",
+                            pal.text_sec,
+                            f_small,
+                            0,
+                        );
+                    }
+                    AwgEngineState::ManagerBloatPresent => {
+                        let bw = s(142, dpi);
+                        let brc = pt(crc.right - s(16, dpi) - bw, r2_y + s(5, dpi), bw, s(26, dpi));
+                        let sx = brc.left - s(96, dpi);
+                        draw_status_dot(&mut cv, sx, r2_y + s(17, dpi), s(6, dpi), pal.status_warn);
+                        cv.text_line(
+                            pt(sx + s(10, dpi), r2_y + s(7, dpi), s(80, dpi), s(20, dpi)),
+                            "Manager active",
+                            pal.status_warn,
+                            f_small,
+                            0,
+                        );
+                        draw_fluent_button(
+                            &mut cv,
+                            brc,
+                            "Strip Manager (1 UAC)",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::OptimizeAwg),
+                            data.pressed == Some(HitId::OptimizeAwg),
+                            data.native_setup.is_some(),
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((brc, HitId::OptimizeAwg));
+                    }
+                    AwgEngineState::NotInstalled => {
+                        let bw = s(126, dpi);
+                        let brc = pt(crc.right - s(16, dpi) - bw, r2_y + s(5, dpi), bw, s(26, dpi));
+                        draw_fluent_button(
+                            &mut cv,
+                            brc,
+                            "Install Headless",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::InstallAwg),
+                            data.pressed == Some(HitId::InstallAwg),
+                            false,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((brc, HitId::InstallAwg));
+                    }
+                }
+            }
+
+            if !data.state.legacy_idle_services.is_empty() {
+                let hy = top_y + s(378, dpi);
+                let hrc = pt(pane_x, hy, pane_w, s(36, dpi));
+                cv.round_box(hrc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                draw_status_dot(&mut cv, hrc.left + s(16, dpi), hy + s(18, dpi), s(6, dpi), pal.status_warn);
+                let joined = data.state.legacy_idle_services.join(", ");
+                let note = format!("Idle background service(s): {joined} — strip GUI or upgrade profiles to clear.");
+                cv.text_line(
+                    pt(hrc.left + s(28, dpi), hy + s(9, dpi), pane_w - s(44, dpi), s(18, dpi)),
+                    &note,
+                    pal.text_sec,
                     f_small,
                     0,
                 );
@@ -1262,7 +1394,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             if data.state.is_first_run {
                 if let Some((ref msg, is_err)) = data.state.status_banner {
                     cv.text_line(
-                        pt(pane_x, top_y + s(340, dpi), pane_w, s(20, dpi)),
+                        pt(pane_x, top_y + s(422, dpi), pane_w, s(20, dpi)),
                         msg,
                         if is_err { pal.status_warn } else { pal.status_ok },
                         f_small,
@@ -2444,7 +2576,7 @@ unsafe fn trigger_staged_import(hwnd: HWND, data: &mut WizardWindowData) {
     }
     if has_ovpn && !data.state.ovpn_installed {
         data.state.status_banner = Some((
-            "Install OpenVPN 2.6 (DCO) in Engines before importing .ovpn files.".to_string(),
+            "Install Headless OpenVPN 2.7 (DCO) in Engines before importing .ovpn files.".to_string(),
             true,
         ));
         return;
@@ -2567,16 +2699,34 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             data.state.step = WizardStep::Ready;
             data.state.status_banner = None;
         }
-        HitId::ProvisionWarp | HitId::RescanWarp | HitId::RenewWarp | HitId::UpgradeNativePool => {
+        HitId::ProvisionWarp
+        | HitId::RescanWarp
+        | HitId::RenewWarp
+        | HitId::UpgradeNativePool
+        | HitId::OptimizeOvpn
+        | HitId::OptimizeAwg => {
             if data.native_setup.is_some() { return; }
-            let Ok(sid) = current_user_sid() else {
-                data.state.status_banner = Some(("Could not identify your Windows account.".into(), true));
-                return;
+            let needs_sid = matches!(
+                hit,
+                HitId::ProvisionWarp | HitId::RenewWarp | HitId::UpgradeNativePool
+            );
+            let sid = if needs_sid {
+                match current_user_sid() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        data.state.status_banner = Some(("Could not identify your Windows account.".into(), true));
+                        return;
+                    }
+                }
+            } else {
+                String::new()
             };
             let (args, progress) = match hit {
                 HitId::ProvisionWarp => (format!("--provision-warp --user-sid {sid}"), "Setting up Native WARP…"),
                 HitId::RescanWarp => ("--rescan-warp".to_owned(), "Scanning WARP endpoints…"),
                 HitId::RenewWarp => (format!("--renew-native-warp --user-sid {sid}"), "Renewing Native WARP enrollment…"),
+                HitId::OptimizeOvpn => ("--optimize-ovpn".to_owned(), "Stripping OpenVPN GUI & idle services…"),
+                HitId::OptimizeAwg => ("--optimize-awg".to_owned(), "Removing AmneziaWGManager idle service…"),
                 _ => {
                     let pool = quote_win_arg(&vpn_pool_path().to_string_lossy());
                     (format!("--upgrade-native-pool --user-sid {sid} --pool-path {pool}"), "Upgrading WireGuard profiles…")
@@ -2730,16 +2880,20 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 data.state.status_banner = Some((e, true));
             } else {
                 data.state.installing_ovpn = true;
-                data.state.status_banner = Some(("Installing OpenVPN 2.6 DCO via winget...".to_string(), false));
+                data.state.status_banner = Some(("Installing Headless OpenVPN 2.7 DCO via winget...".to_string(), false));
                 data.wiz_refresh_ticks = 0;
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
             }
         }
-        HitId::DownloadAwg => {
-            open_url(
-                hwnd,
-                "https://github.com/amnezia-vpn/amneziawg-windows-client/releases",
-            );
+        HitId::InstallAwg => {
+            if let Err(e) = launch_winget_install("Amnezia.AmneziaWG") {
+                data.state.status_banner = Some((e, true));
+            } else {
+                data.state.installing_awg = true;
+                data.state.status_banner = Some(("Installing Headless AmneziaWG 3.1 via winget...".to_string(), false));
+                data.wiz_refresh_ticks = 0;
+                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
+            }
         }
         HitId::DropBrowseConfs => {
             let picked = pick_conf_files(hwnd);
@@ -3246,9 +3400,15 @@ unsafe extern "system" fn wizard_wnd_proc(
                     d.state.refresh_live(&cfg);
                     if let Some((process, hit)) = data_setup_status(d) {
                         d.native_setup.take();
+                        if matches!(process, Ok(0)) && hit == HitId::OptimizeOvpn {
+                            let _ = remove_openvpn_gui_autorun();
+                        }
+                        d.state.refresh_live(&cfg);
                         let (message, error) = match (process, hit) {
                             (Ok(0), HitId::ProvisionWarp | HitId::RenewWarp) => ("Native WARP setup complete.", false),
                             (Ok(0), HitId::RescanWarp) => ("WARP endpoint scan complete.", false),
+                            (Ok(0), HitId::OptimizeOvpn) => ("OpenVPN switched to Headless DCO — GUI & idle services removed.", false),
+                            (Ok(0), HitId::OptimizeAwg) => ("AmneziaWG switched to Headless — manager service removed.", false),
                             (Ok(0), _) => ("WireGuard profile upgrade complete.", false),
                             (Ok(_), _) => ("Setup failed. Check diagnostics or re-import the original profile.", true),
                             (Err(_), _) => ("Could not read setup status. Refresh after it completes.", true),
@@ -3258,7 +3418,10 @@ unsafe extern "system" fn wizard_wnd_proc(
                     }
                     let _ = InvalidateRect(hwnd, None, false);
                     if d.native_setup.is_none()
-                        && ((!d.state.installing_warp && !d.state.installing_wg && !d.state.installing_ovpn)
+                        && ((!d.state.installing_warp
+                            && !d.state.installing_wg
+                            && !d.state.installing_ovpn
+                            && !d.state.installing_awg)
                             || d.wiz_refresh_ticks >= 60)
                     {
                         let _ = KillTimer(hwnd, ID_TIMER_WIZ_REFRESH);
@@ -3486,6 +3649,9 @@ mod tests {
             wg_installed: true,
             ovpn_installed: false,
             awg_installed: false,
+            ovpn_state: OvpnEngineState::NotInstalled,
+            awg_state: AwgEngineState::NotInstalled,
+            legacy_idle_services: Vec::new(),
             killswitch_installed: false,
             file_assoc_enabled: false,
             adaptive: AdaptiveConfig::default(),
@@ -3508,6 +3674,7 @@ mod tests {
             installing_warp: false,
             installing_wg: false,
             installing_ovpn: false,
+            installing_awg: false,
             status_banner: None,
         }
     }
@@ -3601,6 +3768,15 @@ mod tests {
         assert_eq!(
             st.status_banner.as_ref().unwrap().0,
             "OpenVPN installed — ready to configure."
+        );
+
+        st.installing_awg = true;
+        st.awg_installed = true;
+        st.sync_install_progress_banner();
+        assert!(!st.installing_awg);
+        assert_eq!(
+            st.status_banner.as_ref().unwrap().0,
+            "AmneziaWG installed — ready to configure."
         );
     }
 }

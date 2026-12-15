@@ -121,6 +121,10 @@ unsafe extern "system" fn ovpn_service_main(
     };
 
     let ovpn_log = PathBuf::from(PROGRAMDATA_DIR).join(format!("{tunnel_name}.ovpn.log"));
+    append_svc_log(&format!(
+        "Spawning headless {} for {tunnel_name}",
+        ovpn_exe.display()
+    ));
     let mut cmd = Command::new(&ovpn_exe);
     cmd.args([
         "--config",
