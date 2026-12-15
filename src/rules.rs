@@ -361,6 +361,19 @@ pub fn normalize_domain_pattern(raw: &str) -> Option<String> {
     Some(trimmed)
 }
 
+/// Canonicalizes a user-typed or recently-observed host before saving a pin rule so
+/// `www.example.com` pins `example.com` cleanly (matching both apex and `www.`), while
+/// preserving deeper subdomains (`api.example.com`), IPs, CIDRs, and `www.com`.
+pub fn canonical_pin_pattern(raw: &str) -> Option<String> {
+    let norm = normalize_domain_pattern(raw)?;
+    if let Some(rest) = norm.strip_prefix("www.") {
+        if rest.contains('.') {
+            return Some(rest.to_string());
+        }
+    }
+    Some(norm)
+}
+
 impl AdaptiveConfig {
     pub fn apply_preset(&mut self, preset: AdaptivePreset) {
         match preset {
@@ -912,5 +925,11 @@ mod tests {
 
         let pac = generate_pac_script(&cfg, 10808);
         assert!(pac.contains("isInNet(h, '198.51.100.0', '255.255.255.0')"));
+
+        assert_eq!(canonical_pin_pattern("www.instagram.com").as_deref(), Some("instagram.com"));
+        assert_eq!(canonical_pin_pattern("https://www.speedtest.net/result").as_deref(), Some("speedtest.net"));
+        assert_eq!(canonical_pin_pattern("api.openai.com").as_deref(), Some("api.openai.com"));
+        assert_eq!(canonical_pin_pattern("1.1.1.0/24").as_deref(), Some("1.1.1.0/24"));
+        assert_eq!(canonical_pin_pattern("www.com").as_deref(), Some("www.com"));
     }
 }

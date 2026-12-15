@@ -16,8 +16,8 @@ use crate::fluent::{
 use crate::icons::IconState;
 use crate::pool::{load_vpn_pool, probe_pool, vpn_pool_path, TunnelEngine, VpnServer};
 use crate::rules::{
-    adaptive_rules_path, normalize_domain_pattern, normalize_vpn_target, resolve_route,
-    AdaptiveConfig, AdaptivePlane, AdaptivePreset, DomainRule, BUILTIN_PACKS,
+    adaptive_rules_path, canonical_pin_pattern, normalize_domain_pattern, normalize_vpn_target,
+    resolve_route, AdaptiveConfig, AdaptivePlane, AdaptivePreset, DomainRule, BUILTIN_PACKS,
 };
 use crate::scm::{query_state, SvcState};
 use crate::setup::{
@@ -33,8 +33,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, DeleteObject, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SetBkColor,
+    SetTextColor, HBRUSH, HDC, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,16 +46,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, KillTimer, LoadCursorW, LoadIconW,
-    PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, HWND_TOP, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_SHOWWINDOW,
-    SW_SHOWNORMAL, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_TIMER, WINDOW_EX_STYLE,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, KillTimer, LoadCursorW,
+    LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU,
+    HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE,
+    SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+    WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_TIMER, WINDOW_EX_STYLE, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -707,9 +711,13 @@ pub unsafe fn prompt_ovpn_credentials(owner: HWND, filename_hint: &str) -> Optio
 struct CustomRulePromptState {
     dom_edit: HWND,
     region_edit: HWND,
+    region_lbl: HWND,
     lane_btn: HWND,
     plane: AdaptivePlane,
     test_mode: bool,
+    dark: bool,
+    bg_brush: HBRUSH,
+    edit_brush: HBRUSH,
     done: bool,
     result: Option<(String, AdaptivePlane, Option<String>)>,
 }
@@ -731,6 +739,43 @@ unsafe extern "system" fn rule_dlg_wnd_proc(
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
             LRESULT(0)
         }
+        WM_ERASEBKGND => {
+            if !ptr.is_null() {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                FillRect(HDC(wparam.0 as *mut core::ffi::c_void), &rc, (*ptr).bg_brush);
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => {
+            if !ptr.is_null() {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let (fg, bg) = if (*ptr).dark {
+                    (COLORREF(0x00F3_F3F3), COLORREF(0x0020_2020))
+                } else {
+                    (COLORREF(0x001A_1A1A), COLORREF(0x00F3_F3F3))
+                };
+                SetTextColor(hdc, fg);
+                SetBkColor(hdc, bg);
+                return LRESULT((*ptr).bg_brush.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            if !ptr.is_null() {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let (fg, bg) = if (*ptr).dark {
+                    (COLORREF(0x00F3_F3F3), COLORREF(0x002D_2D2D))
+                } else {
+                    (COLORREF(0x001A_1A1A), COLORREF(0x00FF_FFFF))
+                };
+                SetTextColor(hdc, fg);
+                SetBkColor(hdc, bg);
+                return LRESULT((*ptr).edit_brush.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_COMMAND => {
             let id = wparam.0 & 0xffff;
             if !ptr.is_null() {
@@ -744,14 +789,31 @@ unsafe extern "system" fn rule_dlg_wnd_proc(
                         (*ptr).lane_btn,
                         PCWSTR(wlbl.as_ptr()),
                     );
+                    let is_vpn = (*ptr).plane == AdaptivePlane::Vpn;
                     if !(*ptr).region_edit.0.is_null() {
-                        let _ = EnableWindow((*ptr).region_edit, (*ptr).plane == AdaptivePlane::Vpn);
+                        let _ = EnableWindow((*ptr).region_edit, is_vpn);
+                    }
+                    if !(*ptr).region_lbl.0.is_null() {
+                        let rlbl = to_wide(if is_vpn {
+                            "Optional VPN region/ID pin (e.g. SG, NL, protonjp):"
+                        } else {
+                            "Optional VPN region/ID pin (switch lane above to VPN):"
+                        });
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                            (*ptr).region_lbl,
+                            PCWSTR(rlbl.as_ptr()),
+                        );
                     }
                 } else if id == ID_RULE_OK {
                     let mut buf = [0u16; 256];
                     let len = GetWindowTextW((*ptr).dom_edit, &mut buf);
                     let raw = String::from_utf16_lossy(&buf[..len as usize]);
-                    if let Some(clean) = normalize_domain_pattern(&raw) {
+                    let parsed = if (*ptr).test_mode {
+                        normalize_domain_pattern(&raw)
+                    } else {
+                        canonical_pin_pattern(&raw)
+                    };
+                    if let Some(clean) = parsed {
                         let target_vpn = if !(*ptr).test_mode
                             && (*ptr).plane == AdaptivePlane::Vpn
                             && !(*ptr).region_edit.0.is_null()
@@ -785,28 +847,32 @@ unsafe extern "system" fn rule_dlg_wnd_proc(
     }
 }
 
-pub unsafe fn prompt_custom_rule(owner: HWND) -> Option<(String, AdaptivePlane, Option<String>)> {
-    prompt_rule_or_test(owner, false)
+pub unsafe fn prompt_custom_rule(
+    owner: HWND,
+    dark: bool,
+) -> Option<(String, AdaptivePlane, Option<String>)> {
+    prompt_rule_or_test(owner, dark, false)
 }
 
-unsafe fn prompt_test_domain(owner: HWND) -> Option<String> {
-    prompt_rule_or_test(owner, true).map(|(host, _, _)| host)
+unsafe fn prompt_test_domain(owner: HWND, dark: bool) -> Option<String> {
+    prompt_rule_or_test(owner, dark, true).map(|(host, _, _)| host)
 }
 
 unsafe fn prompt_rule_or_test(
     owner: HWND,
+    dark: bool,
     test_mode: bool,
 ) -> Option<(String, AdaptivePlane, Option<String>)> {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let cls = to_wide("LarpAdaptiveRuleDlg");
+    let bg_brush = CreateSolidBrush(COLORREF(if dark { 0x0020_2020 } else { 0x00F3_F3F3 }));
+    let edit_brush = CreateSolidBrush(COLORREF(if dark { 0x002D_2D2D } else { 0x00FF_FFFF }));
     let wc = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(rule_dlg_wnd_proc),
         hInstance: hinst.into(),
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-            (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
-        ),
+        hbrBackground: HBRUSH::default(),
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };
@@ -815,9 +881,13 @@ unsafe fn prompt_rule_or_test(
     let state = Box::into_raw(Box::new(CustomRulePromptState {
         dom_edit: HWND::default(),
         region_edit: HWND::default(),
+        region_lbl: HWND::default(),
         lane_btn: HWND::default(),
         plane: AdaptivePlane::Direct,
         test_mode,
+        dark,
+        bg_brush,
+        edit_brush,
         done: false,
         result: None,
     }));
@@ -827,24 +897,42 @@ unsafe fn prompt_rule_or_test(
     } else {
         96
     };
-    let w = s(386, dpi);
-    let h = s(if test_mode { 136 } else { 220 }, dpi);
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let cw = s(460, dpi);
+    let ch = s(if test_mode { 132 } else { 232 }, dpi);
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    let _ = AdjustWindowRectExForDpi(&mut wr, style, false, WINDOW_EX_STYLE(0), dpi);
+    let w = wr.right - wr.left;
+    let h = wr.bottom - wr.top;
     let sx = GetSystemMetrics(SM_CXSCREEN);
     let sy = GetSystemMetrics(SM_CYSCREEN);
+    let mut or = RECT::default();
+    let (dx, dy) = if !owner.0.is_null() && GetWindowRect(owner, &mut or).is_ok() {
+        let px = or.left + ((or.right - or.left) - w) / 2;
+        let py = or.top + ((or.bottom - or.top) - h) / 2;
+        (px.clamp(16, (sx - w - 16).max(16)), py.clamp(16, (sy - h - 16).max(16)))
+    } else {
+        (((sx - w) / 2).max(16), ((sy - h) / 2).max(16))
+    };
+
     let title = to_wide(if test_mode {
         "Test Adaptive Domain / IP"
     } else {
         "Add Adaptive Rule"
     });
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 
     let Ok(dlg) = CreateWindowExW(
         Default::default(),
         PCWSTR(cls.as_ptr()),
         PCWSTR(title.as_ptr()),
         style,
-        (sx - w) / 2,
-        (sy - h) / 2,
+        dx,
+        dy,
         w,
         h,
         owner,
@@ -852,11 +940,14 @@ unsafe fn prompt_rule_or_test(
         hinst,
         Some(state as *const core::ffi::c_void),
     ) else {
+        let _ = DeleteObject(bg_brush);
+        let _ = DeleteObject(edit_brush);
         drop(Box::from_raw(state));
         return None;
     };
+    apply_fluent_dwm_chrome(dlg, dark, false);
 
-    let font = make_font(s(12, dpi), 400, "Segoe UI Variable Text");
+    let font = make_font(s(14, dpi), 400, "Segoe UI Variable Text");
     let make_ctrl = |class: &str, text: &str, cstyle: u32, x: i32, y: i32, cw: i32, ch: i32, id: usize| -> HWND {
         let wc_name = to_wide(class);
         let wt = to_wide(text);
@@ -882,15 +973,15 @@ unsafe fn prompt_rule_or_test(
     make_ctrl(
         "STATIC",
         if test_mode {
-            "Enter domain, wildcard, or IP (e.g. chatgpt.com):"
+            "Enter domain, wildcard, or IP (e.g. instagram.com):"
         } else {
             "Domain, *.domain, IP, or CIDR (e.g. openai.com or 198.51.100.0/24):"
         },
         WS_CHILD.0 | WS_VISIBLE.0,
         16,
-        12,
-        342,
-        18,
+        14,
+        428,
+        20,
         0,
     );
     let d_edit = make_ctrl(
@@ -898,33 +989,33 @@ unsafe fn prompt_rule_or_test(
         "",
         WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL as u32),
         16,
-        34,
-        342,
-        24,
+        38,
+        428,
+        26,
         201,
     );
 
-    let (l_btn, r_edit, btn_y) = if test_mode {
-        (HWND::default(), HWND::default(), 68)
+    let (l_btn, r_lbl, r_edit, btn_y) = if test_mode {
+        (HWND::default(), HWND::default(), HWND::default(), 84)
     } else {
         let lb = make_ctrl(
             "BUTTON",
             "Route via: Direct (click to change)",
             WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_PUSHBUTTON as u32),
             16,
-            66,
-            342,
-            26,
+            74,
+            428,
+            30,
             ID_RULE_LANE,
         );
-        make_ctrl(
+        let rl = make_ctrl(
             "STATIC",
-            "Optional VPN region/ID pin (e.g. SG, NL, protonjp; only for VPN):",
+            "Optional VPN region/ID pin (switch lane above to VPN):",
             WS_CHILD.0 | WS_VISIBLE.0,
             16,
-            98,
-            342,
-            18,
+            114,
+            428,
+            20,
             0,
         );
         let re = make_ctrl(
@@ -932,37 +1023,38 @@ unsafe fn prompt_rule_or_test(
             "",
             WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL as u32),
             16,
-            118,
-            342,
-            24,
+            138,
+            428,
+            26,
             202,
         );
         let _ = EnableWindow(re, false);
-        (lb, re, 150)
+        (lb, rl, re, 182)
     };
 
     make_ctrl(
         "BUTTON",
         if test_mode { "Test" } else { "Add Rule" },
         WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_DEFPUSHBUTTON as u32),
-        190,
+        254,
         btn_y,
-        80,
-        28,
+        90,
+        32,
         ID_RULE_OK,
     );
     make_ctrl(
         "BUTTON",
         "Cancel",
         WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_PUSHBUTTON as u32),
-        278,
+        354,
         btn_y,
-        80,
-        28,
+        90,
+        32,
         ID_RULE_CANCEL,
     );
 
     (*state).dom_edit = d_edit;
+    (*state).region_lbl = r_lbl;
     (*state).region_edit = r_edit;
     (*state).lane_btn = l_btn;
     if !owner.0.is_null() {
@@ -992,6 +1084,8 @@ unsafe fn prompt_rule_or_test(
     }
     let res = (*state).result.clone();
     let _ = DeleteObject(font);
+    let _ = DeleteObject(bg_brush);
+    let _ = DeleteObject(edit_brush);
     drop(Box::from_raw(state));
     res
 }
@@ -3098,7 +3192,7 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             data.state.adaptive_subtab = AdaptiveSubTab::Tools;
         }
         HitId::AddCustomRule => {
-            if let Some((pat, plane, target_vpn)) = prompt_custom_rule(hwnd) {
+            if let Some((pat, plane, target_vpn)) = prompt_custom_rule(hwnd, data.state.dark) {
                 let mut next = data.state.adaptive.clone();
                 if let Some(existing) = next.custom_rules.iter_mut().find(|rule| rule.pattern == pat) {
                     existing.plane = plane;
@@ -3121,7 +3215,7 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             }
         }
         HitId::TestDomainRule => {
-            if let Some(host) = prompt_test_domain(hwnd) {
+            if let Some(host) = prompt_test_domain(hwnd, data.state.dark) {
                 let dec = resolve_route(&host, &data.state.adaptive);
                 let via = match (dec.plane, dec.target_vpn.as_deref()) {
                     (AdaptivePlane::Vpn, Some(pin)) => format!("VPN ({pin})"),
@@ -3175,7 +3269,7 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             let Some(host) = data.state.recent_cache.get(idx).map(|ev| ev.host.clone()) else {
                 return;
             };
-            let Some(pat) = normalize_domain_pattern(&host) else {
+            let Some(pat) = canonical_pin_pattern(&host) else {
                 return;
             };
             let mut next = data.state.adaptive.clone();
