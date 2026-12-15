@@ -1276,7 +1276,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                             ButtonKind::Standard,
                             data.hovered == Some(HitId::InstallOvpn),
                             data.pressed == Some(HitId::InstallOvpn),
-                            false,
+                            data.native_setup.is_some(),
                             dpi,
                             f_small,
                             pal,
@@ -1365,7 +1365,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                             ButtonKind::Standard,
                             data.hovered == Some(HitId::InstallAwg),
                             data.pressed == Some(HitId::InstallAwg),
-                            false,
+                            data.native_setup.is_some(),
                             dpi,
                             f_small,
                             pal,
@@ -2703,7 +2703,9 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
         | HitId::RescanWarp
         | HitId::RenewWarp
         | HitId::UpgradeNativePool
+        | HitId::InstallOvpn
         | HitId::OptimizeOvpn
+        | HitId::InstallAwg
         | HitId::OptimizeAwg => {
             if data.native_setup.is_some() { return; }
             let needs_sid = matches!(
@@ -2725,7 +2727,9 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 HitId::ProvisionWarp => (format!("--provision-warp --user-sid {sid}"), "Setting up Native WARP…"),
                 HitId::RescanWarp => ("--rescan-warp".to_owned(), "Scanning WARP endpoints…"),
                 HitId::RenewWarp => (format!("--renew-native-warp --user-sid {sid}"), "Renewing Native WARP enrollment…"),
+                HitId::InstallOvpn => ("--install-ovpn-headless".to_owned(), "Downloading & installing Headless OpenVPN 2.7 DCO (1 UAC)…"),
                 HitId::OptimizeOvpn => ("--optimize-ovpn".to_owned(), "Stripping OpenVPN GUI & idle services…"),
+                HitId::InstallAwg => ("--install-awg-headless".to_owned(), "Downloading & installing Headless AmneziaWG 3.1 (1 UAC)…"),
                 HitId::OptimizeAwg => ("--optimize-awg".to_owned(), "Removing AmneziaWGManager idle service…"),
                 _ => {
                     let pool = quote_win_arg(&vpn_pool_path().to_string_lossy());
@@ -2871,26 +2875,6 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             } else {
                 data.state.installing_wg = true;
                 data.state.status_banner = Some(("Installing WireGuard via winget...".to_string(), false));
-                data.wiz_refresh_ticks = 0;
-                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
-            }
-        }
-        HitId::InstallOvpn => {
-            if let Err(e) = launch_winget_install("OpenVPNTechnologies.OpenVPN") {
-                data.state.status_banner = Some((e, true));
-            } else {
-                data.state.installing_ovpn = true;
-                data.state.status_banner = Some(("Installing Headless OpenVPN 2.7 DCO via winget...".to_string(), false));
-                data.wiz_refresh_ticks = 0;
-                let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
-            }
-        }
-        HitId::InstallAwg => {
-            if let Err(e) = launch_winget_install("Amnezia.AmneziaWG") {
-                data.state.status_banner = Some((e, true));
-            } else {
-                data.state.installing_awg = true;
-                data.state.status_banner = Some(("Installing Headless AmneziaWG 3.1 via winget...".to_string(), false));
                 data.wiz_refresh_ticks = 0;
                 let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 2000, None);
             }
@@ -3400,16 +3384,20 @@ unsafe extern "system" fn wizard_wnd_proc(
                     d.state.refresh_live(&cfg);
                     if let Some((process, hit)) = data_setup_status(d) {
                         d.native_setup.take();
-                        if matches!(process, Ok(0)) && hit == HitId::OptimizeOvpn {
+                        if matches!(process, Ok(0)) && matches!(hit, HitId::InstallOvpn | HitId::OptimizeOvpn) {
                             let _ = remove_openvpn_gui_autorun();
                         }
                         d.state.refresh_live(&cfg);
                         let (message, error) = match (process, hit) {
                             (Ok(0), HitId::ProvisionWarp | HitId::RenewWarp) => ("Native WARP setup complete.", false),
                             (Ok(0), HitId::RescanWarp) => ("WARP endpoint scan complete.", false),
+                            (Ok(0), HitId::InstallOvpn) => ("Headless OpenVPN 2.7 DCO installed — zero GUI or idle services.", false),
                             (Ok(0), HitId::OptimizeOvpn) => ("OpenVPN switched to Headless DCO — GUI & idle services removed.", false),
+                            (Ok(0), HitId::InstallAwg) => ("Headless AmneziaWG 3.1 installed — zero manager service.", false),
                             (Ok(0), HitId::OptimizeAwg) => ("AmneziaWG switched to Headless — manager service removed.", false),
                             (Ok(0), _) => ("WireGuard profile upgrade complete.", false),
+                            (Ok(_), HitId::InstallOvpn) => ("OpenVPN headless install failed — check setup.log or install manually.", true),
+                            (Ok(_), HitId::InstallAwg) => ("AmneziaWG headless install failed — check setup.log or install manually.", true),
                             (Ok(_), _) => ("Setup failed. Check diagnostics or re-import the original profile.", true),
                             (Err(_), _) => ("Could not read setup status. Refresh after it completes.", true),
                         };

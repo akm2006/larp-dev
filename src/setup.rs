@@ -26,19 +26,32 @@ use crate::warp_native::{
     warp_wg_conf_path,
 };
 use crate::wgnt::run_wg_service;
+use std::ffi::c_void;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, LPARAM, WPARAM};
+use windows::core::{GUID, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, LocalFree, HANDLE, HLOCAL, HMODULE, HWND, LPARAM, WPARAM,
+};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
@@ -2063,6 +2076,781 @@ pub fn run_optimize_ovpn() -> Result<(), String> {
     Ok(())
 }
 
+const OVPN_DOWNLOAD_PAGE_URL: &str = "https://openvpn.net/community-downloads/";
+const AWG_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/amnezia-vpn/amneziawg-windows-client/releases/latest";
+
+const OVPN_ALLOWED_HOSTS: &[&str] = &[
+    "openvpn.net",
+    "www.openvpn.net",
+    "swupdate.openvpn.org",
+    "swupdate.openvpn.net",
+    "build.openvpn.net",
+];
+const AWG_ALLOWED_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+struct WinHttpHandle(*mut c_void);
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct LibraryGuard(HMODULE);
+impl Drop for LibraryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
+    if url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err("URL contains invalid whitespace or control characters".to_string());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("Only HTTPS URLs are permitted".to_string());
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("URL authority is missing or contains userinfo".to_string());
+    }
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains('[') {
+            return Err("Invalid HTTPS host/port".to_string());
+        }
+        let parsed_port = p
+            .parse::<u16>()
+            .map_err(|_| "Invalid HTTPS port".to_string())?;
+        if parsed_port == 0 {
+            return Err("Invalid port 0".to_string());
+        }
+        (h.to_ascii_lowercase(), parsed_port)
+    } else {
+        (authority.to_ascii_lowercase(), 443)
+    };
+    if host.is_empty() {
+        return Err("Empty HTTPS host".to_string());
+    }
+    Ok((host, port, path.to_string()))
+}
+
+pub fn is_host_allowed(host: &str, allowed: &[&str]) -> bool {
+    let lower = host.to_ascii_lowercase();
+    allowed.iter().any(|entry| entry.eq_ignore_ascii_case(&lower))
+}
+
+fn resolve_redirect_url(current_host: &str, current_port: u16, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.starts_with('/') {
+        let authority = if current_port == 443 {
+            current_host.to_string()
+        } else {
+            format!("{current_host}:{current_port}")
+        };
+        Ok(format!("https://{authority}{loc}"))
+    } else {
+        Ok(loc.to_string())
+    }
+}
+
+fn winhttp_fetch_to_writer(
+    start_url: &str,
+    allowed_hosts: &[&str],
+    max_bytes: usize,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    unsafe {
+        let ua = to_wide(&format!("LARP/{APP_VERSION}"));
+        let h_session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return Err("WinHttpOpen failed".to_string());
+        }
+        let _session = WinHttpHandle(h_session);
+        let _ = WinHttpSetTimeouts(h_session, 15_000, 15_000, 30_000, 30_000);
+
+        let mut current_url = start_url.to_string();
+        for _hop in 0..=5 {
+            let (host, port, path) = parse_https_url(&current_url)?;
+            if !is_host_allowed(&host, allowed_hosts) {
+                return Err(format!("Blocked disallowed HTTPS host: {host}"));
+            }
+            let w_host = to_wide(&host);
+            let h_connect = WinHttpConnect(h_session, PCWSTR(w_host.as_ptr()), port, 0);
+            if h_connect.is_null() {
+                return Err(format!("WinHttpConnect failed for {host}"));
+            }
+            let _connect = WinHttpHandle(h_connect);
+
+            let method = to_wide("GET");
+            let w_path = to_wide(&path);
+            let h_request = WinHttpOpenRequest(
+                h_connect,
+                PCWSTR(method.as_ptr()),
+                PCWSTR(w_path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if h_request.is_null() {
+                return Err(format!("WinHttpOpenRequest failed for {host}"));
+            }
+            let _request = WinHttpHandle(h_request);
+
+            // Disable automatic redirects so every hop is re-validated against HTTPS + allowlist.
+            let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
+            let _ = WinHttpSetOption(
+                Some(h_request),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&disable_redirects.to_ne_bytes()),
+            );
+
+            WinHttpSendRequest(h_request, None, None, 0, 0, 0)
+                .map_err(|e| format!("WinHttpSendRequest({host}) failed: {e}"))?;
+            WinHttpReceiveResponse(h_request, std::ptr::null_mut())
+                .map_err(|e| format!("WinHttpReceiveResponse({host}) failed: {e}"))?;
+
+            let mut status_code: u32 = 0;
+            let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut c_void),
+                &mut status_len,
+                std::ptr::null_mut(),
+            )
+            .map_err(|e| format!("WinHttpQueryHeaders(status) failed: {e}"))?;
+
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let mut loc_buf = [0u16; 2048];
+                let mut loc_len = (loc_buf.len() * std::mem::size_of::<u16>()) as u32;
+                WinHttpQueryHeaders(
+                    h_request,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(loc_buf.as_mut_ptr() as *mut c_void),
+                    &mut loc_len,
+                    std::ptr::null_mut(),
+                )
+                .map_err(|e| format!("Redirect missing valid Location header: {e}"))?;
+                let u16_len = (loc_len as usize / 2).min(loc_buf.len());
+                let nul = loc_buf[..u16_len]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(u16_len);
+                let loc = String::from_utf16_lossy(&loc_buf[..nul]);
+                current_url = resolve_redirect_url(&host, port, &loc)?;
+                continue;
+            }
+
+            if status_code != 200 {
+                return Err(format!("Unexpected HTTP status {status_code} from {host}"));
+            }
+
+            let mut total: usize = 0;
+            let mut chunk = vec![0u8; 65_536];
+            loop {
+                let mut avail: u32 = 0;
+                if WinHttpReadData(
+                    h_request,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    chunk.len() as u32,
+                    &mut avail,
+                )
+                .is_err()
+                {
+                    return Err(format!("WinHttpReadData failed while reading from {host}"));
+                }
+                if avail == 0 {
+                    writer
+                        .flush()
+                        .map_err(|e| format!("Output flush failed: {e}"))?;
+                    return Ok(());
+                }
+                total = total
+                    .checked_add(avail as usize)
+                    .ok_or_else(|| "Download size overflow".to_string())?;
+                if total > max_bytes {
+                    return Err(format!(
+                        "Download exceeded limit of {} bytes from {host}",
+                        max_bytes
+                    ));
+                }
+                writer
+                    .write_all(&chunk[..avail as usize])
+                    .map_err(|e| format!("Failed writing downloaded bytes: {e}"))?;
+            }
+        }
+        Err("Too many HTTP redirects".to_string())
+    }
+}
+
+fn winhttp_get_text(url: &str, allowed_hosts: &[&str], max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    winhttp_fetch_to_writer(url, allowed_hosts, max_bytes, &mut buf)?;
+    String::from_utf8(buf).map_err(|e| format!("Response was not valid UTF-8: {e}"))
+}
+
+fn winhttp_download_file(
+    url: &str,
+    allowed_hosts: &[&str],
+    dest: &Path,
+    max_bytes: usize,
+) -> Result<(), String> {
+    let mut file =
+        fs::File::create(dest).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
+    winhttp_fetch_to_writer(url, allowed_hosts, max_bytes, &mut file)
+}
+
+pub fn extract_latest_openvpn_msi_url(html: &str) -> Option<String> {
+    let mut best: Option<((u32, u32, u32, u32), String)> = None;
+    for prefix in [
+        "https://swupdate.openvpn.org/community/releases/OpenVPN-",
+        "https://swupdate.openvpn.net/community/releases/OpenVPN-",
+    ] {
+        let mut cursor = html;
+        while let Some(pos) = cursor.find(prefix) {
+            let candidate_start = &cursor[pos..];
+            let end_idx = candidate_start
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, ':' | '/' | '.' | '-' | '_'))
+                .unwrap_or(candidate_start.len());
+            let url = &candidate_start[..end_idx];
+            if let Some(stem) = url
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix("-amd64.msi"))
+            {
+                if stem
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-' || b == b'I')
+                {
+                    let (ver_part, build_part) = stem.split_once("-I").unwrap_or((stem, "0"));
+                    let mut nums = ver_part.split('.').map(|p| p.parse::<u32>().ok());
+                    if let (Some(Some(maj)), Some(Some(min))) = (nums.next(), nums.next()) {
+                        let pat = nums.next().flatten().unwrap_or(0);
+                        let build = build_part.parse::<u32>().unwrap_or(0);
+                        let key = (maj, min, pat, build);
+                        if best.as_ref().is_none_or(|(b_key, _)| key > *b_key) {
+                            best = Some((key, url.to_string()));
+                        }
+                    }
+                }
+            }
+            cursor = &candidate_start[prefix.len()..];
+        }
+    }
+    best.map(|(_, url)| url)
+}
+
+fn find_json_string_field_in_obj(obj: &str, field: &str) -> Option<String> {
+    let key = format!("\"{field}\"");
+    let mut pos = 0usize;
+    while let Some(idx) = obj[pos..].find(&key) {
+        let abs = pos + idx + key.len();
+        let after_key = obj[abs..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let after_ws = after_colon.trim_start();
+            if let Some(str_body) = after_ws.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = str_body.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            let next = chars.next()?;
+                            match next {
+                                '"' | '\\' | '/' => out.push(next),
+                                _ => out.push(next),
+                            }
+                        }
+                        '"' => return Some(out),
+                        _ => out.push(c),
+                    }
+                }
+            }
+        }
+        pos = abs;
+    }
+    None
+}
+
+pub fn extract_latest_amneziawg_msi_asset(json: &str) -> Option<(String, Option<String>)> {
+    let assets_pos = json.find("\"assets\"")?;
+    let arr_open = json[assets_pos..].find('[')?;
+    let mut idx = assets_pos + arr_open + 1;
+    let bytes = json.as_bytes();
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b']' => break,
+            b'{' => {
+                let start = idx;
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                while idx < bytes.len() {
+                    let b = bytes[idx];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    idx += 1;
+                                    break;
+                                }
+                            }
+                            b'[' => depth += 1,
+                            b']' => {
+                                if depth > 0 {
+                                    depth -= 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    idx += 1;
+                }
+                let obj = &json[start..idx];
+                if let Some(name) = find_json_string_field_in_obj(obj, "name") {
+                    if name.starts_with("amneziawg-amd64-") && name.ends_with(".msi") {
+                        if let Some(url) = find_json_string_field_in_obj(obj, "browser_download_url") {
+                            if url.starts_with("https://") {
+                                let digest = find_json_string_field_in_obj(obj, "digest")
+                                    .and_then(|d| {
+                                        let hex = d.strip_prefix("sha256:")?.trim();
+                                        (hex.len() == 64
+                                            && hex.bytes().all(|ch| ch.is_ascii_hexdigit()))
+                                        .then(|| hex.to_ascii_lowercase())
+                                    });
+                                return Some((url, digest));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+struct Sha256Hasher {
+    state: [u32; 8],
+    bit_len: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+}
+
+impl Sha256Hasher {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            bit_len: 0,
+            buf: [0u8; 64],
+            buf_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let o = i * 4;
+            w[i] = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.bit_len = self.bit_len.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = data.len().min(need);
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress(&mut self.state, &blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let total_bits = self.bit_len;
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let blk = self.buf;
+            Self::compress(&mut self.state, &blk);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let blk = self.buf;
+        Self::compress(&mut self.state, &blk);
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+#[cfg(test)]
+pub fn sha256_bytes_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finish_hex()
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; 65_536];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+#[repr(C)]
+struct WinTrustFileInfo {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: HANDLE,
+    pg_known_subject: *mut GUID,
+}
+
+#[repr(C)]
+struct WinTrustData {
+    cb_struct: u32,
+    p_policy_callback_data: *mut c_void,
+    p_sip_client_data: *mut c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WinTrustFileInfo,
+    dw_state_action: u32,
+    h_wvt_state_data: HANDLE,
+    pwsz_url_reference: *mut u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut c_void,
+}
+
+type WinVerifyTrustFn = unsafe extern "system" fn(HWND, *mut GUID, *mut c_void) -> i32;
+
+pub fn verify_authenticode_signature(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("Cannot verify missing file {}", path.display()));
+    }
+    unsafe {
+        let w_dll = to_wide("wintrust.dll");
+        let h_mod = LoadLibraryExW(
+            PCWSTR(w_dll.as_ptr()),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .map_err(|e| format!("LoadLibraryExW(wintrust.dll) failed: {e}"))?;
+        let _guard = LibraryGuard(h_mod);
+        let Some(proc_addr) = GetProcAddress(h_mod, PCSTR(b"WinVerifyTrust\0".as_ptr())) else {
+            return Err("WinVerifyTrust export missing in wintrust.dll".to_string());
+        };
+        let win_verify_trust: WinVerifyTrustFn = std::mem::transmute(proc_addr);
+
+        let w_path = to_wide(&path.to_string_lossy());
+        let mut file_info = WinTrustFileInfo {
+            cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+            pcwsz_file_path: w_path.as_ptr(),
+            h_file: HANDLE::default(),
+            pg_known_subject: std::ptr::null_mut(),
+        };
+        let mut trust_data = WinTrustData {
+            cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: 2,          // WTD_UI_NONE
+            fdw_revocation_checks: 0, // WTD_REVOKE_NONE
+            dw_union_choice: 1,       // WTD_CHOICE_FILE
+            p_file: &mut file_info,
+            dw_state_action: 1, // WTD_STATEACTION_VERIFY
+            h_wvt_state_data: HANDLE::default(),
+            pwsz_url_reference: std::ptr::null_mut(),
+            dw_prov_flags: 0x0000_1000, // WTD_CACHE_ONLY_URL_RETRIEVAL
+            dw_ui_context: 0,
+            p_signature_settings: std::ptr::null_mut(),
+        };
+        // WINTRUST_ACTION_GENERIC_VERIFY_V2 = {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+        let mut policy = GUID::from_values(
+            0x00AA_C56B,
+            0xCD44,
+            0x11d0,
+            [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+        );
+        let invalid_hwnd = HWND(-1isize as *mut c_void);
+        let status = win_verify_trust(
+            invalid_hwnd,
+            &mut policy,
+            &mut trust_data as *mut WinTrustData as *mut c_void,
+        );
+        trust_data.dw_state_action = 2; // WTD_STATEACTION_CLOSE
+        let _ = win_verify_trust(
+            invalid_hwnd,
+            &mut policy,
+            &mut trust_data as *mut WinTrustData as *mut c_void,
+        );
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Authenticode signature verification failed (0x{:08X})",
+                status as u32
+            ))
+        }
+    }
+}
+
+pub fn run_install_ovpn_headless() -> Result<(), String> {
+    if openvpn_exe_path().is_some() {
+        return run_optimize_ovpn();
+    }
+    let pd_dir = ensure_locked_programdata_dir()?;
+    let tmp_dir = pd_dir.join("tmp");
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed creating staging dir {}: {e}", tmp_dir.display()))?;
+    let msi_path = tmp_dir.join("larp_openvpn_setup.msi");
+    let _msi_guard = TempFileGuard(msi_path.clone());
+
+    let direct_err = (|| -> Result<(), String> {
+        let html = winhttp_get_text(OVPN_DOWNLOAD_PAGE_URL, OVPN_ALLOWED_HOSTS, 2 * 1024 * 1024)?;
+        let msi_url = extract_latest_openvpn_msi_url(&html)
+            .ok_or_else(|| "Could not find OpenVPN amd64 MSI URL on downloads page".to_string())?;
+        winhttp_download_file(&msi_url, OVPN_ALLOWED_HOSTS, &msi_path, 64 * 1024 * 1024)?;
+        verify_authenticode_signature(&msi_path)?;
+        let msi_str = msi_path.to_string_lossy().into_owned();
+        let status = Command::new("msiexec.exe")
+            .args([
+                "/i",
+                &msi_str,
+                "/qn",
+                "/norestart",
+                "ADDLOCAL=OpenVPN,Drivers,Drivers.OvpnDco,Drivers.TAPWindows6",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed launching msiexec for OpenVPN: {e}"))?;
+        let raw = status.code().unwrap_or(-1);
+        if !matches!(raw, 0 | 3010 | 1641) {
+            return Err(format!("OpenVPN headless MSI exited with code {raw}"));
+        }
+        Ok(())
+    })();
+
+    if let Err(ref err) = direct_err {
+        append_setup_log(&format!("Direct OpenVPN fetch failed ({err}); checking winget fallback"));
+        if has_winget() {
+            run_hidden(
+                Path::new("winget.exe"),
+                &[
+                    "install",
+                    "-e",
+                    "--id",
+                    "OpenVPNTechnologies.OpenVPN",
+                    "--silent",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--override",
+                    "/qn /norestart ADDLOCAL=OpenVPN,Drivers,Drivers.OvpnDco,Drivers.TAPWindows6",
+                ],
+            )?;
+        } else {
+            return Err(err.clone());
+        }
+    }
+
+    if openvpn_exe_path().is_none() {
+        return Err("OpenVPN core executable not found after headless installation".to_string());
+    }
+    let _ = remove_openvpn_gui_autorun();
+    append_setup_log("Installed Headless OpenVPN 2.7 DCO (zero GUI or idle services)");
+    notify_running_tray_reload();
+    Ok(())
+}
+
+pub fn run_install_awg_headless() -> Result<(), String> {
+    if amneziawg_exe_path().is_some() {
+        return run_optimize_awg();
+    }
+    let pd_dir = ensure_locked_programdata_dir()?;
+    let tmp_dir = pd_dir.join("tmp");
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed creating staging dir {}: {e}", tmp_dir.display()))?;
+    let msi_path = tmp_dir.join("larp_amneziawg_setup.msi");
+    let _msi_guard = TempFileGuard(msi_path.clone());
+
+    let direct_err = (|| -> Result<(), String> {
+        let json = winhttp_get_text(AWG_RELEASES_API_URL, AWG_ALLOWED_HOSTS, 2 * 1024 * 1024)?;
+        let (msi_url, expected_sha) = extract_latest_amneziawg_msi_asset(&json)
+            .ok_or_else(|| "Could not find AmneziaWG amd64 MSI in latest GitHub release".to_string())?;
+        winhttp_download_file(&msi_url, AWG_ALLOWED_HOSTS, &msi_path, 64 * 1024 * 1024)?;
+        if let Some(expected) = expected_sha {
+            let actual = sha256_file_hex(&msi_path)?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                return Err(format!(
+                    "AmneziaWG MSI SHA-256 mismatch (expected {expected}, got {actual})"
+                ));
+            }
+        } else {
+            verify_authenticode_signature(&msi_path)?;
+        }
+        let msi_str = msi_path.to_string_lossy().into_owned();
+        let status = Command::new("msiexec.exe")
+            .args(["/i", &msi_str, "DO_NOT_LAUNCH=1", "/qn", "/norestart"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed launching msiexec for AmneziaWG: {e}"))?;
+        let raw = status.code().unwrap_or(-1);
+        if !matches!(raw, 0 | 3010 | 1641) {
+            return Err(format!("AmneziaWG headless MSI exited with code {raw}"));
+        }
+        Ok(())
+    })();
+
+    if let Err(ref err) = direct_err {
+        append_setup_log(&format!("Direct AmneziaWG fetch failed ({err}); checking winget fallback"));
+        if has_winget() {
+            run_hidden(
+                Path::new("winget.exe"),
+                &[
+                    "install",
+                    "-e",
+                    "--id",
+                    "Amnezia.AmneziaWG",
+                    "--silent",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--override",
+                    "DO_NOT_LAUNCH=1 /qn /norestart",
+                ],
+            )?;
+        } else {
+            return Err(err.clone());
+        }
+    }
+
+    if amneziawg_exe_path().is_none() {
+        return Err("AmneziaWG executable not found after headless installation".to_string());
+    }
+    run_optimize_awg()?;
+    append_setup_log("Installed Headless AmneziaWG (zero manager service)");
+    notify_running_tray_reload();
+    Ok(())
+}
+
 pub fn run_optimize_awg() -> Result<(), String> {
     let Some(awg_exe) = amneziawg_exe_path() else {
         return Err("AmneziaWG is not installed".to_string());
@@ -2533,6 +3321,8 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut warp_license: Option<String> = None;
     let mut rescan_warp = false;
     let mut upgrade_native = false;
+    let mut install_ovpn_headless = false;
+    let mut install_awg_headless = false;
     let mut optimize_ovpn = false;
     let mut optimize_awg = false;
     let mut disable_warp = false;
@@ -2678,6 +3468,8 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             }
             "--rescan-warp" => rescan_warp = true,
             "--upgrade-native-pool" => upgrade_native = true,
+            "--install-ovpn-headless" => install_ovpn_headless = true,
+            "--install-awg-headless" => install_awg_headless = true,
             "--optimize-ovpn" => optimize_ovpn = true,
             "--optimize-awg" => optimize_awg = true,
             "--install-warp" => install_warp = true,
@@ -2823,6 +3615,10 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
         }
     } else if rescan_warp {
         run_rescan_warp()
+    } else if install_ovpn_headless {
+        run_install_ovpn_headless()
+    } else if install_awg_headless {
+        run_install_awg_headless()
     } else if optimize_ovpn {
         run_optimize_ovpn()
     } else if optimize_awg {
@@ -3067,5 +3863,122 @@ mod tests {
             "Other VPN",
             r"MsiExec.exe /X{076142F8-FC05-4567-B85D-064A32E6745E}"
         ));
+    }
+
+    #[test]
+    fn parses_https_urls_and_enforces_host_allowlist() {
+        assert_eq!(
+            parse_https_url("https://SWUPDATE.OpenVPN.org:8443/community/releases/test.msi"),
+            Ok((
+                "swupdate.openvpn.org".to_string(),
+                8443,
+                "/community/releases/test.msi".to_string()
+            ))
+        );
+        assert!(parse_https_url("http://swupdate.openvpn.org/test.msi").is_err());
+        assert!(parse_https_url("https://user@github.com/file").is_err());
+        assert!(parse_https_url("https://github.com/a b").is_err());
+        assert!(is_host_allowed("swupdate.openvpn.net", OVPN_ALLOWED_HOSTS));
+        assert!(!is_host_allowed("evil.example.com", OVPN_ALLOWED_HOSTS));
+        assert!(is_host_allowed(
+            "release-assets.githubusercontent.com",
+            AWG_ALLOWED_HOSTS
+        ));
+    }
+
+    #[test]
+    fn extracts_latest_openvpn_msi_and_amneziawg_asset_with_sha256() {
+        let html = r#"
+            <a href="https://swupdate.openvpn.org/community/releases/OpenVPN-2.6.14-I001-amd64.msi">old</a>
+            <a href="https://swupdate.openvpn.net/community/releases/OpenVPN-2.7.10-I001-amd64.msi">new</a>
+            <a href="https://swupdate.openvpn.org/community/releases/OpenVPN-2.7.9-I002-amd64.msi">mid</a>
+        "#;
+        assert_eq!(
+            extract_latest_openvpn_msi_url(html).as_deref(),
+            Some("https://swupdate.openvpn.net/community/releases/OpenVPN-2.7.10-I001-amd64.msi")
+        );
+
+        let gh_json = r#"{
+            "tag_name": "3.1.0",
+            "assets": [
+                {
+                    "name": "amneziawg-arm64-3.1.0.msi",
+                    "digest": "sha256:3aec023884944890fac151f9cd4be3e92d39f9987c49da248837529c006ea2aa",
+                    "browser_download_url": "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/3.1.0/amneziawg-arm64-3.1.0.msi"
+                },
+                {
+                    "name": "amneziawg-amd64-3.1.0.msi",
+                    "digest": "sha256:A1B48EA8699CD347832A3691D832004574EF8AD65BCF887611AC8ACB99B7DE8B",
+                    "browser_download_url": "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/3.1.0/amneziawg-amd64-3.1.0.msi"
+                }
+            ]
+        }"#;
+        let (url, digest) =
+            extract_latest_amneziawg_msi_asset(gh_json).expect("amd64 asset expected");
+        assert_eq!(
+            url,
+            "https://github.com/amnezia-vpn/amneziawg-windows-client/releases/download/3.1.0/amneziawg-amd64-3.1.0.msi"
+        );
+        assert_eq!(
+            digest.as_deref(),
+            Some("a1b48ea8699cd347832a3691d832004574ef8ad65bcf887611ac8acb99b7de8b")
+        );
+    }
+
+    #[test]
+    fn computes_rfc6234_sha256_vectors() {
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let a1000 = vec![b'a'; 1000];
+        assert_eq!(
+            sha256_bytes_hex(&a1000),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+    }
+
+    #[test]
+    fn verifies_authenticode_on_embedded_signed_binary_and_rejects_unsigned_file() {
+        let signed = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"drivers\amd64\wireguard.dll");
+        verify_authenticode_signature(&signed).expect("embedded Authenticode signature should pass");
+        let tmp = std::env::temp_dir().join("larp_unsigned_trust_test.bin");
+        let _guard = TempFileGuard(tmp.clone());
+        fs::write(&tmp, b"not a signed PE or MSI").unwrap();
+        assert!(verify_authenticode_signature(&tmp).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires live Internet connectivity to upstream release servers"]
+    fn live_fetches_and_verifies_upstream_msis() {
+        let html = winhttp_get_text(OVPN_DOWNLOAD_PAGE_URL, OVPN_ALLOWED_HOSTS, 2 * 1024 * 1024)
+            .expect("openvpn downloads html");
+        let ovpn_url = extract_latest_openvpn_msi_url(&html).expect("openvpn msi url");
+        let ovpn_tmp = std::env::temp_dir().join("larp_live_ovpn_test.msi");
+        let _g1 = TempFileGuard(ovpn_tmp.clone());
+        winhttp_download_file(&ovpn_url, OVPN_ALLOWED_HOSTS, &ovpn_tmp, 64 * 1024 * 1024)
+            .expect("openvpn msi download");
+        assert!(fs::metadata(&ovpn_tmp).unwrap().len() > 1_000_000);
+        verify_authenticode_signature(&ovpn_tmp).expect("openvpn msi authenticode");
+
+        let json = winhttp_get_text(AWG_RELEASES_API_URL, AWG_ALLOWED_HOSTS, 2 * 1024 * 1024)
+            .expect("amneziawg github api json");
+        let (awg_url, expected_sha) =
+            extract_latest_amneziawg_msi_asset(&json).expect("amneziawg asset");
+        let awg_tmp = std::env::temp_dir().join("larp_live_awg_test.msi");
+        let _g2 = TempFileGuard(awg_tmp.clone());
+        winhttp_download_file(&awg_url, AWG_ALLOWED_HOSTS, &awg_tmp, 64 * 1024 * 1024)
+            .expect("amneziawg msi download");
+        assert!(fs::metadata(&awg_tmp).unwrap().len() > 1_000_000);
+        if let Some(expected) = expected_sha {
+            let actual = sha256_file_hex(&awg_tmp).expect("sha256");
+            assert_eq!(actual, expected);
+        } else {
+            verify_authenticode_signature(&awg_tmp).expect("amneziawg msi authenticode");
+        }
     }
 }
