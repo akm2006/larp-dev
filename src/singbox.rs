@@ -847,8 +847,8 @@ mod tests {
         });
 
         let warp = sample_wg("162.159.192.1:2408", true);
-        let vpn = sample_wg("149.50.211.156:51820", false);
-        let sg = sample_wg("185.159.156.10:51820", false);
+        let vpn = sample_wg("198.51.100.10:51820", false);
+        let sg = sample_wg("203.0.113.10:51820", false);
 
         let json = generate_singbox_config(
             &cfg,
@@ -900,8 +900,8 @@ mod tests {
             target_vpn: Some("sg".to_string()),
         });
         let warp = sample_wg("162.159.192.1:2408", true);
-        let vpn = sample_wg("149.50.211.156:51820", false);
-        let sg = sample_wg("185.159.156.10:51820", false);
+        let vpn = sample_wg("198.51.100.10:51820", false);
+        let sg = sample_wg("203.0.113.10:51820", false);
         let json = generate_singbox_config(&cfg, Some(&warp), &[("vpn", &vpn), ("vpn_sg", &sg)], None)
             .expect("config should generate");
         let out_path = std::env::var("LARP_SINGBOX_CHECK_OUT")
@@ -936,7 +936,7 @@ mod tests {
             ..Default::default()
         };
         let warp = sample_wg("162.159.192.1:2408", true);
-        let vpn = sample_wg("149.50.211.156:51820", false);
+        let vpn = sample_wg("198.51.100.10:51820", false);
         let json = generate_singbox_config(&cfg, Some(&warp), &[("vpn", &vpn)], None)
             .expect("config should generate");
 

@@ -369,8 +369,8 @@ mod tests {
     #[test]
     fn validates_ipv4_and_ipv6() {
         assert_eq!(
-            parse_plain_ip("104.28.210.144\n").as_deref(),
-            Some("104.28.210.144")
+            parse_plain_ip("203.0.113.44\n").as_deref(),
+            Some("203.0.113.44")
         );
         assert_eq!(
             parse_plain_ip("2a09:bac5:3ad9::26").as_deref(),

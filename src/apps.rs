@@ -824,7 +824,7 @@ mod tests {
             r"C:\Program Files\WindowsApps\Anthropic.Claude\claude-ssh-askpass.exe"
         ));
         assert!(is_excluded_app_exe(
-            r"C:\Users\akash\AppData\Local\LARP\larp.exe"
+            r"C:\Users\User\AppData\Local\LARP\larp.exe"
         ));
         assert!(is_excluded_app_exe(
             r"C:\ProgramData\LARP\larp-svc.exe"
