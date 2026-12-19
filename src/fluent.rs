@@ -10,9 +10,9 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     GdiFlush, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, FF_SWISS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY,
-    TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_SWISS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 use windows::Win32::System::Registry::{
@@ -335,6 +335,29 @@ impl DibCanvas {
         }
     }
 
+    pub unsafe fn dim_rect(&mut self, rc: RECT, alpha: f32) {
+        let _ = GdiFlush();
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.002 {
+            return;
+        }
+        let x0 = rc.left.clamp(0, self.w);
+        let x1 = rc.right.clamp(0, self.w);
+        let y0 = rc.top.clamp(0, self.h);
+        let y1 = rc.bottom.clamp(0, self.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let stride = self.w as usize;
+        let buf = self.pixels_mut();
+        for y in y0..y1 {
+            let row = &mut buf[(y as usize) * stride..((y + 1) as usize) * stride];
+            for px in &mut row[(x0 as usize)..(x1 as usize)] {
+                Self::blend_at(px, 0.0, 0.0, 0.0, a);
+            }
+        }
+    }
+
     /// Anti-aliased SDF rounded rectangle with optional 1px border & Fluent 2 top-edge sheen.
     pub unsafe fn round_box(
         &mut self,
@@ -493,6 +516,23 @@ impl DibCanvas {
         }
     }
 
+    pub unsafe fn measure_text_w(&self, text: &str, font: HFONT) -> i32 {
+        let mut w: Vec<u16> = text.encode_utf16().collect();
+        if w.is_empty() {
+            return 0;
+        }
+        let old_f = SelectObject(self.hdc, font);
+        let mut rc = RECT::default();
+        let _ = DrawTextW(
+            self.hdc,
+            &mut w,
+            &mut rc,
+            DT_CALCRECT | DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(self.hdc, old_f);
+        (rc.right - rc.left).max(0)
+    }
+
     pub unsafe fn text_line(
         &mut self,
         mut rc: RECT,
@@ -585,6 +625,36 @@ pub unsafe fn draw_nav_indicator(cv: &mut DibCanvas, x: i32, cy: i32, w: i32, h:
 
 pub unsafe fn draw_status_dot(cv: &mut DibCanvas, cx: i32, cy: i32, diam: i32, color: u32) {
     cv.circle(cx as f32, cy as f32, diam as f32 * 0.5, color);
+}
+
+/// Compact 18x18 DIP click-to-open info icon button for TeachingTip-style popovers.
+pub unsafe fn draw_info_button(
+    cv: &mut DibCanvas,
+    rc: RECT,
+    hovered: bool,
+    active: bool,
+    dpi: u32,
+    pal: FluentPalette,
+) {
+    if active || hovered {
+        let fill = if active { pal.card_active } else { pal.card_hover };
+        let stroke = if active { pal.accent } else { pal.stroke };
+        cv.round_box(rc, s(4, dpi) as f32, fill, stroke, 1.0, 0.0);
+    }
+    let fg = if active || hovered {
+        pal.accent
+    } else {
+        pal.text_muted
+    };
+    draw_glyph(
+        cv,
+        (rc.left + rc.right) / 2,
+        (rc.top + rc.bottom) / 2,
+        s(12, dpi),
+        GlyphKind::Info,
+        fg,
+        dpi,
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -861,6 +931,7 @@ pub enum GlyphKind {
     Copy,
     Check,
     Upload,
+    Info,
 }
 
 #[inline]
@@ -1030,6 +1101,12 @@ pub unsafe fn draw_glyph(
                         false,
                     );
                     arrow_stem.min(arrow_head).min(tray)
+                }
+                GlyphKind::Info => {
+                    let ring = ((nx * nx + ny * ny).sqrt() - 0.88).abs();
+                    let stem = sd_seg(nx, ny, 0.0, -0.06, 0.0, 0.48);
+                    let dot = ((nx * nx + (ny + 0.40).powi(2)).sqrt() - 0.11).max(0.0);
+                    ring.min(stem).min(dot)
                 }
             };
 

@@ -2748,7 +2748,7 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
     let adaptive_summary = if !acfg.enabled {
         "Off · Set up in Manager".to_string()
     } else {
-        match acfg.detected_preset() {
+        let base = match acfg.detected_preset() {
             Some(AdaptivePreset::PrivacyFirst) => {
                 if acfg.custom_rules.is_empty() {
                     "Balanced Privacy".to_string()
@@ -2770,6 +2770,17 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
                 let r_lbl = if r == 1 { "site" } else { "sites" };
                 format!("{p} {p_lbl} · {r} {r_lbl}")
             }
+        };
+        if acfg.tun_mode && is_singbox_ready() {
+            let n = acfg.app_rules.len();
+            if n > 0 {
+                let a_lbl = if n == 1 { "app" } else { "apps" };
+                format!("TUN · {base} · {n} {a_lbl}")
+            } else {
+                format!("TUN · {base}")
+            }
+        } else {
+            base
         }
     };
     let Some(ctx) = APP.get() else {
@@ -2787,6 +2798,7 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
             missing_vpn_engine: false,
             installed_vpn_count: 0,
             vpn_selection: "auto".to_string(),
+            active_vpn_id: None,
             active_vpn_label: None,
             active_vpn_rtt: None,
             active_vpn_is_awg: false,
@@ -2843,6 +2855,7 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
         missing_vpn_engine,
         installed_vpn_count,
         vpn_selection: st.config.vpn_selection.clone(),
+        active_vpn_id: st.active_vpn_id.clone(),
         active_vpn_label,
         active_vpn_rtt,
         active_vpn_is_awg,

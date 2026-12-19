@@ -58,6 +58,7 @@ pub struct FlyoutSnapshot {
     pub missing_vpn_engine: bool,
     pub installed_vpn_count: usize,
     pub vpn_selection: String,
+    pub active_vpn_id: Option<String>,
     pub active_vpn_label: Option<String>,
     pub active_vpn_rtt: Option<u32>,
     pub active_vpn_is_awg: bool,
@@ -634,9 +635,9 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         );
 
         let right_lbl = if d.snap.switching && d.snap.desired_mode == *m {
-            Some(("Connecting...", pal.accent))
+            Some(("Connecting...", pal.status_connecting))
         } else if !d.snap.switching && d.snap.active_mode == *m {
-            Some(("Active", pal.text_sec))
+            Some(("Active", mode_color))
         } else if *m == Mode::Warp && d.snap.warp_status == WarpBackendStatus::NotInstalled {
             Some(("Install", pal.accent))
         } else if *m == Mode::Warp && d.snap.warp_status == WarpBackendStatus::Locked {
