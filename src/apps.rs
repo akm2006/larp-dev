@@ -8,6 +8,8 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
 const UNINSTALL_PATHS: &[(HKEY, &str)] = &[
     (
@@ -48,6 +50,40 @@ struct CandidateApp {
     exe_path: String,
     exe_name: String,
     priority: u8,
+}
+
+/// Extracts the primary application icon (`HICON`) embedded in an `.exe` file.
+/// Caller owns the returned handle and must free it with `DestroyIcon`.
+pub fn extract_app_icon(exe_path: &str) -> Option<HICON> {
+    let norm = normalize_slashes(exe_path);
+    if !Path::new(&norm).is_file() {
+        return None;
+    }
+    let wide = to_wide(&norm);
+    unsafe {
+        let mut large = HICON::default();
+        let mut small = HICON::default();
+        let count = ExtractIconExW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            Some(&mut large),
+            Some(&mut small),
+            1,
+        );
+        if count == 0 {
+            return None;
+        }
+        if !large.is_invalid() {
+            if !small.is_invalid() {
+                let _ = DestroyIcon(small);
+            }
+            Some(large)
+        } else if !small.is_invalid() {
+            Some(small)
+        } else {
+            None
+        }
+    }
 }
 
 /// Discovers installed Windows desktop applications using pure Win32 Registry APIs

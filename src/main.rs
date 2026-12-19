@@ -16,6 +16,7 @@ mod probe;
 mod rules;
 mod scm;
 mod setup;
+mod singbox;
 mod warp_cli;
 mod warp_native;
 mod wgnt;
@@ -23,11 +24,11 @@ mod wifi;
 mod wizard;
 
 use config::{
-    amneziawg_exe_path, is_autostart_enabled, is_system_apps_light_theme,
-    is_system_taskbar_light_theme, local_hhmm, log_line, log_path, openvpn_exe_path,
-    set_autostart, to_wide, wireguard_dll_path, wireguard_exe_path, AppConfig, Mode, StartupMode,
-    ThemeMode, WarpBackendStatus, WarpTransport, APP_VERSION, SVC_CF_WARP, SVC_KILLSWITCH,
-    SVC_MASQUE_WARP, SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC,
+    amneziawg_exe_path, app_data_dir, is_autostart_enabled, is_singbox_ready,
+    is_system_apps_light_theme, is_system_taskbar_light_theme, local_hhmm, log_line, log_path,
+    openvpn_exe_path, set_autostart, to_wide, wireguard_dll_path, wireguard_exe_path, AppConfig,
+    Mode, StartupMode, ThemeMode, WarpBackendStatus, WarpTransport, APP_VERSION, SVC_CF_WARP,
+    SVC_KILLSWITCH, SVC_MASQUE_WARP, SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC, SVC_SINGBOX,
 };
 use diag::build_diagnostics_report;
 use icons::{create_tray_icon, tray_icon_size_for_dpi, IconState};
@@ -576,6 +577,7 @@ fn detect_live_mode(pool: &[VpnServer]) -> (Mode, Option<String>) {
     let adaptive_live = APP
         .get()
         .is_some_and(|c| c.adaptive_router.lock().unwrap().is_some())
+        || query_state(SVC_SINGBOX) == SvcState::Running
         || query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running
         || pool.iter().any(|s| {
             matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
@@ -826,7 +828,26 @@ fn stop_killswitch_on_exit(ctx: &AppContext) {
     ctx.ks_mode.store(KS_OFF, Ordering::SeqCst);
 }
 
+fn stop_singbox_if_running() {
+    let st = query_state(SVC_SINGBOX);
+    if st != SvcState::Stopped && st != SvcState::Missing {
+        if let Err(e) = stop_service_and_wait(SVC_SINGBOX, Duration::from_secs(8)) {
+            log_line(&format!("Warning: failed stopping LarpSingBox: {e}"));
+        }
+    }
+}
+
+fn write_singbox_runtime_meta(vpn_selection: &str, ovpn_socks_port: Option<u16>) {
+    let mut body = format!("vpn_selection={vpn_selection}\n");
+    if let Some(p) = ovpn_socks_port {
+        body.push_str(&format!("ovpn_socks_port={p}\n"));
+    }
+    let path = app_data_dir().join(singbox::SINGBOX_RUNTIME_FILE);
+    let _ = crate::setup::replace_protected_file(&path, body.as_bytes());
+}
+
 fn stop_adaptive_router_and_pac(ctx: &AppContext) {
+    stop_singbox_if_running();
     let mut slot = ctx.adaptive_router.lock().unwrap();
     if let Err(error) = adaptive::restore_system_pac() {
         log_line(&format!("Failed restoring Windows proxy settings: {error}"));
@@ -837,6 +858,12 @@ fn stop_adaptive_router_and_pac(ctx: &AppContext) {
 }
 
 fn stop_all_tunnels(keep_service: Option<&str>, pool: &[VpnServer]) -> Result<(), String> {
+    if keep_service != Some(SVC_SINGBOX) {
+        let st = query_state(SVC_SINGBOX);
+        if st != SvcState::Stopped && st != SvcState::Missing {
+            stop_service_and_wait(SVC_SINGBOX, Duration::from_secs(8))?;
+        }
+    }
     if keep_service != Some(SVC_CF_WARP) {
         let st = query_state(SVC_CF_WARP);
         if st != SvcState::Stopped && st != SvcState::Missing {
@@ -979,13 +1006,62 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
     let pool_snapshot = ctx.state.lock().unwrap().vpn_pool.clone();
     if expected == Mode::Adaptive {
         sync_killswitch(ctx, false);
-        refresh_adaptive_adapters(ctx);
-        let routing = ctx.adaptive_router.lock().unwrap().as_ref()
-            .map(|router| (router.owns_system_pac(), router.interfaces()));
         let cfg = AdaptiveConfig::load();
+        let use_tun = cfg.tun_mode && is_singbox_ready();
         let needs_warp = cfg.needs_lane(AdaptivePlane::Warp);
         let needs_default_vpn = adaptive_needs_default_vpn(&cfg);
         let pinned_targets = cfg.referenced_vpn_targets();
+        if use_tun {
+            let sb_state = query_state(SVC_SINGBOX);
+            let status = if sb_state != SvcState::Running {
+                Err("Per-App TUN router stopped")
+            } else if probe_trace().is_none() {
+                Err("Per-App TUN connectivity check failed")
+            } else {
+                let has_any_vpn = needs_default_vpn || !pinned_targets.is_empty();
+                Ok(match (needs_warp, has_any_vpn) {
+                    (true, true) => "WARP, VPN + Direct",
+                    (true, false) => "WARP + Direct",
+                    (false, true) => "VPN + Direct",
+                    (false, false) => "Direct",
+                })
+            };
+            if is_cancelled(ctx, my_gen) {
+                return;
+            }
+            let mut st = ctx.state.lock().unwrap();
+            st.active_mode = if sb_state == SvcState::Running {
+                Mode::Adaptive
+            } else {
+                detect_live_mode(&pool_snapshot).0
+            };
+            st.switching = false;
+            st.last_verified_ip = None;
+            st.ipv6_leak_warning = false;
+            match status {
+                Ok(lanes) => {
+                    ctx.self_heal_attempts.store(0, Ordering::Relaxed);
+                    st.icon_state = IconState::Adaptive;
+                    st.connected_since.get_or_insert_with(Instant::now);
+                    st.status_line = format!("Smart Routing (TUN) · {lanes}");
+                    st.tooltip = format!("LARP — Smart Routing (TUN) · {lanes}");
+                    log_line(&format!("Verified Adaptive TUN · {lanes}"));
+                }
+                Err(warning) => {
+                    st.icon_state = IconState::Error;
+                    st.connected_since = None;
+                    st.status_line = warning.to_string();
+                    st.tooltip = format!("LARP — {warning}");
+                    log_line(&format!("Adaptive TUN verification: {warning}"));
+                }
+            }
+            drop(st);
+            notify_ui(ctx);
+            return;
+        }
+        refresh_adaptive_adapters(ctx);
+        let routing = ctx.adaptive_router.lock().unwrap().as_ref()
+            .map(|router| (router.owns_system_pac(), router.interfaces()));
         let vpn_selection = ctx.state.lock().unwrap().config.vpn_selection.clone();
         let vpn_service = needs_default_vpn
             .then(|| selected_adaptive_vpn(&pool_snapshot, &vpn_selection))
@@ -2112,6 +2188,38 @@ fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
                 let acfg = adaptive.expect("Adaptive settings loaded before switching");
                 if !acfg.enabled {
                     error_msg = Some("Adaptive is turned off in Manager".to_string());
+                } else if acfg.tun_mode && is_singbox_ready() {
+                    let selected_vpn = selected_adaptive_vpn(&pool, &vpn_sel);
+                    let need_ovpn_bridge = adaptive_needs_default_vpn(&acfg)
+                        && selected_vpn
+                            .is_some_and(|s| s.engine == TunnelEngine::OpenVpn);
+                    let mut ovpn_port: Option<u16> = None;
+                    if need_ovpn_bridge {
+                        let bindings = prepare_adaptive_adapters(ctx, &acfg, &pool, &vpn_sel, my_gen);
+                        if is_cancelled(ctx, my_gen) {
+                            let _ = stop_all_tunnels(None, &pool);
+                            return;
+                        }
+                        if let Ok(router) = adaptive::AdaptiveRouter::start_with_bindings(acfg.clone(), bindings) {
+                            ovpn_port = Some(router.port);
+                            *ctx.adaptive_router.lock().unwrap() = Some(router);
+                        }
+                    }
+                    write_singbox_runtime_meta(&vpn_sel, ovpn_port);
+                    match start_service_and_wait(SVC_SINGBOX, Duration::from_secs(10)) {
+                        Ok(()) => {
+                            flush_windows_dns_cache();
+                            log_line(&format!(
+                                "Started LarpSingBox TUN router ({} app rules, {} site rules)",
+                                acfg.app_rules.len(),
+                                acfg.custom_rules.len()
+                            ));
+                        }
+                        Err(e) => {
+                            stop_adaptive_router_and_pac(ctx);
+                            error_msg = Some(format!("Per-App TUN failed to start: {e}"));
+                        }
+                    }
                 } else {
                     let bindings = prepare_adaptive_adapters(ctx, &acfg, &pool, &vpn_sel, my_gen);
                     if is_cancelled(ctx, my_gen) {
@@ -2367,6 +2475,18 @@ fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
                     if target != Mode::Adaptive { continue; }
                     let cfg = AdaptiveConfig::load();
                     if !cfg.enabled { continue; }
+                    let use_tun = cfg.tun_mode && is_singbox_ready();
+                    let tun_running = query_state(SVC_SINGBOX) == SvcState::Running;
+                    let pac_running = ctx.adaptive_router.lock().unwrap().as_ref().is_some_and(|r| r.owns_system_pac());
+                    if use_tun || (tun_running && !use_tun) {
+                        // Cleanly switch between PAC and TUN, or restart LarpSingBox with fresh rules
+                        execute_switch(&ctx, Mode::Adaptive, gen);
+                        continue;
+                    }
+                    if !pac_running {
+                        execute_switch(&ctx, Mode::Adaptive, gen);
+                        continue;
+                    }
                     let bindings = prepare_adaptive_adapters(&ctx, &cfg, &pool, &selection, gen);
                     if is_cancelled(&ctx, gen) { continue; }
                     let need_port_rebind = {

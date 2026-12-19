@@ -245,13 +245,22 @@ pub struct RouteDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppRule {
+    pub exe_path: String,
+    pub plane: AdaptivePlane,
+    pub target_vpn: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdaptiveConfig {
     pub enabled: bool,
+    pub tun_mode: bool,
     pub default_plane: AdaptivePlane,
     pub dpi_shield_on_direct: bool,
     pub local_proxy_port: u16,
     pub enabled_packs: Vec<String>,
     pub custom_rules: Vec<DomainRule>,
+    pub app_rules: Vec<AppRule>,
     pub locked_apps: Vec<String>,
 }
 
@@ -259,6 +268,7 @@ impl Default for AdaptiveConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            tun_mode: false,
             default_plane: AdaptivePlane::Warp,
             dpi_shield_on_direct: false,
             local_proxy_port: 0,
@@ -270,6 +280,7 @@ impl Default for AdaptiveConfig {
                 "gaming".to_string(),
             ],
             custom_rules: Vec::new(),
+            app_rules: Vec::new(),
             locked_apps: Vec::new(),
         }
     }
@@ -445,9 +456,59 @@ impl AdaptiveConfig {
     fn lane_assignments(&self, plane: AdaptivePlane) -> usize {
         usize::from(self.default_plane == plane)
             + self.custom_rules.iter().filter(|rule| rule.plane == plane).count()
+            + self.app_rules.iter().filter(|rule| rule.plane == plane).count()
             + BUILTIN_PACKS.iter()
                 .filter(|pack| self.is_pack_enabled(pack.id) && pack.plane == plane)
                 .count()
+    }
+
+    #[cfg(test)]
+    pub fn app_rule_for(&self, exe_path: &str) -> Option<&AppRule> {
+        let norm = crate::apps::normalize_slashes(exe_path);
+        self.app_rules
+            .iter()
+            .find(|r| crate::apps::normalize_slashes(&r.exe_path).eq_ignore_ascii_case(&norm))
+    }
+
+    pub fn set_app_rule(
+        &mut self,
+        exe_path: &str,
+        plane: Option<AdaptivePlane>,
+        target_vpn: Option<String>,
+    ) {
+        let norm = crate::apps::normalize_slashes(exe_path);
+        if norm.is_empty() {
+            return;
+        }
+        let pos = self
+            .app_rules
+            .iter()
+            .position(|r| crate::apps::normalize_slashes(&r.exe_path).eq_ignore_ascii_case(&norm));
+        match plane {
+            None => {
+                if let Some(i) = pos {
+                    self.app_rules.remove(i);
+                }
+            }
+            Some(p) => {
+                let target = if p == AdaptivePlane::Vpn {
+                    target_vpn.as_deref().and_then(normalize_vpn_target)
+                } else {
+                    None
+                };
+                if let Some(i) = pos {
+                    self.app_rules[i].exe_path = norm;
+                    self.app_rules[i].plane = p;
+                    self.app_rules[i].target_vpn = target;
+                } else {
+                    self.app_rules.push(AppRule {
+                        exe_path: norm,
+                        plane: p,
+                        target_vpn: target,
+                    });
+                }
+            }
+        }
     }
 
     pub fn needs_lane(&self, plane: AdaptivePlane) -> bool {
@@ -475,6 +536,15 @@ impl AdaptiveConfig {
     pub fn referenced_vpn_targets(&self) -> Vec<String> {
         let mut out = Vec::new();
         for r in &self.custom_rules {
+            if r.plane == AdaptivePlane::Vpn {
+                if let Some(ref t) = r.target_vpn {
+                    if !out.contains(t) {
+                        out.push(t.clone());
+                    }
+                }
+            }
+        }
+        for r in &self.app_rules {
             if r.plane == AdaptivePlane::Vpn {
                 if let Some(ref t) = r.target_vpn {
                     if !out.contains(t) {
@@ -546,6 +616,7 @@ impl AdaptiveConfig {
             let val = v.trim();
             match key {
                 "enabled" => cfg.enabled = val == "1" || val.eq_ignore_ascii_case("true"),
+                "tun_mode" => cfg.tun_mode = val == "1" || val.eq_ignore_ascii_case("true"),
                 "default_plane" => cfg.default_plane = AdaptivePlane::from_str(val),
                 "dpi_shield_on_direct" => {
                     cfg.dpi_shield_on_direct = val == "1" || val.eq_ignore_ascii_case("true");
@@ -578,6 +649,18 @@ impl AdaptiveConfig {
                         }
                     }
                 }
+                "app_rule" => {
+                    if let Some((path_raw, plane_raw)) = val.split_once('|') {
+                        let cleaned = crate::apps::normalize_slashes(path_raw);
+                        if !cleaned.is_empty()
+                            && cleaned.len() <= 260
+                            && !cleaned.bytes().any(|b| b.is_ascii_control())
+                        {
+                            let (plane, target_vpn) = parse_plane_spec(plane_raw);
+                            cfg.set_app_rule(&cleaned, Some(plane), target_vpn);
+                        }
+                    }
+                }
                 "lock_app" => {
                     if !val.is_empty()
                         && val.len() <= 260
@@ -604,6 +687,9 @@ impl AdaptiveConfig {
             if self.dpi_shield_on_direct { "1" } else { "0" },
             self.enabled_packs.join(",")
         );
+        if self.tun_mode {
+            out.push_str("tun_mode=1\n");
+        }
         if self.local_proxy_port >= 1024 {
             out.push_str(&format!("local_proxy_port={}\n", self.local_proxy_port));
         }
@@ -611,6 +697,13 @@ impl AdaptiveConfig {
             out.push_str(&format!(
                 "rule={}|{}\n",
                 r.pattern,
+                serialize_plane_spec(r.plane, r.target_vpn.as_deref())
+            ));
+        }
+        for r in &self.app_rules {
+            out.push_str(&format!(
+                "app_rule={}|{}\n",
+                r.exe_path,
                 serialize_plane_spec(r.plane, r.target_vpn.as_deref())
             ));
         }
@@ -931,5 +1024,38 @@ mod tests {
         assert_eq!(canonical_pin_pattern("api.openai.com").as_deref(), Some("api.openai.com"));
         assert_eq!(canonical_pin_pattern("1.1.1.0/24").as_deref(), Some("1.1.1.0/24"));
         assert_eq!(canonical_pin_pattern("www.com").as_deref(), Some("www.com"));
+    }
+
+    #[test]
+    fn roundtrips_tun_mode_and_per_app_rules() {
+        let mut cfg = AdaptiveConfig::default();
+        cfg.enabled = true;
+        cfg.tun_mode = true;
+        cfg.default_plane = AdaptivePlane::Direct;
+        cfg.enabled_packs.clear();
+        cfg.set_app_rule(
+            r"C:/Program Files/qBittorrent/qbittorrent.exe",
+            Some(AdaptivePlane::Vpn),
+            Some("sg".to_string()),
+        );
+        cfg.set_app_rule(
+            r"C:\Program Files\Discord\Discord.exe",
+            Some(AdaptivePlane::Warp),
+            None,
+        );
+        assert!(cfg.needs_lane(AdaptivePlane::Vpn));
+        assert!(cfg.needs_lane(AdaptivePlane::Warp));
+        assert_eq!(cfg.referenced_vpn_targets(), vec!["sg".to_string()]);
+        assert_eq!(
+            cfg.app_rule_for(r"c:\program files\qbittorrent\qbittorrent.exe")
+                .map(|r| r.plane),
+            Some(AdaptivePlane::Vpn)
+        );
+
+        let rt = AdaptiveConfig::parse(&cfg.serialize());
+        assert_eq!(rt, cfg);
+
+        cfg.set_app_rule(r"C:\Program Files\Discord\Discord.exe", None, None);
+        assert!(!cfg.needs_lane(AdaptivePlane::Warp));
     }
 }

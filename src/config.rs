@@ -16,6 +16,7 @@ pub const SVC_NATIVE_WARP: &str = "LarpWgTunnel$larp_warp";
 pub const SVC_NATIVE_WARP_SEC: &str = "LarpWgTunnel$larp_warp_sec";
 pub const SVC_MASQUE_WARP: &str = "LarpMasqueTunnel$warp";
 pub const SVC_KILLSWITCH: &str = "LarpKillSwitch";
+pub const SVC_SINGBOX: &str = "LarpSingBox";
 pub const SVC_OPENVPN_LEGACY: &str = "OpenVPNService";
 pub const SVC_OPENVPN_INTERACTIVE: &str = "OpenVPNServiceInteractive";
 pub const SVC_AMNEZIAWG_MANAGER: &str = "AmneziaWGManager";
@@ -25,6 +26,7 @@ pub const PROGRAMDATA_DIR: &str = r"C:\ProgramData\LARP";
 pub const PROGRAMDATA_SVC_EXE: &str = r"C:\ProgramData\LARP\larp-svc.exe";
 pub const PROGRAMDATA_WG_DLL: &str = r"C:\ProgramData\LARP\wireguard.dll";
 pub const PROGRAMDATA_WINTUN_DLL: &str = r"C:\ProgramData\LARP\wintun.dll";
+pub const PROGRAMDATA_SINGBOX_EXE: &str = r"C:\ProgramData\LARP\sing-box.exe";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -465,6 +467,17 @@ pub fn wireguard_dll_path() -> Option<PathBuf> {
 
 pub fn wintun_dll_path() -> Option<PathBuf> {
     find_bundled_driver_dll("wintun.dll")
+}
+
+pub fn singbox_exe_path() -> Option<PathBuf> {
+    let p = PathBuf::from(PROGRAMDATA_SINGBOX_EXE);
+    p.is_file().then_some(p)
+}
+
+pub fn is_singbox_ready() -> bool {
+    singbox_exe_path().is_some()
+        && std::path::Path::new(PROGRAMDATA_WINTUN_DLL).is_file()
+        && crate::scm::query_state(SVC_SINGBOX) != crate::scm::SvcState::Missing
 }
 
 impl AppConfig {

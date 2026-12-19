@@ -11,9 +11,10 @@ use windows::Win32::Graphics::Gdi::{
     GdiFlush, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
     DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, FF_SWISS, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY,
+    DT_WORDBREAK, FF_SWISS, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SRCCOPY,
     TRANSPARENT,
 };
+use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
@@ -527,6 +528,24 @@ impl DibCanvas {
             );
         }
         SelectObject(self.hdc, old_f);
+    }
+
+    pub unsafe fn draw_hicon(&mut self, x: i32, y: i32, size: i32, hicon: HICON) {
+        if hicon.is_invalid() || size <= 0 {
+            return;
+        }
+        let _ = GdiFlush();
+        let _ = DrawIconEx(
+            self.hdc,
+            x,
+            y,
+            hicon,
+            size,
+            size,
+            0,
+            HBRUSH::default(),
+            DI_NORMAL,
+        );
     }
 
     pub unsafe fn present_and_drop(self, dst_hdc: HDC) {

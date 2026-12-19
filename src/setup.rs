@@ -3,15 +3,16 @@ use crate::config::{
     amneziawg_exe_path, app_data_dir, local_timestamp, openvpn_exe_path,
     remove_openvpn_gui_autorun, set_autostart, to_wide, warp_cli_path, wireguard_dll_path,
     wireguard_exe_path, wintun_dll_path, WarpBackendStatus, APP_VERSION, PROGRAMDATA_DIR,
-    PROGRAMDATA_SVC_EXE, PROGRAMDATA_WG_DLL, PROGRAMDATA_WINTUN_DLL, SVC_AMNEZIAWG_MANAGER,
-    SVC_CF_WARP, SVC_KILLSWITCH, SVC_MASQUE_WARP, SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC,
-    SVC_OPENVPN_INTERACTIVE, SVC_OPENVPN_LEGACY,
+    PROGRAMDATA_SVC_EXE, PROGRAMDATA_SINGBOX_EXE, PROGRAMDATA_WG_DLL, PROGRAMDATA_WINTUN_DLL,
+    SVC_AMNEZIAWG_MANAGER, SVC_CF_WARP, SVC_KILLSWITCH, SVC_MASQUE_WARP, SVC_NATIVE_WARP,
+    SVC_NATIVE_WARP_SEC, SVC_OPENVPN_INTERACTIVE, SVC_OPENVPN_LEGACY, SVC_SINGBOX,
 };
 use crate::killswitch::{
     killswitch_state_path, run_killswitch_service, serialize_killswitch_state, KillSwitchRules,
 };
 use crate::masque::run_masque_service;
 use crate::ovpn_svc::{is_valid_tunnel_name, run_ovpn_service};
+use crate::singbox::{run_singbox_service, singbox_userdir_path};
 use crate::rules::{adaptive_rules_path, AdaptiveConfig};
 use crate::pool::{
     load_vpn_pool_from, resolve_endpoint_addrs, save_vpn_pool_to, vpn_pool_path, TunnelEngine,
@@ -2315,6 +2316,12 @@ pub fn run_optimize_ovpn() -> Result<(), String> {
 const OVPN_DOWNLOAD_PAGE_URL: &str = "https://openvpn.net/community-downloads/";
 const AWG_RELEASES_API_URL: &str =
     "https://api.github.com/repos/amnezia-vpn/amneziawg-windows-client/releases/latest";
+const SINGBOX_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
+const WINTUN_ZIP_URL: &str = "https://www.wintun.net/builds/wintun-0.14.1.zip";
+const WINTUN_ALLOWED_HOSTS: &[&str] = &["www.wintun.net", "wintun.net"];
+const WINTUN_ZIP_SHA256: &str =
+    "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
 
 const OVPN_ALLOWED_HOSTS: &[&str] = &[
     "openvpn.net",
@@ -3014,6 +3021,203 @@ pub fn run_install_ovpn_headless() -> Result<(), String> {
     Ok(())
 }
 
+pub fn extract_latest_singbox_zip_asset(json: &str) -> Option<(String, Option<String>)> {
+    let assets_pos = json.find("\"assets\"")?;
+    let arr_open = json[assets_pos..].find('[')?;
+    let mut idx = assets_pos + arr_open + 1;
+    let bytes = json.as_bytes();
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b']' => break,
+            b'{' => {
+                let start = idx;
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                while idx < bytes.len() {
+                    let b = bytes[idx];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    idx += 1;
+                                    break;
+                                }
+                            }
+                            b'[' => depth += 1,
+                            b']' => {
+                                if depth > 0 {
+                                    depth -= 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    idx += 1;
+                }
+                let obj = &json[start..idx];
+                if let Some(name) = find_json_string_field_in_obj(obj, "name") {
+                    let low = name.to_ascii_lowercase();
+                    if low.starts_with("sing-box-")
+                        && low.ends_with("-windows-amd64.zip")
+                        && !low.contains("legacy-windows-7")
+                    {
+                        if let Some(url) = find_json_string_field_in_obj(obj, "browser_download_url")
+                        {
+                            let sha = find_json_string_field_in_obj(obj, "digest")
+                                .and_then(|d| {
+                                    d.strip_prefix("sha256:")
+                                        .or_else(|| d.strip_prefix("SHA256:"))
+                                        .map(|hex| hex.trim().to_ascii_lowercase())
+                                })
+                                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+                            return Some((url, sha));
+                        }
+                    }
+                }
+            }
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+pub fn run_install_singbox(user_sid: &str, user_data_dir: &Path) -> Result<(), String> {
+    if !is_valid_user_sid(user_sid) {
+        return Err(format!("Invalid user SID: {user_sid}"));
+    }
+    let pd_dir = ensure_locked_programdata_dir()?;
+    let svc_host = sync_locked_service_host_binary(&pd_dir)?;
+    let tmp_dir = pd_dir.join("tmp");
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("Failed creating staging dir {}: {e}", tmp_dir.display()))?;
+    let tar_exe = Path::new(r"C:\Windows\System32\tar.exe");
+
+    // 1. Ensure signed wintun.dll is present inside C:\ProgramData\LARP
+    let wintun_dst = Path::new(PROGRAMDATA_WINTUN_DLL);
+    if !wintun_dst.is_file() {
+        let wt_zip = tmp_dir.join("larp_wintun.zip");
+        let _wt_zip_guard = TempFileGuard(wt_zip.clone());
+        let wt_ext_dir = tmp_dir.join("larp_wintun_ext");
+        let _wt_ext_guard = TempExtractDir(wt_ext_dir.clone());
+        let _ = fs::remove_dir_all(&wt_ext_dir);
+        fs::create_dir_all(&wt_ext_dir)
+            .map_err(|e| format!("Failed creating wintun extract dir: {e}"))?;
+        winhttp_download_file(WINTUN_ZIP_URL, WINTUN_ALLOWED_HOSTS, &wt_zip, 8 * 1024 * 1024)?;
+        let actual_wt = sha256_file_hex(&wt_zip)?;
+        if !actual_wt.eq_ignore_ascii_case(WINTUN_ZIP_SHA256) {
+            return Err(format!(
+                "wintun.zip SHA-256 mismatch (expected {WINTUN_ZIP_SHA256}, got {actual_wt})"
+            ));
+        }
+        run_hidden(
+            tar_exe,
+            &[
+                "-xf",
+                &wt_zip.to_string_lossy(),
+                "-C",
+                &wt_ext_dir.to_string_lossy(),
+                "wintun/bin/amd64/wintun.dll",
+            ],
+        )?;
+        let wt_src = wt_ext_dir.join(r"wintun\bin\amd64\wintun.dll");
+        if !wt_src.is_file() {
+            return Err("wintun.dll missing from official archive".to_string());
+        }
+        verify_authenticode_signature(&wt_src)?;
+        sync_file_atomically(&wt_src, wintun_dst)?;
+    }
+
+    // 2. Download & verify latest official SagerNet/sing-box Windows amd64 archive
+    let json = winhttp_get_text(SINGBOX_RELEASES_API_URL, AWG_ALLOWED_HOSTS, 2 * 1024 * 1024)?;
+    let (zip_url, expected_sha) = extract_latest_singbox_zip_asset(&json)
+        .ok_or_else(|| "Could not find sing-box windows-amd64 zip in latest GitHub release".to_string())?;
+    let sb_zip = tmp_dir.join("larp_singbox.zip");
+    let _sb_zip_guard = TempFileGuard(sb_zip.clone());
+    winhttp_download_file(&zip_url, AWG_ALLOWED_HOSTS, &sb_zip, 64 * 1024 * 1024)?;
+    if let Some(expected) = expected_sha {
+        let actual = sha256_file_hex(&sb_zip)?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(format!(
+                "sing-box SHA-256 mismatch (expected {expected}, got {actual})"
+            ));
+        }
+    }
+
+    let list_out = run_hidden(tar_exe, &["-tf", &sb_zip.to_string_lossy()])?;
+    let exe_entry = list_out
+        .lines()
+        .map(str::trim)
+        .find(|entry| {
+            is_safe_zip_entry_name(entry)
+                && entry
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("sing-box.exe"))
+        })
+        .ok_or_else(|| "sing-box.exe not found inside official release archive".to_string())?
+        .to_string();
+
+    let ext_dir = tmp_dir.join("larp_singbox_ext");
+    let _ext_guard = TempExtractDir(ext_dir.clone());
+    let _ = fs::remove_dir_all(&ext_dir);
+    fs::create_dir_all(&ext_dir)
+        .map_err(|e| format!("Failed creating sing-box extract dir: {e}"))?;
+    run_hidden(
+        tar_exe,
+        &[
+            "-xf",
+            &sb_zip.to_string_lossy(),
+            "-C",
+            &ext_dir.to_string_lossy(),
+            &exe_entry,
+        ],
+    )?;
+    let extracted_exe = ext_dir.join(exe_entry.replace('/', "\\"));
+    if !extracted_exe.is_file() {
+        return Err("Failed locating extracted sing-box.exe".to_string());
+    }
+    // Sanity-check the downloaded binary runs cleanly before installing
+    let _ = run_hidden(&extracted_exe, &["version"])?;
+
+    if matches!(
+        query_state(SVC_SINGBOX),
+        SvcState::Running | SvcState::Pending
+    ) {
+        let _ = stop_service_and_wait(SVC_SINGBOX, Duration::from_secs(8));
+    }
+
+    sync_file_atomically(&extracted_exe, Path::new(PROGRAMDATA_SINGBOX_EXE))?;
+    let user_dir_str = user_data_dir.to_string_lossy().into_owned();
+    let userdir_path = singbox_userdir_path();
+    let userdir_tmp = userdir_path.with_extension("txt.tmp");
+    fs::write(&userdir_tmp, user_dir_str.as_bytes())
+        .and_then(|_| fs::rename(&userdir_tmp, &userdir_path))
+        .map_err(|e| format!("Failed recording sing-box user data path: {e}"))?;
+
+    let bin_cmd = format!("\"{}\" --singbox-service", svc_host.display());
+    create_or_update_demand_service(
+        SVC_SINGBOX,
+        "LARP Optional Per-App TUN Router (sing-box)",
+        &bin_cmd,
+        user_sid,
+    )?;
+    append_setup_log(&format!("Installed headless sing-box TUN service for {user_sid}"));
+    notify_running_tray_reload();
+    Ok(())
+}
+
 pub fn run_install_awg_headless() -> Result<(), String> {
     if amneziawg_exe_path().is_some() {
         return run_optimize_awg();
@@ -3298,7 +3502,13 @@ pub fn run_uninstall(pool_path: &Path) -> Result<(), String> {
     for (server, tunnel) in pool.iter().zip(tunnels) {
         remove_managed_tunnel(server, &tunnel)?;
     }
-    for service in [SVC_NATIVE_WARP_SEC, SVC_NATIVE_WARP, SVC_MASQUE_WARP, SVC_KILLSWITCH] {
+    for service in [
+        SVC_SINGBOX,
+        SVC_NATIVE_WARP_SEC,
+        SVC_NATIVE_WARP,
+        SVC_MASQUE_WARP,
+        SVC_KILLSWITCH,
+    ] {
         delete_service_if_exists(service)?;
     }
     restore_system_pac().map_err(|error| format!("Could not restore Windows proxy: {error}"))?;
@@ -3612,6 +3822,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut upgrade_native = false;
     let mut install_ovpn_headless = false;
     let mut install_awg_headless = false;
+    let mut install_singbox = false;
     let mut optimize_ovpn = false;
     let mut optimize_awg = false;
     let mut disable_warp = false;
@@ -3628,6 +3839,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     let mut wg_service_sec: Option<String> = None;
     let mut masque_service = false;
     let mut killswitch_service = false;
+    let mut singbox_service = false;
     let mut ovpn_auth_file: Option<PathBuf> = None;
     let mut user_sid: Option<String> = None;
     let mut pool_path: Option<PathBuf> = None;
@@ -3667,6 +3879,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             }
             "--masque-service" => masque_service = true,
             "--killswitch-service" => killswitch_service = true,
+            "--singbox-service" => singbox_service = true,
             "--version" | "-V" => {
                 use std::io::Write;
                 let _ = writeln!(std::io::stdout(), "larp {APP_VERSION}");
@@ -3778,6 +3991,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
             "--upgrade-native-pool" => upgrade_native = true,
             "--install-ovpn-headless" => install_ovpn_headless = true,
             "--install-awg-headless" => install_awg_headless = true,
+            "--install-singbox" => install_singbox = true,
             "--optimize-ovpn" => optimize_ovpn = true,
             "--optimize-awg" => optimize_awg = true,
             "--install-warp" => install_warp = true,
@@ -3813,6 +4027,9 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     }
     if killswitch_service {
         return Some(CliStartupAction::Exit(run_killswitch_service()));
+    }
+    if singbox_service {
+        return Some(CliStartupAction::Exit(run_singbox_service()));
     }
 
     if !open_files.is_empty()
@@ -3934,6 +4151,19 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
         run_install_ovpn_headless()
     } else if install_awg_headless {
         run_install_awg_headless()
+    } else if install_singbox {
+        match resolved_sid.as_deref() {
+            Some(sid) => {
+                let user_dir = rules_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .or_else(|| resolved_pool.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(app_data_dir);
+                run_install_singbox(sid, &user_dir)
+            }
+            None => Err("User SID unavailable for sing-box install".to_string()),
+        }
     } else if optimize_ovpn {
         run_optimize_ovpn()
     } else if optimize_awg {
@@ -4265,6 +4495,31 @@ mod tests {
         let _guard = TempFileGuard(tmp.clone());
         fs::write(&tmp, b"not a signed PE or MSI").unwrap();
         assert!(verify_authenticode_signature(&tmp).is_err());
+    }
+
+    #[test]
+    fn extracts_latest_singbox_amd64_zip_and_skips_legacy_win7() {
+        let sample = r#"{
+            "assets": [
+                {
+                    "name": "sing-box-1.14.10-windows-amd64-legacy-windows-7.zip",
+                    "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-windows-amd64-legacy-windows-7.zip",
+                    "digest": "sha256:0615b6a7a621676277ffefa463b6819ae23f531a4ac05ac71232a73b633ec043"
+                },
+                {
+                    "name": "sing-box-1.14.10-windows-amd64.zip",
+                    "browser_download_url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-windows-amd64.zip",
+                    "digest": "sha256:d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77"
+                }
+            ]
+        }"#;
+        let (url, sha) = extract_latest_singbox_zip_asset(sample).expect("should find zip asset");
+        assert!(url.ends_with("sing-box-1.14.10-windows-amd64.zip"));
+        assert!(!url.contains("legacy-windows-7"));
+        assert_eq!(
+            sha.as_deref(),
+            Some("d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77")
+        );
     }
 
     #[test]
