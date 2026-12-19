@@ -3118,6 +3118,15 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             };
             match launch_tracked_setup(hwnd, &args) {
                 Ok(process) => {
+                    if matches!(
+                        hit,
+                        HitId::RescanWarp
+                            | HitId::ProvisionWarp
+                            | HitId::RenewWarp
+                            | HitId::SyncServiceHost
+                    ) {
+                        crate::set_maintenance_active(true);
+                    }
                     data.native_setup = Some((process, hit));
                     data.state.status_banner = Some((progress.into(), false));
                     data.wiz_refresh_ticks = 0;
@@ -3978,25 +3987,42 @@ unsafe extern "system" fn wizard_wnd_proc(
                     d.state.refresh_live(&cfg);
                     if let Some((process, hit)) = data_setup_status(d) {
                         d.native_setup.take();
+                        if matches!(
+                            hit,
+                            HitId::RescanWarp
+                                | HitId::ProvisionWarp
+                                | HitId::RenewWarp
+                                | HitId::SyncServiceHost
+                        ) {
+                            crate::set_maintenance_active(false);
+                        }
                         if matches!(process, Ok(0)) && matches!(hit, HitId::InstallOvpn | HitId::OptimizeOvpn) {
                             let _ = remove_openvpn_gui_autorun();
                         }
                         d.state.refresh_live(&cfg);
+                        let rescan_msg = crate::setup::last_warp_scan_summary();
                         let (message, error) = match (process, hit) {
-                            (Ok(0), HitId::ProvisionWarp | HitId::RenewWarp) => ("Native WARP setup complete.", false),
-                            (Ok(0), HitId::RescanWarp) => ("WARP endpoint scan complete.", false),
-                            (Ok(0), HitId::InstallOvpn) => ("Headless OpenVPN 2.7 DCO installed — zero GUI or idle services.", false),
-                            (Ok(0), HitId::OptimizeOvpn) => ("OpenVPN switched to Headless DCO — GUI & idle services removed.", false),
-                            (Ok(0), HitId::InstallAwg) => ("Headless AmneziaWG 3.1 installed — zero manager service.", false),
-                            (Ok(0), HitId::OptimizeAwg) => ("AmneziaWG switched to Headless — manager service removed.", false),
-                            (Ok(0), HitId::SyncServiceHost) => ("Service host binary updated to match LARP.", false),
-                            (Ok(0), _) => ("WireGuard profile upgrade complete.", false),
-                            (Ok(_), HitId::InstallOvpn) => ("OpenVPN headless install failed — check setup.log or install manually.", true),
-                            (Ok(_), HitId::InstallAwg) => ("AmneziaWG headless install failed — check setup.log or install manually.", true),
-                            (Ok(_), _) => ("Setup failed. Check diagnostics or re-import the original profile.", true),
-                            (Err(_), _) => ("Could not read setup status. Refresh after it completes.", true),
+                            (Ok(0), HitId::ProvisionWarp | HitId::RenewWarp) => ("Native WARP setup complete.".to_string(), false),
+                            (Ok(0), HitId::RescanWarp) => (
+                                rescan_msg.unwrap_or_else(|| "WARP endpoint scan complete.".to_string()),
+                                false,
+                            ),
+                            (Ok(0), HitId::InstallOvpn) => ("Headless OpenVPN 2.7 DCO installed — zero GUI or idle services.".to_string(), false),
+                            (Ok(0), HitId::OptimizeOvpn) => ("OpenVPN switched to Headless DCO — GUI & idle services removed.".to_string(), false),
+                            (Ok(0), HitId::InstallAwg) => ("Headless AmneziaWG 3.1 installed — zero manager service.".to_string(), false),
+                            (Ok(0), HitId::OptimizeAwg) => ("AmneziaWG switched to Headless — manager service removed.".to_string(), false),
+                            (Ok(0), HitId::SyncServiceHost) => ("Service host binary updated to match LARP.".to_string(), false),
+                            (Ok(0), _) => ("WireGuard profile upgrade complete.".to_string(), false),
+                            (Ok(_), HitId::RescanWarp) => (
+                                rescan_msg.unwrap_or_else(|| "No faster WARP edge completed handshake; kept saved endpoint.".to_string()),
+                                true,
+                            ),
+                            (Ok(_), HitId::InstallOvpn) => ("OpenVPN headless install failed — check setup.log or install manually.".to_string(), true),
+                            (Ok(_), HitId::InstallAwg) => ("AmneziaWG headless install failed — check setup.log or install manually.".to_string(), true),
+                            (Ok(_), _) => ("Setup failed. Check diagnostics or re-import the original profile.".to_string(), true),
+                            (Err(_), _) => ("Could not read setup status. Refresh after it completes.".to_string(), true),
                         };
-                        d.state.status_banner = Some((message.into(), error));
+                        d.state.status_banner = Some((message, error));
                         notify_host_reload(d);
                     }
                     let _ = InvalidateRect(hwnd, None, false);

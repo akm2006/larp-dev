@@ -24,7 +24,8 @@ use crate::scm::{
 };
 use crate::warp_native::{
     current_native_warp_endpoint, is_native_warp_provisioned, load_warp_account,
-    provision_native_warp, rank_warp_endpoints, set_native_warp_endpoint, warp_wg_conf_path,
+    provision_native_warp, rank_warp_endpoints, select_diverse_warp_candidates,
+    set_native_warp_endpoint, warp_wg_conf_path,
 };
 use crate::wgnt::run_wg_service;
 use std::ffi::c_void;
@@ -1293,6 +1294,13 @@ fn sync_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
 
 const HKLM_LARP_KEY: &str = r"SOFTWARE\LARP";
 const SVC_HOST_SHA_VAL: &str = "SvcHostSha256";
+const LAST_WARP_SCAN_VAL: &str = "LastWarpScan";
+
+pub fn last_warp_scan_summary() -> Option<String> {
+    read_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_WARP_SCAN_VAL))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 const CF_WARP_MSI_URL: &str =
     "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi";
 const CF_WARP_ALLOWED_HOSTS: &[&str] = &[
@@ -1348,6 +1356,7 @@ pub fn is_service_host_outdated() -> bool {
 }
 
 pub fn run_sync_service_host(pool_path: &Path) -> Result<(), String> {
+    let _maint = MaintenanceGuard::enter();
     let pd_dir = ensure_locked_programdata_dir()?;
     let pool = load_vpn_pool_from(pool_path);
     let mut candidates: Vec<String> = vec![
@@ -1464,6 +1473,34 @@ fn notify_running_tray_reload() {
                 let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
             }
         }
+    }
+}
+
+fn notify_running_tray_maintenance(active: bool) {
+    unsafe {
+        let msg_name = to_wide("LARP_MaintenanceState");
+        let msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
+        let class_name = to_wide("LarpTrayWindowClass");
+        if let Ok(hwnd) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() && msg != 0 {
+                let _ = PostMessageW(hwnd, msg, WPARAM(active as usize), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct MaintenanceGuard;
+
+impl MaintenanceGuard {
+    fn enter() -> Self {
+        notify_running_tray_maintenance(true);
+        Self
+    }
+}
+
+impl Drop for MaintenanceGuard {
+    fn drop(&mut self) {
+        notify_running_tray_maintenance(false);
     }
 }
 
@@ -2055,6 +2092,7 @@ pub fn run_disable_warp() -> Result<(), String> {
 }
 
 fn with_native_warp_stopped(operation: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let _maint = MaintenanceGuard::enter();
     let mut restart = Vec::new();
     let mut result = Ok(());
     for service in [SVC_NATIVE_WARP_SEC, SVC_NATIVE_WARP, SVC_MASQUE_WARP] {
@@ -3079,26 +3117,39 @@ pub fn run_rescan_warp() -> Result<(), String> {
         let previous_ep = current_native_warp_endpoint();
         let ranked = rank_warp_endpoints();
         if ranked.is_empty() {
-            return Err("No edge responded to the scan. Kept the saved WARP endpoint.".to_string());
+            let msg = "No edge responded to ICMP scan; kept saved WARP endpoint.";
+            let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_WARP_SCAN_VAL), msg);
+            return Err(msg.to_string());
         }
-        for (ep, rtt) in ranked.iter().take(3) {
+        let candidates = select_diverse_warp_candidates(&ranked, 6);
+        let deadline = std::time::Instant::now() + Duration::from_secs(35);
+        for (ep, rtt) in &candidates {
+            if std::time::Instant::now() >= deadline {
+                append_setup_log("WARP edge scan reached 35s deadline");
+                break;
+            }
             set_native_warp_endpoint(ep)?;
-            if start_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(8)).is_ok() {
+            if start_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6)).is_ok() {
                 let mut verified_colo: Option<String> = None;
-                for delay_ms in [350u64, 650, 950] {
+                for delay_ms in [350u64, 450] {
                     std::thread::sleep(Duration::from_millis(delay_ms));
-                    if let Some(trace) = crate::probe::probe_trace() {
+                    if let Some(trace) = crate::probe::probe_trace_fast_ip(1800) {
                         if matches!(trace.warp.as_str(), "on" | "plus") {
                             verified_colo = Some(trace.colo);
                             break;
                         }
                     }
                 }
-                let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(8));
+                let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6));
                 if let Some(colo) = verified_colo {
-                    append_setup_log(&format!(
-                        "Verified WARP edge {ep} ({rtt} ms median, colo={colo})"
-                    ));
+                    let summary = format!("WARP edge: {ep} ({rtt} ms · {colo})");
+                    let _ = set_reg_sz(
+                        HKEY_LOCAL_MACHINE,
+                        HKLM_LARP_KEY,
+                        Some(LAST_WARP_SCAN_VAL),
+                        &summary,
+                    );
+                    append_setup_log(&format!("Verified {summary}"));
                     return Ok(());
                 }
             }
@@ -3106,7 +3157,9 @@ pub fn run_rescan_warp() -> Result<(), String> {
         if let Some(ref prev) = previous_ep {
             let _ = set_native_warp_endpoint(prev);
         }
-        Err("No low-RTT edge completed a live WARP handshake; kept the saved endpoint.".to_string())
+        let msg = "No faster edge completed handshake; kept saved endpoint.";
+        let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_WARP_SCAN_VAL), msg);
+        Err(msg.to_string())
     })
 }
 

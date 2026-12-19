@@ -406,15 +406,19 @@ pub fn rank_warp_endpoints() -> Vec<(String, u32)> {
         "162.159.192.5",
         "162.159.192.8",
         "162.159.193.1",
-        "162.159.193.4",
+        "162.159.193.5",
         "162.159.193.7",
         "162.159.193.10",
         "162.159.195.1",
         "162.159.195.5",
         "188.114.96.1",
+        "188.114.96.4",
         "188.114.97.1",
+        "188.114.97.4",
         "188.114.98.1",
+        "188.114.98.4",
         "188.114.99.1",
+        "188.114.99.4",
     ];
 
     let handles: Vec<_> = CANDIDATES
@@ -442,6 +446,60 @@ pub fn rank_warp_endpoints() -> Vec<(String, u32)> {
         .collect();
     ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     ranked
+}
+
+/// Picks the fastest IP per distinct IPv4 `/24` subnet, then adds official Cloudflare WARP
+/// alternate WireGuard ports (`:500`, `:4500`, `:1701`) for low-RTT (`<100 ms`) winners before
+/// falling back to higher-RTT subnets on `:2408`.
+pub fn select_diverse_warp_candidates(
+    ranked: &[(String, u32)],
+    max_subnets: usize,
+) -> Vec<(String, u32)> {
+    let mut seen_subnets: Vec<String> = Vec::new();
+    let mut winners: Vec<(String, String, u32)> = Vec::new(); // (ip, base_ep, rtt)
+    for (ep, rtt) in ranked {
+        let ip = strip_port_from_ep(ep);
+        let mut parts = ip.split('.');
+        let (Some(a), Some(b), Some(c), Some(_), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let subnet = format!("{a}.{b}.{c}");
+        if seen_subnets.contains(&subnet) {
+            continue;
+        }
+        seen_subnets.push(subnet);
+        winners.push((ip.to_string(), ep.clone(), *rtt));
+        if winners.len() >= max_subnets {
+            break;
+        }
+    }
+
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut push_unique = |ep: String, rtt: u32| {
+        if !out.iter().any(|(existing, _)| existing == &ep) {
+            out.push((ep, rtt));
+        }
+    };
+
+    let low_rtt: Vec<&(String, String, u32)> = winners.iter().filter(|(_, _, r)| *r < 100).collect();
+    let high_rtt: Vec<&(String, String, u32)> = winners.iter().filter(|(_, _, r)| *r >= 100).collect();
+
+    for (_, ep, rtt) in &low_rtt {
+        push_unique(ep.clone(), *rtt);
+    }
+    for (idx, (ip, _, rtt)) in low_rtt.iter().take(3).enumerate() {
+        push_unique(format!("{ip}:500"), *rtt);
+        push_unique(format!("{ip}:4500"), *rtt);
+        if idx == 0 {
+            push_unique(format!("{ip}:1701"), *rtt);
+        }
+    }
+    for (_, ep, rtt) in &high_rtt {
+        push_unique(ep.clone(), *rtt);
+    }
+    out
 }
 
 pub fn serialize_warp_account(acc: &WarpAccount) -> String {
@@ -746,5 +804,26 @@ mod tests {
         assert_eq!(median_rtt(&[42]), None);
         assert_eq!(median_rtt(&[40, 120]), Some(120));
         assert_eq!(median_rtt(&[190, 38, 41]), Some(41));
+    }
+
+    #[test]
+    fn selects_diverse_subnets_and_alternate_ports_for_low_rtt_edges() {
+        let ranked = vec![
+            ("162.159.193.1:2408".to_string(), 32),
+            ("162.159.193.5:2408".to_string(), 34),
+            ("188.114.96.1:2408".to_string(), 38),
+            ("162.159.195.1:2408".to_string(), 45),
+            ("162.159.192.1:2408".to_string(), 165),
+        ];
+        let picks = select_diverse_warp_candidates(&ranked, 6);
+        let eps: Vec<&str> = picks.iter().map(|(e, _)| e.as_str()).collect();
+        // Low-RTT distinct subnets first (193.5 skipped as duplicate /24)
+        assert_eq!(&eps[..3], &["162.159.193.1:2408", "188.114.96.1:2408", "162.159.195.1:2408"]);
+        assert!(eps.contains(&"162.159.193.1:500"));
+        assert!(eps.contains(&"162.159.193.1:4500"));
+        assert!(eps.contains(&"162.159.193.1:1701"));
+        assert!(eps.contains(&"188.114.96.1:500"));
+        assert!(!eps.contains(&"162.159.193.5:2408"));
+        assert_eq!(*eps.last().unwrap(), "162.159.192.1:2408");
     }
 }

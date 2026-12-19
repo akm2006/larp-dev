@@ -213,6 +213,7 @@ struct AppContext {
     masque_warp_watcher_spawned: Arc<AtomicBool>,
     adaptive_router: Mutex<Option<adaptive::AdaptiveRouter>>,
     ks_mode: AtomicU8,
+    maintenance_until: Mutex<Option<Instant>>,
     shutdown: Arc<AtomicBool>,
     tray_added: AtomicBool,
     tray_retries: AtomicU32,
@@ -227,6 +228,33 @@ static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WM_RELOAD_POOL: AtomicU32 = AtomicU32::new(0);
 static WM_SHOW_WIZARD: AtomicU32 = AtomicU32::new(0);
 static WM_SHOW_FLYOUT: AtomicU32 = AtomicU32::new(0);
+static WM_MAINTENANCE_STATE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_maintenance_active(active: bool) {
+    if let Some(ctx) = APP.get() {
+        *ctx.maintenance_until.lock().unwrap() =
+            active.then(|| Instant::now() + Duration::from_secs(90));
+        if active {
+            let mut st = ctx.state.lock().unwrap();
+            st.icon_state = IconState::Switching;
+            st.status_line = "Updating WARP edge...".to_string();
+            st.tooltip = "LARP — Updating WARP edge...".to_string();
+            drop(st);
+            notify_ui(ctx);
+        }
+    }
+}
+
+fn is_maintenance_active(ctx: &AppContext) -> bool {
+    let mut guard = ctx.maintenance_until.lock().unwrap();
+    if let Some(until) = *guard {
+        if Instant::now() < until {
+            return true;
+        }
+        *guard = None;
+    }
+    false
+}
 
 #[derive(Clone, Copy)]
 struct UxThemeApi {
@@ -2371,6 +2399,9 @@ fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
                     verify_mode(&ctx, target, 1, gen);
                 }
                 WorkerCmd::ScmEvent(tag, new_state) => {
+                    if is_maintenance_active(&ctx) {
+                        continue;
+                    }
                     let (desired, active_vpn_id, pool) = {
                         let st = ctx.state.lock().unwrap();
                         (st.desired_mode, st.active_vpn_id.clone(), st.vpn_pool.clone())
@@ -2487,6 +2518,9 @@ fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
                     }
                 }
                 WorkerCmd::NetworkChanged => {
+                    if is_maintenance_active(&ctx) {
+                        continue;
+                    }
                     if let Some(t) = last_switch_done {
                         if t.elapsed() < Duration::from_secs(4) {
                             continue;
@@ -3266,6 +3300,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         return LRESULT(0);
     }
 
+    let maint_msg = WM_MAINTENANCE_STATE.load(Ordering::Relaxed);
+    if maint_msg != 0 && msg == maint_msg {
+        if let Some(ctx) = APP.get() {
+            if wparam.0 != 0 {
+                set_maintenance_active(true);
+                log_line("Entering maintenance mode (suppressing transient SCM/network alerts)");
+            } else {
+                set_maintenance_active(false);
+                let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
+                let _ = ctx.tx.send(WorkerCmd::Verify(2, cur_gen));
+            }
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_COPYDATA => {
             if lparam.0 == 0 {
@@ -3905,6 +3954,8 @@ fn main() {
         WM_SHOW_WIZARD.store(RegisterWindowMessageW(PCWSTR(wiz_msg_name.as_ptr())), Ordering::Relaxed);
         let fly_msg_name = to_wide("LARP_ShowFlyout");
         WM_SHOW_FLYOUT.store(RegisterWindowMessageW(PCWSTR(fly_msg_name.as_ptr())), Ordering::Relaxed);
+        let maint_msg_name = to_wide("LARP_MaintenanceState");
+        WM_MAINTENANCE_STATE.store(RegisterWindowMessageW(PCWSTR(maint_msg_name.as_ptr())), Ordering::Relaxed);
 
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class_name = to_wide("LarpTrayWindowClass");
@@ -3986,6 +4037,7 @@ fn main() {
             masque_warp_watcher_spawned: Arc::new(AtomicBool::new(false)),
             adaptive_router: Mutex::new(None),
             ks_mode: AtomicU8::new(KS_OFF),
+            maintenance_until: Mutex::new(None),
             shutdown: Arc::clone(&shutdown),
             tray_added: AtomicBool::new(false),
             tray_retries: AtomicU32::new(0),

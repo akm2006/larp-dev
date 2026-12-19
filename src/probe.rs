@@ -250,6 +250,16 @@ pub fn probe_trace() -> Option<TraceResult> {
     None
 }
 
+/// Fast IP-literal trace probe skipping DNS lookup so dead WireGuard candidates fail quickly.
+pub fn probe_trace_fast_ip(timeout_ms: i32) -> Option<TraceResult> {
+    let (status, body) = winhttp_get("1.1.1.1", "/cdn-cgi/trace", 443, true, timeout_ms, 4096)?;
+    if status == 200 {
+        parse_trace(&body)
+    } else {
+        None
+    }
+}
+
 pub fn probe_trace_via_proxy(port: u16) -> Option<TraceResult> {
     // The proxy can try IPv4 and IPv6 in sequence. Allow both bound DNS
     // and connect attempts to complete, plus the HTTPS exchange.
