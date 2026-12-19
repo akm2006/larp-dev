@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod adaptive;
+mod apps;
 mod config;
 mod diag;
 mod fluent;
@@ -1271,9 +1272,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
         return;
     }
 
-    if expected == Mode::Normal {
-        sync_killswitch(ctx, false);
-    }
+    sync_killswitch(ctx, matches!(expected, Mode::Warp | Mode::Vpn) && live == expected);
 
     let now_hm = local_hhmm();
     let mut st = ctx.state.lock().unwrap();

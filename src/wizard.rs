@@ -1,6 +1,9 @@
 use crate::adaptive::{
     active_adaptive_proxy_port, snapshot_recent_adaptive_routes, RecentRouteEvent,
 };
+use crate::apps::{
+    discover_installed_apps, normalize_slashes, short_app_folder_hint, InstalledApp,
+};
 use crate::config::{
     awg_engine_state, detect_legacy_idle_services, is_autostart_enabled,
     is_system_apps_light_theme, log_line, ovpn_engine_state, remove_openvpn_gui_autorun,
@@ -28,7 +31,7 @@ use crate::setup::{
     unregister_file_associations, warp_backend_status, SetupProcess,
 };
 use crate::warp_native::is_native_warp_provisioned;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,7 +56,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE,
     SWP_SHOWWINDOW, SW_SHOWNORMAL, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT,
     WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_TIMER, WINDOW_EX_STYLE, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE,
@@ -69,6 +73,7 @@ const RAIL_W_DIP: i32 = 188;
 const ID_TIMER_WIZ_REFRESH: usize = 101;
 const ID_TIMER_STEP_HINT: usize = 102;
 const SRV_PAGE_SIZE: usize = 3;
+const APPS_PAGE_SIZE: usize = 6;
 
 static WIZARD_HWND: AtomicIsize = AtomicIsize::new(0);
 static PENDING_STAGE_FILES: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
@@ -85,6 +90,7 @@ pub enum WizardStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmartRoutingView {
     Simple,
+    Apps,
     Advanced,
 }
 
@@ -102,6 +108,7 @@ enum HitId {
     OverviewNextServer,
     OverviewCopyIp,
     SmartSimpleView,
+    SmartAppsView,
     SmartAdvancedView,
     ProvisionWarp,
     RescanWarp,
@@ -137,8 +144,16 @@ enum HitId {
     CopyProxyEnv,
     ImportRulelist,
     ExportRulelist,
-    AddLockedApp,
-    ClearLockedApps,
+    AppToggleLock(usize),
+    AppBrowseExe,
+    AppApplyFirewall,
+    AppSearch,
+    AppClearSearch,
+    AppFilterAll,
+    AppFilterLocked,
+    AppPrevPage,
+    AppNextPage,
+    AppRefreshList,
     DropBrowseConfs,
     ClearConfs,
     LinkProton,
@@ -200,6 +215,12 @@ pub struct WizardState {
     pub custom_page: usize,
     pub recent_page: usize,
     pub recent_cache: Vec<RecentRouteEvent>,
+    pub installed_apps: Vec<InstalledApp>,
+    pub apps_loaded: bool,
+    pub apps_page: usize,
+    pub apps_filter_locked_only: bool,
+    pub apps_search: String,
+    pub apps_dirty: bool,
     pub pool: Vec<VpnServer>,
     pub existing_pool_count: usize,
     pub pool_rtts: HashMap<String, Option<u32>>,
@@ -276,6 +297,12 @@ impl WizardState {
             custom_page: 0,
             recent_page: 0,
             recent_cache: snapshot_recent_adaptive_routes(),
+            installed_apps: Vec::new(),
+            apps_loaded: false,
+            apps_page: 0,
+            apps_filter_locked_only: false,
+            apps_search: String::new(),
+            apps_dirty: false,
             pool,
             existing_pool_count,
             pool_rtts: HashMap::new(),
@@ -469,6 +496,67 @@ struct WizardWindowData {
     wiz_refresh_ticks: u32,
     native_setup: Option<(SetupProcess, HitId)>,
     rtts_shared: Arc<Mutex<HashMap<String, Option<u32>>>>,
+    visible_apps: Vec<(String, String, bool)>,
+}
+
+fn build_visible_apps(
+    installed: &[InstalledApp],
+    locked: &[String],
+    locked_only: bool,
+    search: &str,
+) -> Vec<(String, String, bool)> {
+    let locked_set: HashSet<String> = locked
+        .iter()
+        .map(|p| normalize_slashes(p).to_ascii_lowercase())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut items: Vec<(String, String, bool)> = Vec::new();
+
+    for app in installed {
+        let norm = normalize_slashes(&app.exe_path);
+        let key = norm.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let is_locked = locked_set.contains(&key);
+        items.push((app.name.clone(), norm, is_locked));
+    }
+
+    for raw in locked {
+        let norm = normalize_slashes(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = norm.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let display = std::path::Path::new(&norm)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&norm)
+            .to_string();
+        items.push((display, norm, true));
+    }
+
+    let q = search.trim().to_ascii_lowercase();
+    items.retain(|(name, path, is_locked)| {
+        if locked_only && !*is_locked {
+            return false;
+        }
+        if !q.is_empty() {
+            return name.to_ascii_lowercase().contains(&q)
+                || path.to_ascii_lowercase().contains(&q);
+        }
+        true
+    });
+
+    items.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+    items
 }
 
 fn data_setup_status(data: &WizardWindowData) -> Option<(Result<u32, String>, HitId)> {
@@ -873,6 +961,268 @@ pub unsafe fn prompt_custom_rule(
 
 unsafe fn prompt_test_domain(owner: HWND, dark: bool) -> Option<String> {
     prompt_rule_or_test(owner, dark, true).map(|(host, _, _)| host)
+}
+
+unsafe fn prompt_app_search(owner: HWND, dark: bool, current: &str) -> Option<String> {
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let cls = to_wide("LarpAppSearchDlg");
+    let bg_brush = CreateSolidBrush(COLORREF(if dark { 0x0020_2020 } else { 0x00F3_F3F3 }));
+    let edit_brush = CreateSolidBrush(COLORREF(if dark { 0x002D_2D2D } else { 0x00FF_FFFF }));
+
+    struct SearchDlgState {
+        edit: HWND,
+        dark: bool,
+        bg_brush: HBRUSH,
+        edit_brush: HBRUSH,
+        done: bool,
+        result: Option<String>,
+    }
+
+    unsafe extern "system" fn search_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SearchDlgState;
+        match msg {
+            WM_CREATE => {
+                let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => {
+                if !ptr.is_null() {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    FillRect(HDC(wparam.0 as *mut core::ffi::c_void), &rc, (*ptr).bg_brush);
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => {
+                if !ptr.is_null() {
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    let (fg, bg) = if (*ptr).dark {
+                        (COLORREF(0x00F3_F3F3), COLORREF(0x0020_2020))
+                    } else {
+                        (COLORREF(0x001A_1A1A), COLORREF(0x00F3_F3F3))
+                    };
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, bg);
+                    return LRESULT((*ptr).bg_brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CTLCOLOREDIT => {
+                if !ptr.is_null() {
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    let (fg, bg) = if (*ptr).dark {
+                        (COLORREF(0x00F3_F3F3), COLORREF(0x002D_2D2D))
+                    } else {
+                        (COLORREF(0x001A_1A1A), COLORREF(0x00FF_FFFF))
+                    };
+                    SetTextColor(hdc, fg);
+                    SetBkColor(hdc, bg);
+                    return LRESULT((*ptr).edit_brush.0 as isize);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xffff;
+                if !ptr.is_null() {
+                    if id == ID_RULE_OK {
+                        let mut buf = [0u16; 256];
+                        let len = GetWindowTextW((*ptr).edit, &mut buf);
+                        let raw = String::from_utf16_lossy(&buf[..len as usize]);
+                        (*ptr).result = Some(raw.trim().to_string());
+                        (*ptr).done = true;
+                        let _ = DestroyWindow(hwnd);
+                    } else if id == ID_RULE_CANCEL {
+                        (*ptr).done = true;
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                if !ptr.is_null() {
+                    (*ptr).done = true;
+                }
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(search_wnd_proc),
+        hInstance: hinst.into(),
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        hbrBackground: HBRUSH::default(),
+        lpszClassName: PCWSTR(cls.as_ptr()),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+
+    let state = Box::into_raw(Box::new(SearchDlgState {
+        edit: HWND::default(),
+        dark,
+        bg_brush,
+        edit_brush,
+        done: false,
+        result: None,
+    }));
+
+    let dpi = if !owner.0.is_null() {
+        GetDpiForWindow(owner).max(96)
+    } else {
+        96
+    };
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let cw = s(400, dpi);
+    let ch = s(128, dpi);
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    let _ = AdjustWindowRectExForDpi(&mut wr, style, false, WINDOW_EX_STYLE(0), dpi);
+    let w = wr.right - wr.left;
+    let h = wr.bottom - wr.top;
+    let sx = GetSystemMetrics(SM_CXSCREEN);
+    let sy = GetSystemMetrics(SM_CYSCREEN);
+    let mut or = RECT::default();
+    let (dx, dy) = if !owner.0.is_null() && GetWindowRect(owner, &mut or).is_ok() {
+        let px = or.left + ((or.right - or.left) - w) / 2;
+        let py = or.top + ((or.bottom - or.top) - h) / 2;
+        (px.clamp(16, (sx - w - 16).max(16)), py.clamp(16, (sy - h - 16).max(16)))
+    } else {
+        (((sx - w) / 2).max(16), ((sy - h) / 2).max(16))
+    };
+
+    let title = to_wide("Filter Installed Apps");
+    let Ok(dlg) = CreateWindowExW(
+        Default::default(),
+        PCWSTR(cls.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        style,
+        dx,
+        dy,
+        w,
+        h,
+        owner,
+        HMENU::default(),
+        hinst,
+        Some(state as *const core::ffi::c_void),
+    ) else {
+        let _ = DeleteObject(bg_brush);
+        let _ = DeleteObject(edit_brush);
+        drop(Box::from_raw(state));
+        return None;
+    };
+    apply_fluent_dwm_chrome(dlg, dark, false);
+
+    let font = make_font(s(14, dpi), 400, "Segoe UI Variable Text");
+    let make_ctrl = |class: &str, text: &str, cstyle: u32, x: i32, y: i32, cw: i32, ch: i32, id: usize| -> HWND {
+        let wc_name = to_wide(class);
+        let wt = to_wide(text);
+        let h_ctrl = CreateWindowExW(
+            Default::default(),
+            PCWSTR(wc_name.as_ptr()),
+            PCWSTR(wt.as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(cstyle),
+            s(x, dpi),
+            s(y, dpi),
+            s(cw, dpi),
+            s(ch, dpi),
+            dlg,
+            HMENU(id as *mut core::ffi::c_void),
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        let _ = SendMessageW(h_ctrl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        h_ctrl
+    };
+
+    make_ctrl(
+        "STATIC",
+        "App name or executable (leave empty to show all):",
+        WS_CHILD.0 | WS_VISIBLE.0,
+        16,
+        14,
+        368,
+        20,
+        0,
+    );
+    let edit = make_ctrl(
+        "EDIT",
+        current,
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_TABSTOP.0 | (ES_AUTOHSCROLL as u32),
+        16,
+        38,
+        368,
+        26,
+        301,
+    );
+    make_ctrl(
+        "BUTTON",
+        "Filter",
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_DEFPUSHBUTTON as u32),
+        204,
+        80,
+        86,
+        32,
+        ID_RULE_OK,
+    );
+    make_ctrl(
+        "BUTTON",
+        "Cancel",
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_PUSHBUTTON as u32),
+        298,
+        80,
+        86,
+        32,
+        ID_RULE_CANCEL,
+    );
+
+    (*state).edit = edit;
+    if !owner.0.is_null() {
+        let _ = EnableWindow(owner, false);
+    }
+    let _ = ShowWindow(dlg, SW_SHOWNORMAL);
+    let _ = SetFocus(edit);
+    let _ = SendMessageW(edit, 0x00B1, WPARAM(0), LPARAM(-1)); // EM_SETSEL all
+
+    let mut msg = MSG::default();
+    while !(*state).done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if msg.message == WM_KEYDOWN {
+            if msg.wParam.0 as u16 == VK_RETURN.0 {
+                let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_RULE_OK), LPARAM(0));
+                continue;
+            } else if msg.wParam.0 as u16 == VK_ESCAPE.0 {
+                let _ = SendMessageW(dlg, WM_COMMAND, WPARAM(ID_RULE_CANCEL), LPARAM(0));
+                continue;
+            }
+        }
+        let _ = TranslateMessage(&msg);
+        let _ = DispatchMessageW(&msg);
+    }
+
+    if !owner.0.is_null() {
+        let _ = EnableWindow(owner, true);
+        let _ = SetForegroundWindow(owner);
+    }
+    let res = (*state).result.clone();
+    let _ = DeleteObject(font);
+    let _ = DeleteObject(bg_brush);
+    let _ = DeleteObject(edit_brush);
+    drop(Box::from_raw(state));
+    res
 }
 
 unsafe fn prompt_rule_or_test(
@@ -1981,25 +2331,24 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
         }
         WizardStep::Adaptive => {
             cv.text_line(
-                pt(pane_x, top_y, pane_w - s(212, dpi), s(28, dpi)),
+                pt(pane_x, top_y, pane_w - s(270, dpi), s(28, dpi)),
                 "Smart Routing",
                 pal.text,
                 f_page_title,
                 0,
             );
-            // Segmented Simple | Advanced toggle (progressive disclosure!)
-            let seg_w = s(148, dpi);
-            let seg_x = pane_x + pane_w - seg_w - s(52, dpi);
+            // Segmented Websites | Apps | Advanced toggle (progressive disclosure!)
+            let seg_specs = [
+                (SmartRoutingView::Simple, "Websites", 72, HitId::SmartSimpleView),
+                (SmartRoutingView::Apps, "Apps", 54, HitId::SmartAppsView),
+                (SmartRoutingView::Advanced, "Advanced", 72, HitId::SmartAdvancedView),
+            ];
+            let seg_total_dip: i32 = seg_specs.iter().map(|(_, _, w, _)| *w).sum::<i32>() + 8;
+            let mut bx = pane_x + pane_w - s(seg_total_dip + 52, dpi);
             let seg_y = top_y + s(3, dpi);
-            for (i, (view, lbl, hid)) in [
-                (SmartRoutingView::Simple, "Simple", HitId::SmartSimpleView),
-                (SmartRoutingView::Advanced, "Advanced", HitId::SmartAdvancedView),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let bx = seg_x + (i as i32) * s(74, dpi);
-                let brc = pt(bx, seg_y, s(70, dpi), s(24, dpi));
+            for (view, lbl, w_dip, hid) in seg_specs {
+                let bw = s(w_dip, dpi);
+                let brc = pt(bx, seg_y, bw, s(24, dpi));
                 draw_fluent_button(
                     &mut cv,
                     brc,
@@ -2013,6 +2362,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     pal,
                 );
                 data.hits.push((brc, hid));
+                bx += bw + s(4, dpi);
             }
             let msw = pt(pane_x + pane_w - s(44, dpi), top_y + s(4, dpi), s(42, dpi), s(22, dpi));
             draw_toggle_switch(
@@ -2031,18 +2381,36 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             let native_vpn = vpn_lane_configured(profiles);
             let warp_missing = data.state.adaptive.needs_lane(AdaptivePlane::Warp) && !data.state.native_warp_provisioned;
             let vpn_missing = data.state.adaptive.needs_lane(AdaptivePlane::Vpn) && !native_vpn;
+            let (subtitle_txt, subtitle_warn) = if data.state.smart_view == SmartRoutingView::Apps {
+                if data.state.apps_dirty {
+                    (
+                        "App lock changes saved — click Apply (1 UAC) to update Windows Firewall.",
+                        true,
+                    )
+                } else if !data.state.adaptive.locked_apps.is_empty() && !data.state.killswitch_installed {
+                    (
+                        "Click Enable & Apply (1 UAC) to enforce firewall protection for locked apps.",
+                        true,
+                    )
+                } else {
+                    (
+                        "Lock apps to VPN/WARP so they can never leak over Direct ISP.",
+                        false,
+                    )
+                }
+            } else if !data.state.adaptive.enabled {
+                ("Smart Routing is turned off. Pick a preset or toggle it on.", false)
+            } else if vpn_missing {
+                ("Some rules need a VPN server. Import or upgrade one in VPN Servers.", true)
+            } else if warp_missing {
+                ("Some rules need Cloudflare WARP. Set it up in Advanced.", true)
+            } else {
+                ("Send each website directly, through WARP, or through VPN automatically.", false)
+            };
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
-                if !data.state.adaptive.enabled {
-                    "Smart Routing is turned off. Pick a preset or toggle it on."
-                } else if vpn_missing {
-                    "Some rules need a VPN server. Import or upgrade one in VPN Servers."
-                } else if warp_missing {
-                    "Some rules need Cloudflare WARP. Set it up in Advanced."
-                } else {
-                    "Send each website directly, through WARP, or through VPN automatically."
-                },
-                if data.state.adaptive.enabled && (vpn_missing || warp_missing) { pal.status_warn } else { pal.text_sec },
+                subtitle_txt,
+                if subtitle_warn { pal.status_warn } else { pal.text_sec },
                 f_body,
                 0,
             );
@@ -2181,6 +2549,336 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                         }
                     }
                 }
+                SmartRoutingView::Apps => {
+                    let all_apps = build_visible_apps(
+                        &data.state.installed_apps,
+                        &data.state.adaptive.locked_apps,
+                        false,
+                        "",
+                    );
+                    let total_count = all_apps.len();
+                    let locked_count = all_apps.iter().filter(|(_, _, l)| *l).count();
+                    let visible = build_visible_apps(
+                        &data.state.installed_apps,
+                        &data.state.adaptive.locked_apps,
+                        data.state.apps_filter_locked_only,
+                        &data.state.apps_search,
+                    );
+                    data.visible_apps = visible;
+
+                    let total_pages = data.visible_apps.len().div_ceil(APPS_PAGE_SIZE).max(1);
+                    if data.state.apps_page >= total_pages {
+                        data.state.apps_page = total_pages - 1;
+                    }
+
+                    // Toolbar row
+                    let tb_y = top_y + s(60, dpi);
+                    let tb_h = s(26, dpi);
+                    let all_lbl = format!("All ({total_count})");
+                    let all_rc = pt(pane_x, tb_y, s(74, dpi), tb_h);
+                    draw_fluent_button(
+                        &mut cv,
+                        all_rc,
+                        &all_lbl,
+                        if !data.state.apps_filter_locked_only { ButtonKind::Accent } else { ButtonKind::Standard },
+                        data.hovered == Some(HitId::AppFilterAll),
+                        data.pressed == Some(HitId::AppFilterAll),
+                        false,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    data.hits.push((all_rc, HitId::AppFilterAll));
+
+                    let lck_lbl = format!("Locked ({locked_count})");
+                    let lck_rc = pt(all_rc.right + s(6, dpi), tb_y, s(80, dpi), tb_h);
+                    draw_fluent_button(
+                        &mut cv,
+                        lck_rc,
+                        &lck_lbl,
+                        if data.state.apps_filter_locked_only { ButtonKind::Accent } else { ButtonKind::Standard },
+                        data.hovered == Some(HitId::AppFilterLocked),
+                        data.pressed == Some(HitId::AppFilterLocked),
+                        false,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    data.hits.push((lck_rc, HitId::AppFilterLocked));
+
+                    if data.state.apps_search.is_empty() {
+                        let sr_rc = pt(lck_rc.right + s(6, dpi), tb_y, s(66, dpi), tb_h);
+                        draw_fluent_button(
+                            &mut cv,
+                            sr_rc,
+                            "Search…",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::AppSearch),
+                            data.pressed == Some(HitId::AppSearch),
+                            false,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((sr_rc, HitId::AppSearch));
+                    } else {
+                        let sr_rc = pt(lck_rc.right + s(6, dpi), tb_y, s(56, dpi), tb_h);
+                        draw_fluent_button(
+                            &mut cv,
+                            sr_rc,
+                            "Search",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::AppSearch),
+                            data.pressed == Some(HitId::AppSearch),
+                            false,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((sr_rc, HitId::AppSearch));
+                        let clr_rc = pt(sr_rc.right + s(4, dpi), tb_y, s(54, dpi), tb_h);
+                        draw_fluent_button(
+                            &mut cv,
+                            clr_rc,
+                            "× Clear",
+                            ButtonKind::Accent,
+                            data.hovered == Some(HitId::AppClearSearch),
+                            data.pressed == Some(HitId::AppClearSearch),
+                            false,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        data.hits.push((clr_rc, HitId::AppClearSearch));
+                    }
+
+                    let needs_apply = data.state.apps_dirty
+                        || (!data.state.adaptive.locked_apps.is_empty()
+                            && !data.state.killswitch_installed);
+                    let busy = data.native_setup.is_some();
+                    let apply_lbl = if !data.state.killswitch_installed && needs_apply {
+                        "Enable & Apply"
+                    } else if needs_apply {
+                        "Apply (1 UAC)"
+                    } else {
+                        "Applied"
+                    };
+                    let apply_rc = pt(pane_x + pane_w - s(106, dpi), tb_y, s(106, dpi), tb_h);
+                    draw_fluent_button(
+                        &mut cv,
+                        apply_rc,
+                        apply_lbl,
+                        if needs_apply { ButtonKind::Accent } else { ButtonKind::Standard },
+                        needs_apply && data.hovered == Some(HitId::AppApplyFirewall),
+                        needs_apply && data.pressed == Some(HitId::AppApplyFirewall),
+                        !needs_apply || busy,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    if needs_apply && !busy {
+                        data.hits.push((apply_rc, HitId::AppApplyFirewall));
+                    }
+
+                    let browse_rc = pt(apply_rc.left - s(96, dpi), tb_y, s(90, dpi), tb_h);
+                    draw_fluent_button(
+                        &mut cv,
+                        browse_rc,
+                        "Browse .exe…",
+                        ButtonKind::Standard,
+                        data.hovered == Some(HitId::AppBrowseExe),
+                        data.pressed == Some(HitId::AppBrowseExe),
+                        false,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    data.hits.push((browse_rc, HitId::AppBrowseExe));
+
+                    // Main installed apps list card
+                    let card_y = top_y + s(96, dpi);
+                    let hdr_h = s(34, dpi);
+                    let row_h = s(44, dpi);
+                    let card_h = hdr_h + (APPS_PAGE_SIZE as i32) * row_h;
+                    let crc = pt(pane_x, card_y, pane_w, card_h);
+                    cv.round_box(crc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+
+                    let hdr_title = if !data.state.apps_search.is_empty() {
+                        format!("Apps matching \"{}\"", data.state.apps_search)
+                    } else if data.state.apps_filter_locked_only {
+                        "Locked desktop apps".to_string()
+                    } else {
+                        "Installed desktop apps".to_string()
+                    };
+                    cv.text_line(
+                        pt(crc.left + s(14, dpi), card_y + s(7, dpi), pane_w - s(210, dpi), s(20, dpi)),
+                        &hdr_title,
+                        pal.text,
+                        f_card,
+                        0,
+                    );
+
+                    let ref_rc = pt(crc.right - s(68, dpi), card_y + s(6, dpi), s(56, dpi), s(22, dpi));
+                    draw_fluent_button(
+                        &mut cv,
+                        ref_rc,
+                        "Refresh",
+                        ButtonKind::Standard,
+                        data.hovered == Some(HitId::AppRefreshList),
+                        data.pressed == Some(HitId::AppRefreshList),
+                        false,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    data.hits.push((ref_rc, HitId::AppRefreshList));
+
+                    if total_pages > 1 {
+                        let next_rc = pt(ref_rc.left - s(29, dpi), card_y + s(6, dpi), s(24, dpi), s(22, dpi));
+                        let prev_rc = pt(next_rc.left - s(28, dpi), card_y + s(6, dpi), s(24, dpi), s(22, dpi));
+                        let pg_txt = format!("Page {}/{}", data.state.apps_page + 1, total_pages);
+                        cv.text_line(
+                            pt(prev_rc.left - s(68, dpi), card_y + s(8, dpi), s(62, dpi), s(18, dpi)),
+                            &pg_txt,
+                            pal.text_muted,
+                            f_small,
+                            2,
+                        );
+                        draw_fluent_button(
+                            &mut cv,
+                            prev_rc,
+                            "<",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::AppPrevPage),
+                            data.pressed == Some(HitId::AppPrevPage),
+                            data.state.apps_page == 0,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        draw_fluent_button(
+                            &mut cv,
+                            next_rc,
+                            ">",
+                            ButtonKind::Standard,
+                            data.hovered == Some(HitId::AppNextPage),
+                            data.pressed == Some(HitId::AppNextPage),
+                            data.state.apps_page + 1 >= total_pages,
+                            dpi,
+                            f_small,
+                            pal,
+                        );
+                        if data.state.apps_page > 0 {
+                            data.hits.push((prev_rc, HitId::AppPrevPage));
+                        }
+                        if data.state.apps_page + 1 < total_pages {
+                            data.hits.push((next_rc, HitId::AppNextPage));
+                        }
+                    }
+
+                    cv.fill_rect(pt(crc.left + 1, card_y + hdr_h, pane_w - 2, 1), pal.divider);
+
+                    if data.visible_apps.is_empty() {
+                        let empty_msg = if !data.state.apps_search.is_empty() {
+                            "No apps match your search. Clear the filter or click Browse .exe… to pick one."
+                        } else if data.state.apps_filter_locked_only {
+                            "No apps are locked yet. Switch to All and toggle any app you want protected."
+                        } else {
+                            "No installed desktop apps found. Click Refresh or Browse .exe… to add one."
+                        };
+                        cv.text_wrap(
+                            pt(crc.left + s(18, dpi), card_y + hdr_h + s(28, dpi), pane_w - s(36, dpi), s(44, dpi)),
+                            empty_msg,
+                            pal.text_muted,
+                            f_body,
+                        );
+                    } else {
+                        let start = data.state.apps_page * APPS_PAGE_SIZE;
+                        for slot in 0..APPS_PAGE_SIZE {
+                            let abs_idx = start + slot;
+                            let Some((name, exe_path, is_locked)) = data.visible_apps.get(abs_idx) else {
+                                break;
+                            };
+                            let ry = card_y + hdr_h + (slot as i32) * row_h;
+                            let rrc = pt(crc.left + 1, ry + 1, pane_w - 2, row_h - 1);
+                            let hid = HitId::AppToggleLock(abs_idx);
+                            if data.hovered == Some(hid) {
+                                cv.fill_rect(rrc, pal.card_hover);
+                            }
+                            if slot > 0 {
+                                cv.fill_rect(pt(crc.left + s(14, dpi), ry, pane_w - s(28, dpi), 1), pal.divider);
+                            }
+                            draw_status_dot(
+                                &mut cv,
+                                crc.left + s(18, dpi),
+                                ry + row_h / 2,
+                                s(7, dpi),
+                                if *is_locked { pal.status_ok } else { pal.stroke_strong },
+                            );
+                            let text_x = crc.left + s(32, dpi);
+                            let text_w = pane_w - s(156, dpi);
+                            cv.text_line(pt(text_x, ry + s(5, dpi), text_w, s(19, dpi)), name, pal.text, f_body, 0);
+                            let exe_name = std::path::Path::new(exe_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(exe_path);
+                            let sub_line = format!("{exe_name} · {}", short_app_folder_hint(exe_path));
+                            cv.text_line(pt(text_x, ry + s(23, dpi), text_w, s(16, dpi)), &sub_line, pal.text_muted, f_small, 0);
+
+                            cv.text_line(
+                                pt(crc.right - s(118, dpi), ry, s(56, dpi), row_h),
+                                if *is_locked { "Locked" } else { "Normal" },
+                                if *is_locked { pal.status_ok } else { pal.text_muted },
+                                f_small,
+                                2,
+                            );
+                            let sw_rc = pt(crc.right - s(54, dpi), ry + (row_h - s(20, dpi)) / 2, s(40, dpi), s(20, dpi));
+                            draw_toggle_switch(
+                                &mut cv,
+                                sw_rc,
+                                *is_locked,
+                                false,
+                                data.hovered == Some(hid),
+                                data.pressed == Some(hid),
+                                dpi,
+                                pal,
+                            );
+                            data.hits.push((rrc, hid));
+                        }
+                    }
+
+                    // Bottom enforcement status strip
+                    let st_y = card_y + card_h + s(10, dpi);
+                    let st_rc = pt(pane_x, st_y, pane_w, s(34, dpi));
+                    cv.round_box(st_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                    let (st_col, st_txt) = if needs_apply {
+                        (
+                            pal.status_warn,
+                            format!(
+                                "Pending firewall update for {locked_count} locked app(s) — click {} once to apply.",
+                                if data.state.killswitch_installed { "Apply (1 UAC)" } else { "Enable & Apply" }
+                            ),
+                        )
+                    } else if locked_count > 0 && data.state.killswitch_installed {
+                        (
+                            pal.status_ok,
+                            format!("Firewall active for {locked_count} locked app(s) — blocked on Direct ISP, allowed via VPN/WARP."),
+                        )
+                    } else {
+                        (
+                            pal.text_muted,
+                            "Toggle any app above (zero UAC per click), then apply once. Portable apps? Use Browse .exe…".to_string(),
+                        )
+                    };
+                    draw_status_dot(&mut cv, st_rc.left + s(16, dpi), st_y + s(17, dpi), s(6, dpi), st_col);
+                    cv.text_line(
+                        pt(st_rc.left + s(28, dpi), st_y, pane_w - s(40, dpi), s(34, dpi)),
+                        &st_txt,
+                        if needs_apply { pal.status_warn } else { pal.text_sec },
+                        f_small,
+                        0,
+                    );
+                }
                 SmartRoutingView::Advanced => {
                     // Card 1: Fallback & ISP Bypass
                     let c1_y = top_y + s(60, dpi);
@@ -2295,21 +2993,16 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     let r2 = c3_y + s(87, dpi);
                     let lock_n = data.state.adaptive.locked_apps.len();
                     let lock_desc = if lock_n == 0 {
-                        "App leak lock: block chosen apps from bypassing VPN (0 apps)".to_string()
+                        "App filter: lock desktop apps to VPN/WARP (0 apps locked)".to_string()
                     } else {
                         let first = std::path::Path::new(&data.state.adaptive.locked_apps[0])
                             .file_name().and_then(|s| s.to_str()).unwrap_or(&data.state.adaptive.locked_apps[0]);
-                        format!("App leak lock: {lock_n} app(s) restricted (e.g. {first})")
+                        format!("App filter: {lock_n} app(s) locked to VPN/WARP (e.g. {first})")
                     };
-                    cv.text_line(pt(c3_rc.left + s(14, dpi), r2, pane_w - s(174, dpi), s(26, dpi)), &lock_desc, pal.text_sec, f_small, 0);
-                    let lock_rc = pt(c3_rc.right - s(if lock_n > 0 { 150 } else { 92 }, dpi), r2 + s(1, dpi), s(80, dpi), s(24, dpi));
-                    draw_fluent_button(&mut cv, lock_rc, "Lock .exe", ButtonKind::Standard, data.hovered == Some(HitId::AddLockedApp), data.pressed == Some(HitId::AddLockedApp), false, dpi, f_small, pal);
-                    data.hits.push((lock_rc, HitId::AddLockedApp));
-                    if lock_n > 0 {
-                        let clr_rc = pt(c3_rc.right - s(64, dpi), r2 + s(1, dpi), s(52, dpi), s(24, dpi));
-                        draw_fluent_button(&mut cv, clr_rc, "Clear", ButtonKind::Subtle, data.hovered == Some(HitId::ClearLockedApps), data.pressed == Some(HitId::ClearLockedApps), false, dpi, f_small, pal);
-                        data.hits.push((clr_rc, HitId::ClearLockedApps));
-                    }
+                    cv.text_line(pt(c3_rc.left + s(14, dpi), r2, pane_w - s(146, dpi), s(26, dpi)), &lock_desc, pal.text_sec, f_small, 0);
+                    let manage_rc = pt(c3_rc.right - s(124, dpi), r2 + s(1, dpi), s(112, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, manage_rc, "Manage Apps →", ButtonKind::Standard, data.hovered == Some(HitId::SmartAppsView), data.pressed == Some(HitId::SmartAppsView), false, dpi, f_small, pal);
+                    data.hits.push((manage_rc, HitId::SmartAppsView));
                 }
             }
         }
@@ -3157,6 +3850,13 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
         HitId::SmartSimpleView => {
             data.state.smart_view = SmartRoutingView::Simple;
         }
+        HitId::SmartAppsView => {
+            data.state.smart_view = SmartRoutingView::Apps;
+            if !data.state.apps_loaded {
+                data.state.installed_apps = discover_installed_apps();
+                data.state.apps_loaded = true;
+            }
+        }
         HitId::SmartAdvancedView => {
             data.state.smart_view = SmartRoutingView::Advanced;
             data.state.recent_cache = snapshot_recent_adaptive_routes();
@@ -3460,63 +4160,144 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 }
             }
         }
-        HitId::AddLockedApp => {
+        HitId::AppRefreshList => {
+            data.state.installed_apps = discover_installed_apps();
+            data.state.apps_loaded = true;
+            data.state.apps_page = 0;
+            data.state.status_banner = Some((
+                format!("Refreshed installed app list ({} found).", data.state.installed_apps.len()),
+                false,
+            ));
+        }
+        HitId::AppFilterAll => {
+            data.state.apps_filter_locked_only = false;
+            data.state.apps_page = 0;
+        }
+        HitId::AppFilterLocked => {
+            data.state.apps_filter_locked_only = true;
+            data.state.apps_page = 0;
+        }
+        HitId::AppSearch => {
+            if let Some(query) = prompt_app_search(hwnd, data.state.dark, &data.state.apps_search) {
+                data.state.apps_search = query;
+                data.state.apps_page = 0;
+            }
+        }
+        HitId::AppClearSearch => {
+            data.state.apps_search.clear();
+            data.state.apps_page = 0;
+        }
+        HitId::AppPrevPage => {
+            data.state.apps_page = data.state.apps_page.saturating_sub(1);
+        }
+        HitId::AppNextPage => {
+            data.state.apps_page = data.state.apps_page.saturating_add(1);
+        }
+        HitId::AppToggleLock(idx) => {
+            let Some((name, exe_path, _)) = data.visible_apps.get(idx).cloned() else {
+                return;
+            };
+            let norm = normalize_slashes(&exe_path);
+            let mut next = data.state.adaptive.clone();
+            let pos = next
+                .locked_apps
+                .iter()
+                .position(|existing| normalize_slashes(existing).eq_ignore_ascii_case(&norm));
+            let now_locked = if let Some(i) = pos {
+                next.locked_apps.remove(i);
+                false
+            } else {
+                next.locked_apps.push(norm);
+                true
+            };
+            if save_adaptive_edit(data, next) {
+                data.state.apps_dirty = true;
+                let action = if now_locked { "Locked" } else { "Unlocked" };
+                data.state.status_banner = Some((
+                    format!("{action} {name} — click Apply (1 UAC) when ready."),
+                    false,
+                ));
+            }
+        }
+        HitId::AppBrowseExe => {
             if let Some(path) = pick_single_open_file(
                 hwnd,
                 "Select Application Executable to Lock to VPN/WARP",
                 "Executables (*.exe)\0*.exe\0\0",
             ) {
-                let app_str = path.to_string_lossy().trim().to_string();
+                let app_str = normalize_slashes(&path.to_string_lossy());
                 if app_str.is_empty() {
+                    return;
+                }
+                let exe_name = std::path::Path::new(&app_str)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&app_str)
+                    .to_ascii_lowercase();
+                if exe_name == "larp.exe" || exe_name == "larp-svc.exe" {
+                    data.state.status_banner = Some((
+                        "Cannot lock LARP itself — choose another application.".into(),
+                        true,
+                    ));
                     return;
                 }
                 let mut next = data.state.adaptive.clone();
                 if !next
                     .locked_apps
                     .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&app_str))
+                    .any(|existing| normalize_slashes(existing).eq_ignore_ascii_case(&app_str))
                 {
                     next.locked_apps.push(app_str.clone());
                 }
                 if save_adaptive_edit(data, next) {
-                    if data.state.killswitch_installed {
-                        let pool_str = vpn_pool_path().to_string_lossy().into_owned();
-                        let rules_str = adaptive_rules_path().to_string_lossy().into_owned();
-                        let args = format!(
-                            "--sync-killswitch-state --pool-path {} --rules-path {}",
-                            quote_win_arg(&pool_str),
-                            quote_win_arg(&rules_str)
-                        );
-                        let _ = launch_elevated_self(hwnd, &args);
-                        data.state.status_banner =
-                            Some(("Locked app added & syncing WFP Kill Switch...".into(), false));
-                    } else {
-                        data.state.status_banner = Some((
-                            "App added. Enable WFP Kill Switch in Network & Rules to enforce.".into(),
-                            false,
-                        ));
-                    }
+                    data.state.apps_dirty = true;
+                    data.state.apps_page = 0;
+                    data.state.status_banner = Some((
+                        format!("Added {exe_name} — click Apply (1 UAC) to enforce."),
+                        false,
+                    ));
                 }
             }
         }
-        HitId::ClearLockedApps => {
-            let mut next = data.state.adaptive.clone();
-            if next.locked_apps.is_empty() {
+        HitId::AppApplyFirewall => {
+            if data.native_setup.is_some() {
                 return;
             }
-            next.locked_apps.clear();
-            if save_adaptive_edit(data, next) {
-                if data.state.killswitch_installed {
-                    let pool_str = vpn_pool_path().to_string_lossy().into_owned();
-                    let rules_str = adaptive_rules_path().to_string_lossy().into_owned();
-                    let args = format!(
-                        "--sync-killswitch-state --pool-path {} --rules-path {}",
-                        quote_win_arg(&pool_str),
-                        quote_win_arg(&rules_str)
-                    );
-                    let _ = launch_elevated_self(hwnd, &args);
+            let pool_str = vpn_pool_path().to_string_lossy().into_owned();
+            let rules_str = adaptive_rules_path().to_string_lossy().into_owned();
+            let args = if data.state.killswitch_installed {
+                format!(
+                    "--sync-killswitch-state --pool-path {} --rules-path {}",
+                    quote_win_arg(&pool_str),
+                    quote_win_arg(&rules_str)
+                )
+            } else {
+                let Ok(sid) = current_user_sid() else {
+                    data.state.status_banner =
+                        Some(("Could not identify your Windows account.".into(), true));
+                    return;
+                };
+                format!(
+                    "--enable-killswitch --pool-path {} --rules-path {} --user-sid {}",
+                    quote_win_arg(&pool_str),
+                    quote_win_arg(&rules_str),
+                    sid
+                )
+            };
+            match launch_tracked_setup(hwnd, &args) {
+                Ok(process) => {
+                    data.native_setup = Some((process, HitId::AppApplyFirewall));
+                    data.state.status_banner = Some((
+                        "Applying app filter rules to Windows Firewall (1 UAC)...".into(),
+                        false,
+                    ));
+                    data.wiz_refresh_ticks = 0;
+                    let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 750, None);
                 }
-                data.state.status_banner = Some(("Cleared per-app WFP locks.".into(), false));
+                Err(error) => {
+                    data.state.status_banner =
+                        Some((format!("Firewall update did not start. {error}"), true));
+                }
             }
         }
         HitId::InstallWarp => {
@@ -4136,7 +4917,15 @@ unsafe extern "system" fn wizard_wnd_proc(
                             (Ok(0), HitId::InstallAwg) => ("Headless AmneziaWG 3.1 installed — zero manager service.".to_string(), false),
                             (Ok(0), HitId::OptimizeAwg) => ("AmneziaWG switched to Headless — manager service removed.".to_string(), false),
                             (Ok(0), HitId::SyncServiceHost) => ("Service host binary updated to match LARP.".to_string(), false),
+                            (Ok(0), HitId::AppApplyFirewall) => {
+                                d.state.apps_dirty = false;
+                                ("App filter applied to Windows Firewall.".to_string(), false)
+                            }
                             (Ok(0), _) => ("WireGuard profile upgrade complete.".to_string(), false),
+                            (Ok(_), HitId::AppApplyFirewall) => (
+                                "Could not apply app filter — check setup.log or try again.".to_string(),
+                                true,
+                            ),
                             (Ok(_), HitId::RescanWarp) => (
                                 rescan_msg.unwrap_or_else(|| "No faster WARP edge completed handshake; kept saved endpoint.".to_string()),
                                 true,
@@ -4180,6 +4969,23 @@ unsafe extern "system" fn wizard_wnd_proc(
                         let _ = KillTimer(hwnd, ID_TIMER_STEP_HINT);
                         notify_host_reload(d);
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if !ptr.is_null() {
+                let d = &mut *ptr;
+                if d.state.step == WizardStep::Adaptive
+                    && d.state.smart_view == SmartRoutingView::Apps
+                {
+                    let delta = ((wparam.0 >> 16) & 0xffff) as i16;
+                    if delta > 0 {
+                        d.state.apps_page = d.state.apps_page.saturating_sub(1);
+                    } else if delta < 0 {
+                        d.state.apps_page = d.state.apps_page.saturating_add(1);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
             }
             LRESULT(0)
@@ -4316,6 +5122,7 @@ pub fn show_manager_tab(
             wiz_refresh_ticks: 0,
             native_setup: None,
             rtts_shared: Arc::new(Mutex::new(HashMap::new())),
+            visible_apps: Vec::new(),
         }));
 
         let title = to_wide("LARP Manager");
@@ -4399,6 +5206,12 @@ mod tests {
             custom_page: 0,
             recent_page: 0,
             recent_cache: Vec::new(),
+            installed_apps: Vec::new(),
+            apps_loaded: false,
+            apps_page: 0,
+            apps_filter_locked_only: false,
+            apps_search: String::new(),
+            apps_dirty: false,
             pool: Vec::new(),
             existing_pool_count: 0,
             pool_rtts: HashMap::new(),
@@ -4528,7 +5341,59 @@ mod tests {
         let mut st = sample_state();
         assert_eq!(st.smart_view, SmartRoutingView::Simple);
         assert_eq!(st.recent_page, 0);
+        st.smart_view = SmartRoutingView::Apps;
+        assert_eq!(st.smart_view, SmartRoutingView::Apps);
         st.smart_view = SmartRoutingView::Advanced;
         assert_eq!(st.smart_view, SmartRoutingView::Advanced);
+    }
+
+    #[test]
+    fn build_visible_apps_pins_locked_merges_manual_and_filters() {
+        let installed = vec![
+            InstalledApp {
+                name: "Brave".to_string(),
+                exe_path: r"C:\Program Files\Brave\brave.exe".to_string(),
+                exe_name: "brave.exe".to_string(),
+            },
+            InstalledApp {
+                name: "Google Chrome".to_string(),
+                exe_path: r"C:\Program Files\Google\Chrome\chrome.exe".to_string(),
+                exe_name: "chrome.exe".to_string(),
+            },
+            InstalledApp {
+                name: "qBittorrent".to_string(),
+                exe_path: r"C:\Program Files\qBittorrent\qbittorrent.exe".to_string(),
+                exe_name: "qbittorrent.exe".to_string(),
+            },
+        ];
+        let locked = vec![
+            r"c:/program files/qbittorrent/qbittorrent.exe".to_string(),
+            r"D:\Portable\MyTool.exe".to_string(),
+        ];
+
+        // Locked apps pinned first (alphabetically), then unlocked apps
+        let all = build_visible_apps(&installed, &locked, false, "");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].0, "MyTool");
+        assert!(all[0].2);
+        assert_eq!(all[1].0, "qBittorrent");
+        assert!(all[1].2);
+        assert_eq!(all[2].0, "Brave");
+        assert!(!all[2].2);
+        assert_eq!(all[3].0, "Google Chrome");
+        assert!(!all[3].2);
+
+        // Locked-only filter
+        let only_locked = build_visible_apps(&installed, &locked, true, "");
+        assert_eq!(only_locked.len(), 2);
+        assert!(only_locked.iter().all(|(_, _, l)| *l));
+
+        // Search filter matches both display name and exe path case-insensitively
+        let search_name = build_visible_apps(&installed, &locked, false, "chrome");
+        assert_eq!(search_name.len(), 1);
+        assert_eq!(search_name[0].0, "Google Chrome");
+        let search_path = build_visible_apps(&installed, &locked, false, "portable");
+        assert_eq!(search_path.len(), 1);
+        assert_eq!(search_path[0].0, "MyTool");
     }
 }
