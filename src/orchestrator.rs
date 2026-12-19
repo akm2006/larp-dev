@@ -1223,19 +1223,18 @@ fn execute_vpn_smart_switch(ctx: &AppContext, rotate_next: bool, my_gen: u64) {
         flush_windows_dns_cache();
         std::thread::sleep(Duration::from_millis(if cand.engine == TunnelEngine::OpenVpn { 1800 } else { 750 }));
 
-        let mut trace = None;
-        for attempt in 0..2 {
+        let mut trace = crate::probe::probe_trace_fast_ip(2200);
+        if trace.is_none() {
             if is_cancelled(ctx, my_gen) {
                 let _ = stop_service_and_wait(&cand.service_name, Duration::from_secs(5));
                 return;
             }
-            if let Some(t) = probe_trace() {
-                trace = Some(t);
-                break;
+            std::thread::sleep(Duration::from_millis(600));
+            if is_cancelled(ctx, my_gen) {
+                let _ = stop_service_and_wait(&cand.service_name, Duration::from_secs(5));
+                return;
             }
-            if attempt == 0 {
-                std::thread::sleep(Duration::from_millis(800));
-            }
+            trace = probe_trace();
         }
 
         let verified_ip = match trace {

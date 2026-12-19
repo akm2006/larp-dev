@@ -399,12 +399,12 @@ const ERROR_PROCESS_ABORTED_CODE: u32 = 1067;
 fn build_h2_client_preface_frames() -> Vec<u8> {
     let mut init_frames = Vec::with_capacity(64);
     init_frames.extend_from_slice(H2_CLIENT_PREFACE);
-    // SETTINGS: SETTINGS_INITIAL_WINDOW_SIZE (0x04 = 4 MiB), ENABLE_CONNECT_PROTOCOL (0x08 = 1)
-    let mut settings_pl = Vec::with_capacity(12);
+    // SETTINGS: SETTINGS_INITIAL_WINDOW_SIZE (0x04 = 4 MiB).
+    // Do NOT send SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08): clients must not advertise it (RFC 8441),
+    // and Cloudflare's MASQUE H2 ingress uses plain RFC 9113 CONNECT with cf-connect-proto.
+    let mut settings_pl = Vec::with_capacity(6);
     settings_pl.extend_from_slice(&0x0004u16.to_be_bytes());
     settings_pl.extend_from_slice(&0x0040_0000u32.to_be_bytes());
-    settings_pl.extend_from_slice(&0x0008u16.to_be_bytes());
-    settings_pl.extend_from_slice(&1u32.to_be_bytes());
     push_h2_frame(&mut init_frames, 0x04, 0x00, 0, &settings_pl);
     // Connection WINDOW_UPDATE (+3 MiB)
     push_h2_frame(&mut init_frames, 0x08, 0x00, 0, &0x0030_0000u32.to_be_bytes());
@@ -412,14 +412,10 @@ fn build_h2_client_preface_frames() -> Vec<u8> {
 }
 
 fn build_connect_headers_block() -> Vec<u8> {
-    let mut h = Vec::with_capacity(160);
+    let mut h = Vec::with_capacity(112);
     push_hpack_lit(&mut h, ":method", "CONNECT");
-    push_hpack_lit(&mut h, ":protocol", "cf-connect-ip");
-    push_hpack_lit(&mut h, ":scheme", "https");
     push_hpack_lit(&mut h, ":authority", "cloudflareaccess.com:443");
-    push_hpack_lit(&mut h, ":path", "/");
     push_hpack_lit(&mut h, "cf-connect-proto", "cf-connect-ip");
-    push_hpack_lit(&mut h, "pq-enabled", "false");
     push_hpack_lit(&mut h, "user-agent", "");
     h
 }
@@ -892,7 +888,16 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
                         }
                         break 'response;
                     } else if ftype == 0x07 || (ftype == 0x03 && sid == 1) {
-                        append_masque_log("HTTP/2 server rejected CONNECT stream");
+                        let err_code = if ftype == 0x03 && payload.len() >= 4 {
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        } else if ftype == 0x07 && payload.len() >= 8 {
+                            u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]])
+                        } else {
+                            0
+                        };
+                        append_masque_log(&format!(
+                            "HTTP/2 server rejected CONNECT stream (ftype=0x{ftype:02x}, code=0x{err_code:08x})"
+                        ));
                         break 'response;
                     }
                 }
@@ -1195,10 +1200,26 @@ mod tests {
         let after = &bytes[H2_CLIENT_PREFACE.len()..];
         let (ft1, fl1, sid1, pl1, used1) = try_pop_h2_frame(after).expect("settings frame");
         assert_eq!((ft1, fl1, sid1), (0x04, 0x00, 0));
-        assert_eq!(pl1.len(), 12);
+        assert_eq!(pl1.len(), 6);
+        assert_eq!(&pl1[0..2], &[0x00, 0x04]);
         let (ft2, fl2, sid2, pl2, used2) = try_pop_h2_frame(&after[used1..]).expect("window update");
         assert_eq!((ft2, fl2, sid2), (0x08, 0x00, 0));
         assert_eq!(pl2.len(), 4);
         assert_eq!(used1 + used2, after.len());
+    }
+
+    #[test]
+    fn connect_headers_use_plain_h2_connect_for_cloudflare_masque() {
+        let block = build_connect_headers_block();
+        let has_bytes = |needle: &[u8]| block.windows(needle.len()).any(|w| w == needle);
+        assert!(has_bytes(b":method"));
+        assert!(has_bytes(b"CONNECT"));
+        assert!(has_bytes(b":authority"));
+        assert!(has_bytes(b"cloudflareaccess.com:443"));
+        assert!(has_bytes(b"cf-connect-proto"));
+        assert!(has_bytes(b"cf-connect-ip"));
+        assert!(!has_bytes(b":protocol"));
+        assert!(!has_bytes(b":scheme"));
+        assert!(!has_bytes(b":path"));
     }
 }

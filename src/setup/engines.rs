@@ -895,6 +895,16 @@ pub(super) fn provision_warp_services(user_sid: &str, license_key: Option<&str>,
         )?;
     }
     append_setup_log(&format!("Provisioned Native WARP + MASQUE :443 for {user_sid}"));
+    if (renew
+        || license_key.is_some()
+        || account.wg_endpoint == "engage.cloudflareclient.com:2408")
+        && !has_running_non_warp_tunnel(&pd_dir)
+    {
+        match probe_and_select_warp_edge(12, 4, true) {
+            Ok(summary) => append_setup_log(&format!("Auto-selected local {summary}")),
+            Err(msg) => append_setup_log(&format!("Auto local WARP edge check skipped/fallback: {msg}")),
+        }
+    }
     Ok(())
 }
 
@@ -1337,56 +1347,116 @@ pub fn run_optimize_awg() -> Result<(), String> {
     Ok(())
 }
 
+fn has_running_non_warp_tunnel(pd_dir: &Path) -> bool {
+    if query_state(SVC_CF_WARP) == SvcState::Running
+        || query_state(SVC_SINGBOX) == SvcState::Running
+    {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(pd_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("larp_") || name_str.eq_ignore_ascii_case("larp_warp.conf") {
+            continue;
+        }
+        let stem = if let Some(s) = name_str.strip_suffix(".conf") {
+            s
+        } else if let Some(s) = name_str.strip_suffix(".ovpn") {
+            s
+        } else {
+            continue;
+        };
+        if [
+            TunnelEngine::NativeWg,
+            TunnelEngine::WireGuard,
+            TunnelEngine::OpenVpn,
+            TunnelEngine::AmneziaWg,
+        ]
+        .into_iter()
+        .any(|engine| {
+            matches!(
+                query_state(&service_name_for(engine, stem)),
+                SvcState::Running | SvcState::Pending
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_and_select_warp_edge(
+    deadline_secs: u64,
+    max_subnets: usize,
+    low_rtt_only: bool,
+) -> Result<String, String> {
+    let previous_ep = current_native_warp_endpoint();
+    let mut ranked = rank_warp_endpoints();
+    if low_rtt_only {
+        ranked.retain(|(_, rtt)| *rtt < 100);
+    }
+    if ranked.is_empty() {
+        return Err(if low_rtt_only {
+            "No local (<100 ms) WARP edge responded to ICMP scan; kept saved endpoint.".to_string()
+        } else {
+            "No edge responded to ICMP scan; kept saved WARP endpoint.".to_string()
+        });
+    }
+    let candidates = select_diverse_warp_candidates(&ranked, max_subnets);
+    let deadline = std::time::Instant::now() + Duration::from_secs(deadline_secs);
+    for (ep, rtt) in &candidates {
+        if std::time::Instant::now() >= deadline {
+            append_setup_log(&format!("WARP edge scan reached {deadline_secs}s deadline"));
+            break;
+        }
+        set_native_warp_endpoint(ep)?;
+        if start_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6)).is_ok() {
+            let mut verified_colo: Option<String> = None;
+            for delay_ms in [700u64, 800] {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                if let Some(trace) = crate::probe::probe_trace_fast_ip(2200) {
+                    if matches!(trace.warp.as_str(), "on" | "plus") {
+                        verified_colo = Some(trace.colo);
+                        break;
+                    }
+                }
+            }
+            let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6));
+            if let Some(colo) = verified_colo {
+                let summary = format!("WARP edge: {ep} ({rtt} ms · {colo})");
+                let _ = set_reg_sz(
+                    HKEY_LOCAL_MACHINE,
+                    HKLM_LARP_KEY,
+                    Some(LAST_WARP_SCAN_VAL),
+                    &summary,
+                );
+                append_setup_log(&format!("Verified {summary}"));
+                return Ok(summary);
+            }
+        }
+    }
+    if let Some(ref prev) = previous_ep {
+        let _ = set_native_warp_endpoint(prev);
+    }
+    Err("No faster edge completed handshake; kept saved endpoint.".to_string())
+}
+
 pub fn run_rescan_warp() -> Result<(), String> {
     with_native_warp_stopped(|| {
         let pd_dir = ensure_locked_programdata_dir()?;
         sync_locked_service_host_binary(&pd_dir)?;
-        let previous_ep = current_native_warp_endpoint();
-        let ranked = rank_warp_endpoints();
-        if ranked.is_empty() {
-            let msg = "No edge responded to ICMP scan; kept saved WARP endpoint.";
-            let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_WARP_SCAN_VAL), msg);
-            return Err(msg.to_string());
-        }
-        let candidates = select_diverse_warp_candidates(&ranked, 6);
-        let deadline = std::time::Instant::now() + Duration::from_secs(35);
-        for (ep, rtt) in &candidates {
-            if std::time::Instant::now() >= deadline {
-                append_setup_log("WARP edge scan reached 35s deadline");
-                break;
-            }
-            set_native_warp_endpoint(ep)?;
-            if start_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6)).is_ok() {
-                let mut verified_colo: Option<String> = None;
-                for delay_ms in [700u64, 800] {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                    if let Some(trace) = crate::probe::probe_trace_fast_ip(2200) {
-                        if matches!(trace.warp.as_str(), "on" | "plus") {
-                            verified_colo = Some(trace.colo);
-                            break;
-                        }
-                    }
-                }
-                let _ = stop_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6));
-                if let Some(colo) = verified_colo {
-                    let summary = format!("WARP edge: {ep} ({rtt} ms · {colo})");
-                    let _ = set_reg_sz(
-                        HKEY_LOCAL_MACHINE,
-                        HKLM_LARP_KEY,
-                        Some(LAST_WARP_SCAN_VAL),
-                        &summary,
-                    );
-                    append_setup_log(&format!("Verified {summary}"));
-                    return Ok(());
-                }
+        match probe_and_select_warp_edge(35, 6, false) {
+            Ok(_) => Ok(()),
+            Err(msg) => {
+                let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_WARP_SCAN_VAL), &msg);
+                Err(msg)
             }
         }
-        if let Some(ref prev) = previous_ep {
-            let _ = set_native_warp_endpoint(prev);
-        }
-        let msg = "No faster edge completed handshake; kept saved endpoint.";
-        let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_WARP_SCAN_VAL), msg);
-        Err(msg.to_string())
     })
 }
 
