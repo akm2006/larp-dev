@@ -18,10 +18,14 @@ pub(crate) fn installed_vpn_servers(pool: &[VpnServer]) -> Vec<VpnServer> {
 }
 
 pub(crate) fn has_pool_with_missing_engine(pool: &[VpnServer]) -> bool {
+    !pool.is_empty() && pool.iter().any(|s| !engine_exe_installed(s.engine))
+}
+
+pub(crate) fn has_pool_with_missing_services(pool: &[VpnServer]) -> bool {
     !pool.is_empty()
         && pool
             .iter()
-            .any(|s| !engine_exe_installed(s.engine) || query_state(&s.service_name) == SvcState::Missing)
+            .any(|s| engine_exe_installed(s.engine) && query_state(&s.service_name) == SvcState::Missing)
 }
 
 fn is_official_warp_connected() -> bool {
@@ -296,7 +300,7 @@ pub(crate) fn sync_killswitch(ctx: &AppContext, allow_global: bool) {
     }
 }
 
-fn stop_killswitch_on_exit(ctx: &AppContext) {
+pub(crate) fn stop_killswitch_on_exit(ctx: &AppContext) {
     let st = query_state(SVC_KILLSWITCH);
     if st != SvcState::Missing && st != SvcState::Stopped {
         if let Err(e) = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6)) {
@@ -348,23 +352,34 @@ pub(crate) fn stop_adaptive_router_and_pac(ctx: &AppContext) {
 }
 
 pub(crate) fn stop_all_tunnels(keep_service: Option<&str>, pool: &[VpnServer]) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    let mut record = |res: Result<(), String>| {
+        if let Err(e) = res {
+            if first_err.is_none() {
+                first_err = Some(e);
+            } else {
+                log_line(&format!("Warning: additional tunnel stop error: {e}"));
+            }
+        }
+    };
+
     if keep_service != Some(SVC_SINGBOX) {
         let st = query_state(SVC_SINGBOX);
         if st != SvcState::Stopped && st != SvcState::Missing {
-            stop_service_and_wait(SVC_SINGBOX, Duration::from_secs(8))?;
+            record(stop_service_and_wait(SVC_SINGBOX, Duration::from_secs(8)));
         }
     }
     if keep_service != Some(SVC_CF_WARP) {
         let st = query_state(SVC_CF_WARP);
         if st != SvcState::Stopped && st != SvcState::Missing {
-            disconnect_and_stop_official_warp()?;
+            record(disconnect_and_stop_official_warp());
         }
     }
     for svc in [SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC, SVC_MASQUE_WARP] {
         if keep_service != Some(svc) {
             let st = query_state(svc);
             if st != SvcState::Stopped && st != SvcState::Missing {
-                stop_service_and_wait(svc, Duration::from_secs(10))?;
+                record(stop_service_and_wait(svc, Duration::from_secs(10)));
             }
         }
     }
@@ -372,7 +387,7 @@ pub(crate) fn stop_all_tunnels(keep_service: Option<&str>, pool: &[VpnServer]) -
         if keep_service != Some(s.service_name.as_str()) {
             let st = query_state(&s.service_name);
             if st != SvcState::Stopped && st != SvcState::Missing {
-                stop_service_and_wait(&s.service_name, Duration::from_secs(10))?;
+                record(stop_service_and_wait(&s.service_name, Duration::from_secs(10)));
             }
         }
         if matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn) {
@@ -380,12 +395,12 @@ pub(crate) fn stop_all_tunnels(keep_service: Option<&str>, pool: &[VpnServer]) -
             if keep_service != Some(sec.as_str()) {
                 let st = query_state(&sec);
                 if st != SvcState::Stopped && st != SvcState::Missing {
-                    stop_service_and_wait(&sec, Duration::from_secs(10))?;
+                    record(stop_service_and_wait(&sec, Duration::from_secs(10)));
                 }
             }
         }
     }
-    Ok(())
+    first_err.map_or(Ok(()), Err)
 }
 
 pub(crate) fn should_skip_net_verify_cooldown(is_error: bool, elapsed_secs: u64) -> bool {
@@ -531,6 +546,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
             match status {
                 Ok(lanes) => {
                     ctx.self_heal_attempts.store(0, Ordering::Relaxed);
+                    st.pending_startup_target = None;
                     st.icon_state = IconState::Adaptive;
                     st.connected_since.get_or_insert_with(Instant::now);
                     st.status_line = format!("Smart Routing (TUN) · {lanes}");
@@ -667,6 +683,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
         match status {
             Ok(lanes) => {
                 ctx.self_heal_attempts.store(0, Ordering::Relaxed);
+                st.pending_startup_target = None;
                 st.icon_state = IconState::Adaptive;
                 st.connected_since.get_or_insert_with(Instant::now);
                 st.status_line = format!("Smart Routing · {lanes}");
@@ -690,7 +707,8 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
     }
 
     if expected == Mode::Warp {
-        match warp_backend_status() {
+        let transport = lock_or_recover(&ctx.state).config.warp_transport;
+        match warp_backend_status_for(transport) {
             WarpBackendStatus::NotInstalled => {
                 sync_killswitch(ctx, false);
                 let mut st = lock_or_recover(&ctx.state);
@@ -727,9 +745,11 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
         sync_killswitch(ctx, false);
         let live_now = detect_live_mode(&pool_snapshot).0;
         let msg = if has_pool_with_missing_engine(&pool_snapshot) {
-            "VPN engine uninstalled"
+            "VPN engine uninstalled — fix in Manager"
+        } else if !pool_snapshot.is_empty() {
+            "VPN services missing — re-import configs"
         } else {
-            "No VPN services installed"
+            "No VPN configs installed — add configs"
         };
         let mut st = lock_or_recover(&ctx.state);
         st.switching = false;
@@ -901,6 +921,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
                 Ok(()) => {
                     ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                     ctx.vpn_stall_recovered.store(false, Ordering::SeqCst);
+                    st.pending_startup_target = None;
                     unsafe {
                         let _ = KillTimer(
                             HWND(ctx.hwnd_raw as *mut core::ffi::c_void),
@@ -987,6 +1008,7 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
                     if !same_ip {
                         ctx.self_heal_attempts.store(0, Ordering::SeqCst);
                         ctx.vpn_stall_recovered.store(false, Ordering::SeqCst);
+                        st.pending_startup_target = None;
                         unsafe {
                             let _ = KillTimer(
                                 HWND(ctx.hwnd_raw as *mut core::ffi::c_void),
@@ -1114,6 +1136,8 @@ fn execute_vpn_smart_switch(ctx: &AppContext, rotate_next: bool, my_gen: u64) {
         sync_killswitch(ctx, false);
         let msg = if has_pool_with_missing_engine(&pool) {
             "VPN engine uninstalled — fix in Manager"
+        } else if !pool.is_empty() {
+            "VPN services missing — re-import configs"
         } else {
             "No VPN configs installed — add configs"
         };
@@ -1258,6 +1282,7 @@ fn execute_vpn_smart_switch(ctx: &AppContext, rotate_next: bool, my_gen: u64) {
             let now_hm = local_hhmm();
             let mut st = lock_or_recover(&ctx.state);
             st.switching = false;
+            st.pending_startup_target = None;
             st.active_mode = Mode::Vpn;
             st.active_vpn_id = Some(cand.id.clone());
             st.last_verified_ip = Some(ip.clone());
@@ -1576,10 +1601,16 @@ pub(crate) fn connect_warp_transport(
         }
         failure = started.err().unwrap_or_else(|| "WARP egress could not be verified".to_string());
         log_line(&format!("Cloudflare WARP transport {service} failed: {failure}"));
-        if service == SVC_CF_WARP {
-            disconnect_and_stop_official_warp()?;
-        } else {
-            stop_service_and_wait(service, Duration::from_secs(8))?;
+        let svc_st = query_state(service);
+        if svc_st != SvcState::Stopped && svc_st != SvcState::Missing {
+            let stop_res = if service == SVC_CF_WARP {
+                disconnect_and_stop_official_warp()
+            } else {
+                stop_service_and_wait(service, Duration::from_secs(8))
+            };
+            if let Err(e) = stop_res {
+                log_line(&format!("Warning: failed stopping {service} during fallback: {e}"));
+            }
         }
     }
     sync_killswitch(ctx, false);
@@ -1909,6 +1940,35 @@ fn refresh_adaptive_adapters(ctx: &AppContext) {
     }
 }
 
+pub(crate) fn should_retry_startup_target(
+    pending: Option<Mode>,
+    retries: u8,
+    active: Mode,
+    switching: bool,
+    paused: bool,
+) -> Option<Mode> {
+    if retries < 2 && active == Mode::Normal && !switching && !paused {
+        pending.filter(|&m| m != Mode::Normal)
+    } else {
+        None
+    }
+}
+
+fn try_take_startup_retry(ctx: &AppContext) -> Option<(Mode, u64)> {
+    let mut st = lock_or_recover(&ctx.state);
+    let target = should_retry_startup_target(
+        st.pending_startup_target,
+        st.startup_retry_count,
+        st.active_mode,
+        st.switching,
+        st.paused_until.is_some(),
+    )?;
+    st.startup_retry_count = st.startup_retry_count.saturating_add(1);
+    drop(st);
+    let gen_id = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    Some((target, gen_id))
+}
+
 pub(crate) fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
     std::thread::spawn(move || {
         let mut last_switch_done: Option<Instant> = None;
@@ -2170,6 +2230,13 @@ pub(crate) fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) 
                             continue;
                         }
                     }
+                    if let Some((retry_target, new_gen)) = try_take_startup_retry(&ctx) {
+                        log_line(&format!("Network came online; retrying startup mode {retry_target:?}"));
+                        execute_switch(&ctx, retry_target, new_gen);
+                        last_switch_done = Some(Instant::now());
+                        last_net_verify = Some(Instant::now());
+                        continue;
+                    }
                     let desired = lock_or_recover(&ctx.state).desired_mode;
                     log_line("Network change detected; re-verifying connection");
                     verify_mode(&ctx, desired, 2, cur_gen);
@@ -2177,6 +2244,12 @@ pub(crate) fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) 
                 }
                 WorkerCmd::PowerResume => {
                     std::thread::sleep(Duration::from_millis(2500));
+                    if let Some((retry_target, new_gen)) = try_take_startup_retry(&ctx) {
+                        log_line(&format!("System resumed from sleep; retrying startup mode {retry_target:?}"));
+                        execute_switch(&ctx, retry_target, new_gen);
+                        last_switch_done = Some(Instant::now());
+                        continue;
+                    }
                     let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
                     let desired = lock_or_recover(&ctx.state).desired_mode;
                     log_line("System resumed from sleep; re-verifying connection");

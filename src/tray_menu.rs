@@ -129,6 +129,7 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
             current_ssid: None,
             warp_status: warp_backend_status(),
             missing_vpn_engine: false,
+            missing_vpn_services: false,
             installed_vpn_count: 0,
             vpn_selection: "auto".to_string(),
             active_vpn_id: None,
@@ -148,6 +149,7 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
     let dark = is_dark_for_cfg(&st.config);
     let installed_vpn_count = installed_vpn_servers(&st.vpn_pool).len();
     let missing_vpn_engine = has_pool_with_missing_engine(&st.vpn_pool);
+    let missing_vpn_services = has_pool_with_missing_services(&st.vpn_pool);
     let uptime = st.connected_since.map(|t| format_uptime(t.elapsed()));
     let active_srv = st
         .active_vpn_id
@@ -186,8 +188,9 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
         },
         uptime,
         current_ssid: st.current_ssid.clone(),
-        warp_status: warp_backend_status(),
+        warp_status: warp_backend_status_for(st.config.warp_transport),
         missing_vpn_engine,
+        missing_vpn_services,
         installed_vpn_count,
         vpn_selection: st.config.vpn_selection.clone(),
         active_vpn_id: st.active_vpn_id.clone(),
@@ -523,7 +526,7 @@ pub(crate) fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
         )
     };
     let installed_count = installed_vpn_servers(&pool).len();
-    let warp_st = warp_backend_status();
+    let warp_st = warp_backend_status_for(cfg.warp_transport);
 
     let display_status = if let Some(up) = uptime_opt {
         format!("{status_line} · up {up}")
@@ -545,6 +548,8 @@ pub(crate) fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
         };
         let vpn_label = if has_pool_with_missing_engine(&pool) && installed_count == 0 {
             "VPN (Engine missing...)".to_string()
+        } else if has_pool_with_missing_services(&pool) && installed_count == 0 {
+            "VPN (Re-import profiles...)".to_string()
         } else if installed_count == 0 {
             "VPN (Import profiles...)".to_string()
         } else if let Some(ref aid) = active_vpn_id {
@@ -654,6 +659,7 @@ pub(crate) fn begin_pause(hwnd: HWND, ctx: &AppContext, mins: u64) {
         }
         st.paused_until = Some(Instant::now() + Duration::from_secs(mins * 60));
         st.paused_resume_mode = Some(m);
+        st.pending_startup_target = None;
         st.manual_override_ssid = st.current_ssid.clone();
         st.desired_mode = Mode::Normal;
         st.switching = true;

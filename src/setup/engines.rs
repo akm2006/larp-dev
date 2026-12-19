@@ -732,24 +732,36 @@ pub fn run_enable_warp(user_sid: &str) -> Result<(), String> {
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
     }
-    if query_state(SVC_CF_WARP) == SvcState::Missing {
-        return Err("CloudflareWARP service is not installed".to_string());
+    let mut unlocked_any = false;
+    for svc in [SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC, SVC_MASQUE_WARP] {
+        if query_state(svc) != SvcState::Missing {
+            let sddl = get_service_sddl(svc)?;
+            let new_sddl = grant_user_service_control_sddl(&sddl, user_sid)?;
+            set_service_sddl(svc, &new_sddl)?;
+            unlocked_any = true;
+        }
     }
-    let pd_dir = ensure_locked_programdata_dir()?;
-    let bak_path = pd_dir.join(WARP_SDDL_BACKUP);
-    let current_sddl = get_service_sddl(SVC_CF_WARP)?;
-    if !bak_path.exists() {
-        fs::write(&bak_path, &current_sddl)
-            .map_err(|e| format!("Failed saving SDDL backup: {e}"))?;
+    if query_state(SVC_CF_WARP) != SvcState::Missing {
+        let pd_dir = ensure_locked_programdata_dir()?;
+        let bak_path = pd_dir.join(WARP_SDDL_BACKUP);
+        let current_sddl = get_service_sddl(SVC_CF_WARP)?;
+        if !bak_path.exists() {
+            fs::write(&bak_path, &current_sddl)
+                .map_err(|e| format!("Failed saving SDDL backup: {e}"))?;
+        }
+        let _ = set_service_demand_start(SVC_CF_WARP);
+        let new_sddl = grant_user_service_control_sddl(&current_sddl, user_sid)?;
+        set_service_sddl(SVC_CF_WARP, &new_sddl)?;
+        disable_warp_gui_autostart_if_present(&pd_dir);
+        // Kill Flutter tray & background auto-updater GUI if running, then park CloudflareWARP idle
+        let _ = run_hidden(Path::new("taskkill.exe"), &["/F", "/IM", "Cloudflare WARP.exe"]);
+        let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(10));
+        unlocked_any = true;
     }
-    let _ = set_service_demand_start(SVC_CF_WARP);
-    let new_sddl = grant_user_service_control_sddl(&current_sddl, user_sid)?;
-    set_service_sddl(SVC_CF_WARP, &new_sddl)?;
-    disable_warp_gui_autostart_if_present(&pd_dir);
-    // Kill Flutter tray & background auto-updater GUI if running, then park CloudflareWARP idle
-    let _ = run_hidden(Path::new("taskkill.exe"), &["/F", "/IM", "Cloudflare WARP.exe"]);
-    let _ = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(10));
-    append_setup_log(&format!("Enabled headless CloudflareWARP DACL for {user_sid}"));
+    if !unlocked_any {
+        return Err("No Cloudflare WARP service is installed".to_string());
+    }
+    append_setup_log(&format!("Enabled headless Cloudflare WARP DACL(s) for {user_sid}"));
     notify_running_tray_reload();
     Ok(())
 }

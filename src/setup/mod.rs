@@ -1171,4 +1171,49 @@ mod tests {
             Some(PathBuf::from(r"D:\Custom\rules.ini"))
         );
     }
+
+    #[test]
+    fn classifies_warp_backend_status_by_transport() {
+        use crate::config::WarpTransport;
+
+        // Auto picks any ready backend even if native is locked or missing.
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::Auto, true, false, false, false, true, true),
+            WarpBackendStatus::Ready
+        );
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::Auto, true, false, true, false, false, false),
+            WarpBackendStatus::Locked
+        );
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::Auto, false, false, false, false, false, false),
+            WarpBackendStatus::NotInstalled
+        );
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::Auto, false, false, true, true, false, false),
+            WarpBackendStatus::Ready
+        );
+
+        // Specific transports report only their selected backend.
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::KernelWg, true, false, true, true, true, true),
+            WarpBackendStatus::Locked
+        );
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::KernelWg, false, false, true, true, true, true),
+            WarpBackendStatus::NotInstalled
+        );
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::Masque443, true, true, true, false, true, true),
+            WarpBackendStatus::Locked
+        );
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::OfficialSvc, true, true, true, true, true, false),
+            WarpBackendStatus::Locked
+        );
+        assert_eq!(
+            classify_warp_backend_status(WarpTransport::OfficialSvc, true, true, true, true, true, true),
+            WarpBackendStatus::Ready
+        );
+    }
 }

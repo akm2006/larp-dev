@@ -56,6 +56,7 @@ pub struct FlyoutSnapshot {
     pub current_ssid: Option<String>,
     pub warp_status: WarpBackendStatus,
     pub missing_vpn_engine: bool,
+    pub missing_vpn_services: bool,
     pub installed_vpn_count: usize,
     pub vpn_selection: String,
     pub active_vpn_id: Option<String>,
@@ -278,6 +279,9 @@ pub fn open_flyout_force(main_hwnd: HWND) {
 fn format_mode_vpn_subtitle(snap: &FlyoutSnapshot) -> String {
     if snap.missing_vpn_engine && snap.installed_vpn_count == 0 {
         return "Engine uninstalled · Click to fix".to_string();
+    }
+    if snap.missing_vpn_services && snap.installed_vpn_count == 0 {
+        return "Services missing · Click to re-import".to_string();
     }
     if snap.installed_vpn_count == 0 {
         return "No profiles · Click to add configs".to_string();

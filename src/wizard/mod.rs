@@ -31,7 +31,7 @@ use crate::setup::{
     is_service_host_outdated, launch_elevated_self, launch_tracked_setup, launch_winget_install,
     open_url, pick_conf_files, pick_single_open_file, pick_single_save_file, quote_win_arg,
     register_file_associations, staged_files_engine_requirements, staged_files_need_ovpn_auth,
-    unregister_file_associations, warp_backend_status, SetupProcess,
+    unregister_file_associations, warp_backend_status_for, SetupProcess,
 };
 use crate::warp_native::is_native_warp_provisioned;
 use std::collections::{HashMap, HashSet};
@@ -271,7 +271,7 @@ pub struct WizardState {
 
 impl WizardState {
     pub fn scan_system(cfg: &AppConfig) -> Self {
-        let warp_status = warp_backend_status();
+        let warp_status = warp_backend_status_for(cfg.warp_transport);
         let native_warp_provisioned = is_native_warp_provisioned();
         let wg_dll_bundled = wireguard_dll_path().is_some();
         let warp_installed = warp_cli_path().is_some();
@@ -390,7 +390,7 @@ impl WizardState {
     }
 
     pub fn refresh_live(&mut self, cfg: &AppConfig) {
-        self.warp_status = warp_backend_status();
+        self.warp_status = warp_backend_status_for(cfg.warp_transport);
         self.native_warp_provisioned = is_native_warp_provisioned();
         self.warp_transport = cfg.warp_transport;
         self.wg_dll_bundled = wireguard_dll_path().is_some();

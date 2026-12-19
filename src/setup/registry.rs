@@ -135,25 +135,82 @@ pub fn can_control_warp_without_admin() -> bool {
     can_control_service_without_admin(SVC_CF_WARP)
 }
 
-pub fn warp_backend_status() -> WarpBackendStatus {
-    if is_native_warp_provisioned()
+pub(super) fn classify_warp_backend_status(
+    transport: crate::config::WarpTransport,
+    native_present: bool,
+    native_ready: bool,
+    masque_present: bool,
+    masque_ready: bool,
+    cf_present: bool,
+    cf_ready: bool,
+) -> WarpBackendStatus {
+    match transport {
+        crate::config::WarpTransport::OfficialSvc => {
+            if cf_ready {
+                WarpBackendStatus::Ready
+            } else if cf_present {
+                WarpBackendStatus::Locked
+            } else {
+                WarpBackendStatus::NotInstalled
+            }
+        }
+        crate::config::WarpTransport::Masque443 => {
+            if masque_ready {
+                WarpBackendStatus::Ready
+            } else if masque_present {
+                WarpBackendStatus::Locked
+            } else {
+                WarpBackendStatus::NotInstalled
+            }
+        }
+        crate::config::WarpTransport::KernelWg => {
+            if native_ready {
+                WarpBackendStatus::Ready
+            } else if native_present {
+                WarpBackendStatus::Locked
+            } else {
+                WarpBackendStatus::NotInstalled
+            }
+        }
+        crate::config::WarpTransport::Auto => {
+            if native_ready || masque_ready || cf_ready {
+                WarpBackendStatus::Ready
+            } else if native_present || masque_present || cf_present {
+                WarpBackendStatus::Locked
+            } else {
+                WarpBackendStatus::NotInstalled
+            }
+        }
+    }
+}
+
+pub fn warp_backend_status_for(transport: crate::config::WarpTransport) -> WarpBackendStatus {
+    let native_present = is_native_warp_provisioned()
         && wireguard_dll_path().is_some()
-        && query_state(SVC_NATIVE_WARP) != SvcState::Missing
-    {
-        return if can_control_service_without_admin(SVC_NATIVE_WARP) {
-            WarpBackendStatus::Ready
-        } else {
-            WarpBackendStatus::Locked
-        };
-    }
-    if warp_cli_path().is_some() && query_state(SVC_CF_WARP) != SvcState::Missing {
-        return if can_control_service_without_admin(SVC_CF_WARP) {
-            WarpBackendStatus::Ready
-        } else {
-            WarpBackendStatus::Locked
-        };
-    }
-    WarpBackendStatus::NotInstalled
+        && query_state(SVC_NATIVE_WARP) != SvcState::Missing;
+    let native_ready = native_present && can_control_service_without_admin(SVC_NATIVE_WARP);
+    let masque_present = is_native_warp_provisioned()
+        && wintun_dll_path().is_some()
+        && query_state(SVC_MASQUE_WARP) != SvcState::Missing;
+    let masque_ready = masque_present && can_control_service_without_admin(SVC_MASQUE_WARP);
+    let cf_state = query_state(SVC_CF_WARP);
+    let cf_present = warp_cli_path().is_some() && cf_state != SvcState::Missing;
+    // Running CloudflareWARP can be connected/disconnected via warp-cli without admin SERVICE_START/STOP.
+    let cf_ready = cf_present
+        && (cf_state == SvcState::Running || can_control_service_without_admin(SVC_CF_WARP));
+    classify_warp_backend_status(
+        transport,
+        native_present,
+        native_ready,
+        masque_present,
+        masque_ready,
+        cf_present,
+        cf_ready,
+    )
+}
+
+pub fn warp_backend_status() -> WarpBackendStatus {
+    warp_backend_status_for(crate::config::WarpTransport::Auto)
 }
 
 

@@ -50,8 +50,8 @@ use scm::{
 };
 use setup::{
     current_user_sid, has_flag, launch_elevated_self, pick_conf_files, quote_win_arg,
-    staged_files_need_ovpn_auth, try_handle_cli, warp_backend_status, CliStartupAction,
-    COPYDATA_STAGED_FILES_MAGIC,
+    staged_files_need_ovpn_auth, try_handle_cli, warp_backend_status, warp_backend_status_for,
+    CliStartupAction, COPYDATA_STAGED_FILES_MAGIC,
 };
 use warp_cli::{
     connect_official_warp, disconnect_and_stop_official_warp, query_warp_status, WarpCliState,
@@ -206,6 +206,8 @@ pub(crate) struct SharedState {
     manual_override_ssid: Option<String>,
     paused_until: Option<Instant>,
     paused_resume_mode: Option<Mode>,
+    pending_startup_target: Option<Mode>,
+    startup_retry_count: u8,
 }
 
 pub(crate) struct AppContext {
@@ -556,6 +558,7 @@ fn trigger_mode_switch(hwnd: HWND, ctx: &AppContext, target: Mode) {
         let mut st = lock_or_recover(&ctx.state);
         st.paused_until = None;
         st.paused_resume_mode = None;
+        st.pending_startup_target = None;
         if target == Mode::Normal {
             st.manual_override_ssid = st.current_ssid.clone();
         } else {
@@ -907,20 +910,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Some(ctx) = APP.get() {
                 match id {
                     ID_MODE_NORMAL => trigger_mode_switch(hwnd, ctx, Mode::Normal),
-                    ID_MODE_WARP => match warp_backend_status() {
-                        WarpBackendStatus::NotInstalled => {
-                            let cfg = lock_or_recover(&ctx.state).config.clone();
-                            show_manager_tab(
-                                &cfg,
-                                WizardStep::Engines,
-                                Vec::new(),
-                                ctx.hwnd_raw,
-                                WM_RELOAD_POOL.load(Ordering::Relaxed),
-                            );
+                    ID_MODE_WARP => {
+                        let transport = lock_or_recover(&ctx.state).config.warp_transport;
+                        match warp_backend_status_for(transport) {
+                            WarpBackendStatus::NotInstalled => {
+                                let cfg = lock_or_recover(&ctx.state).config.clone();
+                                show_manager_tab(
+                                    &cfg,
+                                    WizardStep::Engines,
+                                    Vec::new(),
+                                    ctx.hwnd_raw,
+                                    WM_RELOAD_POOL.load(Ordering::Relaxed),
+                                );
+                            }
+                            WarpBackendStatus::Locked => handle_enable_warp_admin(hwnd),
+                            WarpBackendStatus::Ready => trigger_mode_switch(hwnd, ctx, Mode::Warp),
                         }
-                        WarpBackendStatus::Locked => handle_enable_warp_admin(hwnd),
-                        WarpBackendStatus::Ready => trigger_mode_switch(hwnd, ctx, Mode::Warp),
-                    },
+                    }
                     ID_MODE_VPN => {
                         let (has_servers, missing_eng) = {
                             let pool = lock_or_recover(&ctx.state).vpn_pool.clone();
@@ -996,6 +1002,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             let mut st = lock_or_recover(&ctx.state);
                             st.paused_until = None;
                             st.paused_resume_mode = None;
+                            st.pending_startup_target = None;
                             st.desired_mode = Mode::Vpn;
                             st.switching = true;
                             st.icon_state = IconState::Switching;
@@ -1017,6 +1024,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             let mut st = lock_or_recover(&ctx.state);
                             st.paused_until = None;
                             st.paused_resume_mode = None;
+                            st.pending_startup_target = None;
                             st.desired_mode = Mode::Vpn;
                             st.switching = true;
                             st.icon_state = IconState::Switching;
@@ -1046,6 +1054,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 let mut st = lock_or_recover(&ctx.state);
                                 st.paused_until = None;
                                 st.paused_resume_mode = None;
+                                st.pending_startup_target = None;
                                 st.desired_mode = Mode::Vpn;
                                 st.switching = true;
                                 st.icon_state = IconState::Switching;
@@ -1080,6 +1089,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let cur = is_autostart_enabled();
                         let ok = set_autostart(!cur);
                         log_line(&format!("Autostart set to {} -> ok={ok}", !cur));
+                        wizard::refresh_if_open();
                     }
                     ID_KILL_SWITCH_TOGGLE => {
                         if query_state(SVC_KILLSWITCH) == SvcState::Missing {
@@ -1258,6 +1268,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if wparam.0 != 0 {
                 let _ = UnregisterHotKey(hwnd, ID_HOTKEY_TOGGLE);
                 if let Some(ctx) = APP.get() {
+                    stop_killswitch_on_exit(ctx);
                     stop_adaptive_router_and_pac(ctx);
                 }
                 remove_tray_icon(hwnd);
@@ -1391,6 +1402,8 @@ fn main() {
                 manual_override_ssid: None,
                 paused_until: None,
                 paused_resume_mode: None,
+                pending_startup_target: None,
+                startup_retry_count: 0,
             }),
             tx: tx.clone(),
             icons: Mutex::new(icons),
@@ -1438,6 +1451,11 @@ fn main() {
         }
 
         if live == Mode::Normal && startup_target != Mode::Normal {
+            {
+                let mut st = lock_or_recover(&ctx.state);
+                st.pending_startup_target = Some(startup_target);
+                st.startup_retry_count = 0;
+            }
             let gen_id = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let _ = tx.send(WorkerCmd::Switch(startup_target, gen_id));
         } else {
@@ -1636,5 +1654,41 @@ mod tests {
         assert_eq!(resolve_startup_target(&cfg, true), Mode::Adaptive);
         assert!(!should_persist_last_mode(true));
         assert!(should_persist_last_mode(false));
+    }
+
+    #[test]
+    fn retries_startup_target_only_while_idle_unpaused_and_under_limit() {
+        assert_eq!(
+            should_retry_startup_target(Some(Mode::Warp), 0, Mode::Normal, false, false),
+            Some(Mode::Warp)
+        );
+        assert_eq!(
+            should_retry_startup_target(Some(Mode::Vpn), 1, Mode::Normal, false, false),
+            Some(Mode::Vpn)
+        );
+        assert_eq!(
+            should_retry_startup_target(Some(Mode::Warp), 2, Mode::Normal, false, false),
+            None
+        );
+        assert_eq!(
+            should_retry_startup_target(Some(Mode::Normal), 0, Mode::Normal, false, false),
+            None
+        );
+        assert_eq!(
+            should_retry_startup_target(None, 0, Mode::Normal, false, false),
+            None
+        );
+        assert_eq!(
+            should_retry_startup_target(Some(Mode::Warp), 0, Mode::Warp, false, false),
+            None
+        );
+        assert_eq!(
+            should_retry_startup_target(Some(Mode::Warp), 0, Mode::Normal, true, false),
+            None
+        );
+        assert_eq!(
+            should_retry_startup_target(Some(Mode::Warp), 0, Mode::Normal, false, true),
+            None
+        );
     }
 }
