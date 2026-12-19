@@ -119,8 +119,8 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
                 }
                 IconState::Warp => (246.0 * shade, 130.0 * shade, 31.0 * shade),
                 IconState::Vpn | IconState::VpnAwg => (16.0 * shade, 185.0 * shade, 129.0 * shade),
-                IconState::Adaptive => (6.0 * shade, 182.0 * shade, 212.0 * shade),
-                IconState::Switching => (245.0 * shade, 158.0 * shade, 11.0 * shade),
+                IconState::Adaptive => (139.0 * shade, 92.0 * shade, 246.0 * shade),
+                IconState::Switching => (59.0 * shade, 130.0 * shade, 246.0 * shade),
                 IconState::Error => (239.0 * shade, 68.0 * shade, 68.0 * shade),
             };
 
@@ -131,7 +131,7 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
 
             if matches!(
                 state,
-                IconState::VpnAwg | IconState::Adaptive | IconState::Switching | IconState::Error
+                IconState::VpnAwg | IconState::Switching | IconState::Error
             ) {
                 let mut cut_sum = 0.0_f32;
                 let mut ov_r = 0.0_f32;
@@ -145,27 +145,15 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
                         let sy = ((y as f32 + oy) / (size as f32)) * 64.0;
 
                         if state == IconState::VpnAwg {
-                            // Subtle cyan dot indicates AmneziaWG obfuscation active
+                            // Subtle violet dot indicates obfuscated AmneziaWG active
                             let d = ((sx - 52.0).powi(2) + (sy - 50.0).powi(2)).sqrt();
                             if d <= 9.6 {
                                 cut_sum += 1.0;
                             }
                             if d <= 7.0 {
-                                ov_r += 34.0;
-                                ov_g += 211.0;
-                                ov_b += 238.0;
-                                ov_a += 1.0;
-                            }
-                        } else if state == IconState::Adaptive {
-                            // Tri-plane dot (orange/violet highlight on cyan chameleon)
-                            let d = ((sx - 52.0).powi(2) + (sy - 50.0).powi(2)).sqrt();
-                            if d <= 9.6 {
-                                cut_sum += 1.0;
-                            }
-                            if d <= 7.0 {
-                                ov_r += 249.0;
-                                ov_g += 115.0;
-                                ov_b += 22.0;
+                                ov_r += 167.0;
+                                ov_g += 139.0;
+                                ov_b += 250.0;
                                 ov_a += 1.0;
                             }
                         } else if state == IconState::Switching {
@@ -174,9 +162,9 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
                                 cut_sum += 1.0;
                             }
                             if d <= 7.8 {
-                                ov_r += 251.0;
-                                ov_g += 191.0;
-                                ov_b += 36.0;
+                                ov_r += 255.0;
+                                ov_g += 255.0;
+                                ov_b += 255.0;
                                 ov_a += 1.0;
                             }
                         } else {

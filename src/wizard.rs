@@ -14,7 +14,7 @@ use crate::fluent::{
     pt, pt_in_rect, s, ButtonKind, DibCanvas, GlyphKind,
 };
 use crate::icons::IconState;
-use crate::pool::{load_vpn_pool, probe_pool, vpn_pool_path, TunnelEngine, VpnServer};
+use crate::pool::{load_vpn_pool, probe_pool, vpn_pool_path, VpnServer};
 use crate::rules::{
     adaptive_rules_path, canonical_pin_pattern, normalize_domain_pattern, normalize_vpn_target,
     resolve_route, AdaptiveConfig, AdaptivePlane, AdaptivePreset, DomainRule, BUILTIN_PACKS,
@@ -63,9 +63,9 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_WIZ_REFRESH: u32 = WM_APP + 52;
 const WM_STAGE_MORE_FILES: u32 = WM_APP + 53;
 
-const WIZ_W_DIP: i32 = 736;
-const WIZ_H_DIP: i32 = 528;
-const RAIL_W_DIP: i32 = 184;
+const WIZ_W_DIP: i32 = 760;
+const WIZ_H_DIP: i32 = 548;
+const RAIL_W_DIP: i32 = 188;
 const ID_TIMER_WIZ_REFRESH: usize = 101;
 const ID_TIMER_STEP_HINT: usize = 102;
 const SRV_PAGE_SIZE: usize = 3;
@@ -75,27 +75,34 @@ static PENDING_STAGE_FILES: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WizardStep {
-    Engines,
+    Overview,
     Adaptive,
     Configure,
     Rules,
-    Ready,
+    Engines,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdaptiveSubTab {
-    Rules,
-    Recent,
-    Tools,
+pub enum SmartRoutingView {
+    Simple,
+    Advanced,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitId {
+    StepOverview,
     Step1,
     StepAdaptive,
     Step2,
     Step3,
-    Step4,
+    ModeSwitch(Mode),
+    OverviewVerify,
+    OverviewPause15,
+    OverviewResume,
+    OverviewNextServer,
+    OverviewCopyIp,
+    SmartSimpleView,
+    SmartAdvancedView,
     ProvisionWarp,
     RescanWarp,
     RenewWarp,
@@ -110,16 +117,12 @@ enum HitId {
     OptimizeAwg,
     SyncServiceHost,
     ToggleAdaptiveEnabled,
-    PresetOff,
     PresetPrivacy,
     PresetSpeed,
     PresetCustom,
     CycleDefaultPlane,
     ToggleDpiShield,
     TogglePack(usize),
-    AdaptiveSubRules,
-    AdaptiveSubRecent,
-    AdaptiveSubTools,
     AddCustomRule,
     TestDomainRule,
     CustomPrevPage,
@@ -144,12 +147,15 @@ enum HitId {
     ToggleMtu1280,
     SrvPrevPage,
     SrvNextPage,
+    SrvConnect(usize),
     SrvTest(usize),
     SrvRemove(usize),
     ToggleAutostart,
     CycleStartupMode,
+    CycleTheme,
     ToggleWifiProtect,
     CycleWifiTarget,
+    TrustCurrentWifi,
     ToggleHotkey,
     ToggleFileAssoc,
     ToggleKillSwitch,
@@ -170,6 +176,8 @@ enum HitId {
 #[derive(Clone, Debug)]
 pub struct WizardState {
     pub step: WizardStep,
+    pub smart_view: SmartRoutingView,
+    pub theme_mode: ThemeMode,
     pub is_first_run: bool,
     pub dark: bool,
     pub warp_status: WarpBackendStatus,
@@ -189,7 +197,6 @@ pub struct WizardState {
     pub killswitch_installed: bool,
     pub file_assoc_enabled: bool,
     pub adaptive: AdaptiveConfig,
-    pub adaptive_subtab: AdaptiveSubTab,
     pub custom_page: usize,
     pub recent_page: usize,
     pub recent_cache: Vec<RecentRouteEvent>,
@@ -240,7 +247,13 @@ impl WizardState {
         };
 
         Self {
-            step: WizardStep::Engines,
+            step: if cfg.setup_completed {
+                WizardStep::Overview
+            } else {
+                WizardStep::Engines
+            },
+            smart_view: SmartRoutingView::Simple,
+            theme_mode: cfg.theme,
             is_first_run: !cfg.setup_completed,
             dark,
             warp_status,
@@ -260,7 +273,6 @@ impl WizardState {
             killswitch_installed,
             file_assoc_enabled: are_file_associations_registered(),
             adaptive: AdaptiveConfig::load(),
-            adaptive_subtab: AdaptiveSubTab::Rules,
             custom_page: 0,
             recent_page: 0,
             recent_cache: snapshot_recent_adaptive_routes(),
@@ -368,6 +380,7 @@ impl WizardState {
         } else if self.warp_unlocked {
             self.opt_enable_headless_warp = false;
         }
+        self.theme_mode = cfg.theme;
         self.dark = match cfg.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
@@ -465,6 +478,10 @@ fn data_setup_status(data: &WizardWindowData) -> Option<(Result<u32, String>, Hi
         Ok(Some(exit)) => Some((Ok(exit), *hit)),
         Err(error) => Some((Err(error), *hit)),
     }
+}
+
+pub fn refresh_if_open() {
+    refresh_theme_if_open();
 }
 
 pub fn refresh_theme_if_open() {
@@ -1137,25 +1154,28 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
         0,
     );
 
-    let nav_items = [
-        (WizardStep::Engines, "Engines", HitId::Step1),
-        (WizardStep::Adaptive, "Adaptive", HitId::StepAdaptive),
-        (WizardStep::Configure, "Servers & Import", HitId::Step2),
-        (WizardStep::Rules, "Network & Rules", HitId::Step3),
-        (WizardStep::Ready, "System", HitId::Step4),
+    let top_nav = [
+        (WizardStep::Overview, "Overview", HitId::StepOverview),
+        (WizardStep::Adaptive, "Smart Routing", HitId::StepAdaptive),
+        (WizardStep::Configure, "VPN Servers", HitId::Step2),
+    ];
+    let bottom_nav = [
+        (WizardStep::Rules, "Protection", HitId::Step3),
+        (WizardStep::Engines, "Advanced", HitId::Step1),
     ];
     let nav_x = s(10, dpi);
     let nav_w = rail_w - s(20, dpi);
     let nav_h = s(36, dpi);
-    let nav_y0 = s(72, dpi);
+    let nav_y0 = s(74, dpi);
     let nav_gap = s(4, dpi);
+    let bot_y0 = ch - s(134, dpi);
+    cv.fill_rect(pt(nav_x + s(6, dpi), bot_y0 - s(12, dpi), nav_w - s(12, dpi), 1), pal.divider);
 
-    for (idx, (step_kind, lbl, hit_id)) in nav_items.iter().enumerate() {
-        let ny = nav_y0 + (idx as i32) * (nav_h + nav_gap);
+    let mut draw_nav_item = |ny: i32, step_kind: WizardStep, lbl: &str, hit_id: HitId| {
         let nrc = pt(nav_x, ny, nav_w, nav_h);
-        let active = data.state.step == *step_kind;
-        let hov = data.hovered == Some(*hit_id);
-        let press = data.pressed == Some(*hit_id);
+        let active = data.state.step == step_kind;
+        let hov = data.hovered == Some(hit_id);
+        let press = data.pressed == Some(hit_id);
 
         if active {
             cv.round_box(nrc, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, card_sheen);
@@ -1179,7 +1199,17 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             if active { f_card } else { f_nav },
             0,
         );
-        data.hits.push((nrc, *hit_id));
+        data.hits.push((nrc, hit_id));
+    };
+
+    for (idx, (step_kind, lbl, hit_id)) in top_nav.iter().enumerate() {
+        let ny = nav_y0 + (idx as i32) * (nav_h + nav_gap);
+        draw_nav_item(ny, *step_kind, lbl, *hit_id);
+    }
+
+    for (idx, (step_kind, lbl, hit_id)) in bottom_nav.iter().enumerate() {
+        let ny = bot_y0 + (idx as i32) * (nav_h + nav_gap);
+        draw_nav_item(ny, *step_kind, lbl, *hit_id);
     }
 
     cv.text_line(
@@ -1199,17 +1229,287 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
     let r_card = s(6, dpi) as f32;
 
     match data.state.step {
-        WizardStep::Engines => {
+        WizardStep::Overview => {
+            let snap = crate::snapshot_for_flyout();
             cv.text_line(
                 pt(pane_x, top_y, pane_w, s(28, dpi)),
-                "Network engines",
+                "Overview",
                 pal.text,
                 f_page_title,
                 0,
             );
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
-                "Zero third-party bloat: WireGuardNT & Cloudflare WARP run directly from LARP.",
+                "Switch modes in one click or check your connection at a glance.",
+                pal.text_sec,
+                f_body,
+                0,
+            );
+
+            // 1. Live Status Hero Card (Mullvad + Proton inspired)
+            let hero_y = top_y + s(60, dpi);
+            let hero_h = s(84, dpi);
+            let hero_rc = pt(pane_x, hero_y, pane_w, hero_h);
+            cv.round_box(hero_rc, r_card, pal.card, pal.stroke_strong, 1.0, card_sheen);
+
+            let state_col = if snap.switching {
+                pal.status_connecting
+            } else if snap.ipv6_leak_warning || snap.pause_remaining.is_some() {
+                pal.status_warn
+            } else {
+                match snap.icon_state {
+                    IconState::Error => pal.status_err,
+                    IconState::Warp => pal.status_warp,
+                    IconState::Vpn | IconState::VpnAwg => pal.status_ok,
+                    IconState::Adaptive => pal.status_adaptive,
+                    IconState::Switching => pal.status_connecting,
+                    IconState::Normal => pal.text_muted,
+                }
+            };
+            draw_chameleon_mark(
+                &mut cv,
+                hero_rc.left + s(16, dpi),
+                hero_y + s(21, dpi),
+                s(38, dpi),
+                snap.icon_state,
+                !pal.dark,
+            );
+
+            let hero_tx = hero_rc.left + s(66, dpi);
+            let hero_tw = pane_w - s(218, dpi);
+            draw_status_dot(&mut cv, hero_tx + s(4, dpi), hero_y + s(28, dpi), s(8, dpi), state_col);
+            cv.text_line(
+                pt(hero_tx + s(16, dpi), hero_y + s(17, dpi), hero_tw - s(16, dpi), s(22, dpi)),
+                &snap.status_line,
+                pal.text,
+                f_brand,
+                0,
+            );
+            let mut sub_parts = Vec::new();
+            if let Some(ref ip) = snap.verified_ip {
+                sub_parts.push(ip.clone());
+            } else if snap.active_mode == Mode::Adaptive {
+                sub_parts.push(snap.adaptive_summary.clone());
+            }
+            if let Some(ref up) = snap.uptime {
+                sub_parts.push(format!("up {up}"));
+            }
+            if let Some(ref ssid) = snap.current_ssid {
+                sub_parts.push(ssid.clone());
+            }
+            let hero_sub = if snap.switching {
+                "Updating connection and checking route…".to_string()
+            } else if let Some(ref rem) = snap.pause_remaining {
+                format!("Protection paused · {rem} remaining")
+            } else if sub_parts.is_empty() {
+                "Ready".to_string()
+            } else {
+                sub_parts.join(" · ")
+            };
+            let sub_rc = pt(hero_tx, hero_y + s(44, dpi), hero_tw, s(20, dpi));
+            let copy_ok = !snap.switching && snap.verified_ip.is_some();
+            cv.text_line(
+                sub_rc,
+                &hero_sub,
+                if copy_ok && data.hovered == Some(HitId::OverviewCopyIp) {
+                    pal.accent
+                } else {
+                    pal.text_sec
+                },
+                f_small,
+                0,
+            );
+            if copy_ok {
+                data.hits.push((sub_rc, HitId::OverviewCopyIp));
+            }
+
+            // Hero right action buttons
+            let act_x = hero_rc.right - s(134, dpi);
+            let act_y = hero_y + s(16, dpi);
+            let act_rc = pt(act_x, act_y, s(118, dpi), s(26, dpi));
+            if let Some(_) = snap.pause_remaining {
+                draw_fluent_button(&mut cv, act_rc, "Resume now", ButtonKind::Accent, data.hovered == Some(HitId::OverviewResume), data.pressed == Some(HitId::OverviewResume), false, dpi, f_small, pal);
+                data.hits.push((act_rc, HitId::OverviewResume));
+            } else if snap.active_mode == Mode::Vpn && snap.installed_vpn_count > 1 && !snap.switching {
+                draw_fluent_button(&mut cv, act_rc, "Next server", ButtonKind::Standard, data.hovered == Some(HitId::OverviewNextServer), data.pressed == Some(HitId::OverviewNextServer), false, dpi, f_small, pal);
+                data.hits.push((act_rc, HitId::OverviewNextServer));
+            } else if matches!(snap.active_mode, Mode::Warp | Mode::Vpn) && !snap.switching {
+                draw_fluent_button(&mut cv, act_rc, "Pause 15m", ButtonKind::Standard, data.hovered == Some(HitId::OverviewPause15), data.pressed == Some(HitId::OverviewPause15), false, dpi, f_small, pal);
+                data.hits.push((act_rc, HitId::OverviewPause15));
+            } else {
+                draw_fluent_button(&mut cv, act_rc, "Check status", ButtonKind::Standard, data.hovered == Some(HitId::OverviewVerify), data.pressed == Some(HitId::OverviewVerify), snap.switching, dpi, f_small, pal);
+                if !snap.switching {
+                    data.hits.push((act_rc, HitId::OverviewVerify));
+                }
+            }
+            if snap.kill_switch_on {
+                cv.text_line(
+                    pt(act_x, hero_y + s(48, dpi), s(118, dpi), s(16, dpi)),
+                    "Kill Switch ON",
+                    pal.status_ok,
+                    f_small,
+                    2,
+                );
+            } else if !snap.switching {
+                let recheck_rc = pt(act_x, hero_y + s(46, dpi), s(118, dpi), s(22, dpi));
+                if !matches!(snap.active_mode, Mode::Normal | Mode::Adaptive) || snap.pause_remaining.is_some() {
+                    draw_fluent_button(&mut cv, recheck_rc, "Refresh status", ButtonKind::Subtle, data.hovered == Some(HitId::OverviewVerify), data.pressed == Some(HitId::OverviewVerify), false, dpi, f_small, pal);
+                    data.hits.push((recheck_rc, HitId::OverviewVerify));
+                }
+            }
+
+            // 2. 2x2 Mode Switcher Grid (full parity with taskbar flyout!)
+            let g_hdr_y = hero_rc.bottom + s(18, dpi);
+            cv.text_line(
+                pt(pane_x, g_hdr_y, pane_w, s(18, dpi)),
+                "Choose network mode",
+                pal.text_sec,
+                f_small,
+                0,
+            );
+            let grid_y = g_hdr_y + s(24, dpi);
+            let g_gap = s(10, dpi);
+            let g_w = (pane_w - g_gap) / 2;
+            let g_h = s(78, dpi);
+            let highlighted = if snap.switching { snap.desired_mode } else { snap.active_mode };
+            let vpn_desc = if snap.installed_vpn_count == 0 {
+                "Add a VPN profile to get started".to_string()
+            } else if snap.active_mode == Mode::Vpn {
+                snap.active_vpn_label
+                    .clone()
+                    .unwrap_or_else(|| "Full-device encrypted tunnel".to_string())
+            } else {
+                format!("Full VPN ({} servers ready)", snap.installed_vpn_count)
+            };
+            let warp_desc = match snap.warp_status {
+                WarpBackendStatus::Ready => "Fast everyday encrypted privacy",
+                WarpBackendStatus::Locked => "Click to enable 1-click switching",
+                WarpBackendStatus::NotInstalled => "Click to set up in Advanced",
+            };
+            let mode_cards = [
+                (Mode::Normal, "Normal Internet", "Direct connection · No VPN", GlyphKind::Normal, pal.text_sec),
+                (Mode::Warp, "Cloudflare WARP", warp_desc, GlyphKind::Warp, pal.status_warp),
+                (Mode::Vpn, "VPN", vpn_desc.as_str(), GlyphKind::Vpn, pal.status_ok),
+                (Mode::Adaptive, "Smart Routing", snap.adaptive_summary.as_str(), GlyphKind::Adaptive, pal.status_adaptive),
+            ];
+            for (idx, (m, title, desc, glyph, col)) in mode_cards.iter().enumerate() {
+                let cx = pane_x + ((idx % 2) as i32) * (g_w + g_gap);
+                let cy = grid_y + ((idx / 2) as i32) * (g_h + g_gap);
+                let crc = pt(cx, cy, g_w, g_h);
+                let is_sel = highlighted == *m;
+                let hid = HitId::ModeSwitch(*m);
+                let hov = data.hovered == Some(hid);
+                let press = data.pressed == Some(hid);
+                cv.round_box(
+                    crc,
+                    r_card,
+                    if is_sel {
+                        pal.card_active
+                    } else if press {
+                        pal.card_pressed
+                    } else if hov {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
+                    if is_sel || hov { pal.stroke_strong } else { pal.stroke },
+                    1.0,
+                    card_sheen,
+                );
+                if is_sel {
+                    let bar_col = if snap.switching { pal.status_connecting } else { *col };
+                    draw_nav_indicator(&mut cv, crc.left + s(4, dpi), cy + g_h / 2, s(3, dpi), s(34, dpi), bar_col);
+                }
+                draw_glyph(
+                    &mut cv,
+                    crc.left + s(24, dpi),
+                    cy + s(28, dpi),
+                    s(18, dpi),
+                    *glyph,
+                    if is_sel {
+                        if snap.switching { pal.status_connecting } else { *col }
+                    } else {
+                        pal.text_sec
+                    },
+                    dpi,
+                );
+                let badge = if snap.switching && snap.desired_mode == *m {
+                    Some(("Connecting…", pal.status_connecting))
+                } else if !snap.switching && snap.active_mode == *m {
+                    Some(("Active", *col))
+                } else {
+                    None
+                };
+                cv.text_line(
+                    pt(crc.left + s(44, dpi), cy + s(16, dpi), g_w - s(118, dpi), s(22, dpi)),
+                    title,
+                    pal.text,
+                    f_card,
+                    0,
+                );
+                if let Some((bt, bc)) = badge {
+                    cv.text_line(
+                        pt(crc.right - s(82, dpi), cy + s(18, dpi), s(70, dpi), s(18, dpi)),
+                        bt,
+                        bc,
+                        f_small,
+                        2,
+                    );
+                }
+                cv.text_line(
+                    pt(crc.left + s(44, dpi), cy + s(40, dpi), g_w - s(56, dpi), s(18, dpi)),
+                    desc,
+                    pal.text_sec,
+                    f_small,
+                    0,
+                );
+                data.hits.push((crc, hid));
+            }
+
+            // 3. Compact Taskbar Icon Key Strip
+            let leg_y = grid_y + 2 * g_h + g_gap + s(18, dpi);
+            let leg_rc = pt(pane_x, leg_y, pane_w, s(70, dpi));
+            cv.round_box(leg_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+            cv.text_line(
+                pt(leg_rc.left + s(14, dpi), leg_y + s(8, dpi), s(260, dpi), s(16, dpi)),
+                "Taskbar icon key",
+                pal.text_sec,
+                f_small,
+                0,
+            );
+            let legend = [
+                (IconState::Normal, "Direct"),
+                (IconState::Warp, "WARP"),
+                (IconState::Vpn, "VPN"),
+                (IconState::Adaptive, "Smart"),
+                (IconState::Switching, "Connecting"),
+                (IconState::Error, "Alert"),
+            ];
+            let slot_w = (pane_w - s(20, dpi)) / (legend.len() as i32);
+            for (idx, (st_kind, lbl)) in legend.iter().enumerate() {
+                let sx = leg_rc.left + s(10, dpi) + (idx as i32) * slot_w;
+                draw_chameleon_mark(
+                    &mut cv,
+                    sx + (slot_w - s(20, dpi)) / 2,
+                    leg_y + s(27, dpi),
+                    s(20, dpi),
+                    *st_kind,
+                    !pal.dark,
+                );
+                cv.text_line(pt(sx, leg_y + s(49, dpi), slot_w, s(14, dpi)), lbl, pal.text_muted, f_small, 1);
+            }
+        }
+        WizardStep::Engines => {
+            cv.text_line(
+                pt(pane_x, top_y, pane_w, s(28, dpi)),
+                "Advanced",
+                pal.text,
+                f_page_title,
+                0,
+            );
+            cv.text_line(
+                pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
+                "WARP engine tuning, optional protocols, diagnostics, and cleanup.",
                 pal.text_sec,
                 f_body,
                 0,
@@ -1270,11 +1570,11 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                         f_small,
                         0,
                     );
-                    let scan_rc = pt(crc.right - s(124, dpi), btn_y, s(110, dpi), s(26, dpi));
+                    let scan_rc = pt(crc.right - s(134, dpi), btn_y, s(120, dpi), s(26, dpi));
                     draw_fluent_button(
                         &mut cv,
                         scan_rc,
-                        "Scan Edges",
+                        "Find Fastest",
                         ButtonKind::Standard,
                         data.hovered == Some(HitId::RescanWarp),
                         data.pressed == Some(HitId::RescanWarp),
@@ -1284,9 +1584,9 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                         pal,
                     );
                     data.hits.push((scan_rc, HitId::RescanWarp));
-                    let renew_rc = pt(scan_rc.left - s(95, dpi), btn_y, s(86, dpi), s(26, dpi));
+                    let renew_rc = pt(scan_rc.left - s(106, dpi), btn_y, s(98, dpi), s(26, dpi));
                     draw_fluent_button(
-                        &mut cv, renew_rc, "Re-enroll", ButtonKind::Standard,
+                        &mut cv, renew_rc, "Reset Account", ButtonKind::Standard,
                         data.hovered == Some(HitId::RenewWarp), data.pressed == Some(HitId::RenewWarp),
                         data.native_setup.is_some(), dpi, f_small, pal,
                     );
@@ -1596,7 +1896,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 draw_fluent_button(
                     &mut cv,
                     brc,
-                    "Sync Host (1 UAC)",
+                    "Update Service",
                     ButtonKind::Standard,
                     data.hovered == Some(HitId::SyncServiceHost),
                     data.pressed == Some(HitId::SyncServiceHost),
@@ -1606,13 +1906,42 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     pal,
                 );
                 data.hits.push((brc, HitId::SyncServiceHost));
+            } else if data.state.pool.iter().any(|s| s.engine == crate::pool::TunnelEngine::WireGuard)
+                && data.state.wg_dll_bundled
+            {
+                let hy = top_y + s(378, dpi);
+                let hrc = pt(pane_x, hy, pane_w, s(36, dpi));
+                cv.round_box(hrc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                draw_status_dot(&mut cv, hrc.left + s(16, dpi), hy + s(18, dpi), s(6, dpi), pal.status_warn);
+                let bw = s(136, dpi);
+                let brc = pt(hrc.right - s(12, dpi) - bw, hy + s(5, dpi), bw, s(26, dpi));
+                cv.text_line(
+                    pt(hrc.left + s(28, dpi), hy + s(9, dpi), pane_w - bw - s(48, dpi), s(18, dpi)),
+                    "Legacy WireGuard profiles found — upgrade for Smart Routing & lower RAM.",
+                    pal.text_sec,
+                    f_small,
+                    0,
+                );
+                draw_fluent_button(
+                    &mut cv,
+                    brc,
+                    "Upgrade Profiles",
+                    ButtonKind::Standard,
+                    data.hovered == Some(HitId::UpgradeNativePool),
+                    data.pressed == Some(HitId::UpgradeNativePool),
+                    data.native_setup.is_some(),
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                data.hits.push((brc, HitId::UpgradeNativePool));
             } else if !data.state.legacy_idle_services.is_empty() {
                 let hy = top_y + s(378, dpi);
                 let hrc = pt(pane_x, hy, pane_w, s(36, dpi));
                 cv.round_box(hrc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
                 draw_status_dot(&mut cv, hrc.left + s(16, dpi), hy + s(18, dpi), s(6, dpi), pal.status_warn);
                 let joined = data.state.legacy_idle_services.join(", ");
-                let note = format!("Idle background service(s): {joined} — strip GUI or upgrade profiles to clear.");
+                let note = format!("Idle background service(s): {joined} — safe to clean up.");
                 cv.text_line(
                     pt(hrc.left + s(28, dpi), hy + s(9, dpi), pane_w - s(44, dpi), s(18, dpi)),
                     &note,
@@ -1622,26 +1951,69 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 );
             }
 
-            if data.state.is_first_run {
-                if let Some((ref msg, is_err)) = data.state.status_banner {
-                    cv.text_line(
-                        pt(pane_x, top_y + s(422, dpi), pane_w, s(20, dpi)),
-                        msg,
-                        if is_err { pal.status_warn } else { pal.status_ok },
-                        f_small,
-                        0,
-                    );
-                }
+            // Diagnostics & Reset utility row (merged from former System tab)
+            let util_y = top_y + s(424, dpi);
+            let u_w = (pane_w - s(16, dpi)) / 3;
+            for (idx, (lbl, hit)) in [
+                ("Copy Diagnostics", HitId::BtnCopyDiag),
+                ("Open Log File", HitId::BtnOpenLog),
+                ("Uninstall Services", HitId::BtnUninstallSvcs),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ux = pane_x + (idx as i32) * (u_w + s(8, dpi));
+                let urc = pt(ux, util_y, u_w, s(30, dpi));
+                draw_fluent_button(
+                    &mut cv,
+                    urc,
+                    lbl,
+                    ButtonKind::Standard,
+                    data.hovered == Some(*hit),
+                    data.pressed == Some(*hit),
+                    false,
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                data.hits.push((urc, *hit));
             }
         }
         WizardStep::Adaptive => {
             cv.text_line(
-                pt(pane_x, top_y, pane_w - s(60, dpi), s(28, dpi)),
-                "Adaptive Tri-Plane",
+                pt(pane_x, top_y, pane_w - s(212, dpi), s(28, dpi)),
+                "Smart Routing",
                 pal.text,
                 f_page_title,
                 0,
             );
+            // Segmented Simple | Advanced toggle (progressive disclosure!)
+            let seg_w = s(148, dpi);
+            let seg_x = pane_x + pane_w - seg_w - s(52, dpi);
+            let seg_y = top_y + s(3, dpi);
+            for (i, (view, lbl, hid)) in [
+                (SmartRoutingView::Simple, "Simple", HitId::SmartSimpleView),
+                (SmartRoutingView::Advanced, "Advanced", HitId::SmartAdvancedView),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = seg_x + (i as i32) * s(74, dpi);
+                let brc = pt(bx, seg_y, s(70, dpi), s(24, dpi));
+                draw_fluent_button(
+                    &mut cv,
+                    brc,
+                    lbl,
+                    if data.state.smart_view == view { ButtonKind::Accent } else { ButtonKind::Standard },
+                    data.hovered == Some(hid),
+                    data.pressed == Some(hid),
+                    false,
+                    dpi,
+                    f_small,
+                    pal,
+                );
+                data.hits.push((brc, hid));
+            }
             let msw = pt(pane_x + pane_w - s(44, dpi), top_y + s(4, dpi), s(42, dpi), s(22, dpi));
             draw_toggle_switch(
                 &mut cv,
@@ -1662,232 +2034,124 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
                 if !data.state.adaptive.enabled {
-                    "Adaptive is off. Pick a preset or turn it on."
+                    "Smart Routing is turned off. Pick a preset or toggle it on."
                 } else if vpn_missing {
-                    "VPN rules need a native profile. Set up the VPN lane below."
+                    "Some rules need a VPN server. Import or upgrade one in VPN Servers."
                 } else if warp_missing {
-                    "WARP rules need native WARP. Set up the WARP lane below."
+                    "Some rules need Cloudflare WARP. Set it up in Advanced."
                 } else {
-                    "Route websites in browsers that use the Windows proxy."
+                    "Send each website directly, through WARP, or through VPN automatically."
                 },
                 if data.state.adaptive.enabled && (vpn_missing || warp_missing) { pal.status_warn } else { pal.text_sec },
                 f_body,
                 0,
             );
 
-            let legacy_vpn = profiles.iter().any(|entry| entry.engine == TunnelEngine::WireGuard);
-            let (vpn_label, vpn_action) = if native_vpn {
-                ("VPN configured", HitId::Step2)
-            } else if legacy_vpn && data.state.wg_dll_bundled {
-                ("Upgrade for VPN lane", HitId::UpgradeNativePool)
-            } else {
-                ("Import VPN profile", HitId::Step2)
-            };
-            let lane_y = top_y + s(51, dpi);
-            let lane_gap = s(8, dpi);
-            let lane_w = (pane_w - 2 * lane_gap) / 3;
-            let warp_label = if data.state.native_warp_provisioned { "WARP configured" } else { "Set up WARP lane" };
-            let direct = pt(pane_x, lane_y, lane_w, s(24, dpi));
-            cv.round_box(direct, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-            cv.text_line(pt(direct.left + s(8, dpi), lane_y, lane_w - s(16, dpi), s(24, dpi)),
-                "Direct available", pal.text_sec, f_small, 0);
-            for (index, label, action) in [
-                (1, warp_label, HitId::Step1),
-                (2, vpn_label, vpn_action),
-            ] {
-                let rc = pt(pane_x + index * (lane_w + lane_gap), lane_y, lane_w, s(24, dpi));
-                draw_fluent_button(&mut cv, rc, label, ButtonKind::Standard,
-                    data.hovered == Some(action), data.pressed == Some(action), data.native_setup.is_some(), dpi, f_small, pal);
-                data.hits.push((rc, action));
-            }
+            match data.state.smart_view {
+                SmartRoutingView::Simple => {
+                    // 1. Friendly 3-card Presets
+                    let pre_y = top_y + s(60, dpi);
+                    let pre_gap = s(10, dpi);
+                    let pre_w = (pane_w - 2 * pre_gap) / 3;
+                    let pre_h = s(58, dpi);
+                    let cur_pre = data.state.adaptive.detected_preset();
+                    let presets = [
+                        (AdaptivePreset::PrivacyFirst, "Balanced Privacy", "WARP default · banks & OTT direct", HitId::PresetPrivacy),
+                        (AdaptivePreset::SpeedFirst, "Speed First", "Direct default · AI & dev on WARP", HitId::PresetSpeed),
+                        (AdaptivePreset::CustomOnly, "Custom", "Only your rules & selected packs", HitId::PresetCustom),
+                    ];
+                    for (idx, (pk, title, sub, phit)) in presets.iter().enumerate() {
+                        let prc = pt(pane_x + (idx as i32) * (pre_w + pre_gap), pre_y, pre_w, pre_h);
+                        let active = cur_pre == Some(*pk);
+                        let hov = data.hovered == Some(*phit);
+                        cv.round_box(
+                            prc,
+                            r_card,
+                            if active { pal.card_active } else if hov { pal.card_hover } else { pal.card },
+                            if active { pal.accent } else if hov { pal.stroke_strong } else { pal.stroke },
+                            1.0,
+                            card_sheen,
+                        );
+                        cv.text_line(pt(prc.left + s(12, dpi), pre_y + s(10, dpi), pre_w - s(24, dpi), s(18, dpi)), title, pal.text, f_card, 0);
+                        cv.text_line(pt(prc.left + s(12, dpi), pre_y + s(31, dpi), pre_w - s(24, dpi), s(16, dpi)), sub, pal.text_sec, f_small, 0);
+                        data.hits.push((prc, *phit));
+                    }
 
-            // Preset Segmented Bar (Off | Privacy-First | Speed-First | Custom Only)
-            let pre_y = top_y + s(82, dpi);
-            let pre_gap = s(8, dpi);
-            let pre_w = (pane_w - 3 * pre_gap) / 4;
-            let pre_h = s(28, dpi);
-            let cur_pre = data.state.adaptive.detected_preset();
-            let presets = [
-                (AdaptivePreset::Off, "Turn Off", HitId::PresetOff),
-                (AdaptivePreset::PrivacyFirst, "Privacy-First", HitId::PresetPrivacy),
-                (AdaptivePreset::SpeedFirst, "Speed-First", HitId::PresetSpeed),
-                (AdaptivePreset::CustomOnly, "Custom Only", HitId::PresetCustom),
-            ];
-            for (idx, (pk, plbl, phit)) in presets.iter().enumerate() {
-                let prc = pt(pane_x + (idx as i32) * (pre_w + pre_gap), pre_y, pre_w, pre_h);
-                let active = cur_pre == Some(*pk);
-                draw_fluent_button(
-                    &mut cv,
-                    prc,
-                    plbl,
-                    if active { ButtonKind::Accent } else { ButtonKind::Standard },
-                    data.hovered == Some(*phit),
-                    data.pressed == Some(*phit),
-                    false,
-                    dpi,
-                    f_small,
-                    pal,
-                );
-                data.hits.push((prc, *phit));
-            }
+                    // 2. Website Categories (2-col clean grid)
+                    let p_hdr_y = pre_y + pre_h + s(14, dpi);
+                    cv.text_line(
+                        pt(pane_x, p_hdr_y, pane_w, s(18, dpi)),
+                        "Website categories",
+                        pal.text_sec,
+                        f_small,
+                        0,
+                    );
+                    let pack_y0 = p_hdr_y + s(22, dpi);
+                    let p_gap = s(8, dpi);
+                    let p_col_w = (pane_w - p_gap) / 2;
+                    let p_row_h = s(30, dpi);
+                    for (idx, pack) in BUILTIN_PACKS.iter().enumerate() {
+                        let col = (idx % 2) as i32;
+                        let row = (idx / 2) as i32;
+                        let px = pane_x + col * (p_col_w + p_gap);
+                        let py = pack_y0 + row * (p_row_h + s(6, dpi));
+                        let trc = pt(px, py, p_col_w, p_row_h);
+                        let checked = data.state.adaptive.is_pack_enabled(pack.id);
+                        let hov = data.hovered == Some(HitId::TogglePack(idx));
+                        cv.round_box(
+                            trc,
+                            s(4, dpi) as f32,
+                            if checked { pal.card_active } else if hov { pal.card_hover } else { pal.card },
+                            if hov || checked { pal.stroke_strong } else { pal.stroke },
+                            1.0,
+                            0.0,
+                        );
+                        let chk_rc = pt(px + s(10, dpi), py + s(8, dpi), s(14, dpi), s(14, dpi));
+                        cv.round_box(
+                            chk_rc,
+                            s(3, dpi) as f32,
+                            if checked { pal.accent } else { pal.layer },
+                            if checked { pal.accent } else { pal.stroke_strong },
+                            1.0,
+                            0.0,
+                        );
+                        if checked {
+                            draw_glyph(&mut cv, chk_rc.left + s(7, dpi), chk_rc.top + s(7, dpi), s(10, dpi), GlyphKind::Check, pal.accent_fg, dpi);
+                        }
+                        let lane_col = match pack.plane {
+                            AdaptivePlane::Direct | AdaptivePlane::DpiDirect => pal.text_sec,
+                            AdaptivePlane::Warp => pal.status_warp,
+                            AdaptivePlane::Vpn => pal.status_ok,
+                        };
+                        cv.text_line(pt(px + s(32, dpi), py, p_col_w - s(98, dpi), p_row_h), pack.name, pal.text, f_small, 0);
+                        cv.text_line(pt(px + p_col_w - s(64, dpi), py, s(54, dpi), p_row_h), pack.plane.short_label(), lane_col, f_small, 2);
+                        data.hits.push((trc, HitId::TogglePack(idx)));
+                    }
 
-            // Default fallback lane & Direct DPI SNI Shield
-            let mid_y = pre_y + pre_h + s(8, dpi);
-            let mid_h = s(36, dpi);
-            let mid_rc = pt(pane_x, mid_y, pane_w, mid_h);
-            cv.round_box(mid_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-            cv.text_line(
-                pt(mid_rc.left + s(12, dpi), mid_y, s(120, dpi), mid_h),
-                "Unmatched sites:",
-                pal.text_sec,
-                f_small,
-                0,
-            );
-            let def_rc = pt(mid_rc.left + s(126, dpi), mid_y + s(6, dpi), s(106, dpi), s(24, dpi));
-            draw_fluent_button(
-                &mut cv,
-                def_rc,
-                data.state.adaptive.default_plane.short_label(),
-                ButtonKind::Standard,
-                data.hovered == Some(HitId::CycleDefaultPlane),
-                data.pressed == Some(HitId::CycleDefaultPlane),
-                false,
-                dpi,
-                f_small,
-                pal,
-            );
-            data.hits.push((def_rc, HitId::CycleDefaultPlane));
-
-            cv.text_line(
-                pt(def_rc.right + s(14, dpi), mid_y, s(170, dpi), mid_h),
-                "Direct DPI SNI Shield",
-                pal.text,
-                f_small,
-                0,
-            );
-            let dpi_sw = pt(mid_rc.right - s(52, dpi), mid_y + s(8, dpi), s(40, dpi), s(20, dpi));
-            draw_toggle_switch(
-                &mut cv,
-                dpi_sw,
-                data.state.adaptive.dpi_shield_on_direct,
-                false,
-                data.hovered == Some(HitId::ToggleDpiShield),
-                data.pressed == Some(HitId::ToggleDpiShield),
-                dpi,
-                pal,
-            );
-            data.hits.push((pt(def_rc.right + s(10, dpi), mid_y, s(230, dpi), mid_h), HitId::ToggleDpiShield));
-
-            // Curated Rule Packs (2-col grid, 7 packs -> 4 rows max)
-            let p_hdr_y = mid_rc.bottom + s(8, dpi);
-            cv.text_line(
-                pt(pane_x, p_hdr_y, pane_w, s(18, dpi)),
-                "Curated rule packs (click to select or unselect any pack)",
-                pal.text_sec,
-                f_small,
-                0,
-            );
-            let pack_y0 = p_hdr_y + s(20, dpi);
-            let p_gap = s(6, dpi);
-            let p_col_w = (pane_w - p_gap) / 2;
-            let p_row_h = s(24, dpi);
-            for (idx, pack) in BUILTIN_PACKS.iter().enumerate() {
-                let col = (idx % 2) as i32;
-                let row = (idx / 2) as i32;
-                let px = pane_x + col * (p_col_w + p_gap);
-                let py = pack_y0 + row * (p_row_h + s(5, dpi));
-                let trc = pt(px, py, p_col_w, p_row_h);
-                let checked = data.state.adaptive.is_pack_enabled(pack.id);
-                let hov = data.hovered == Some(HitId::TogglePack(idx));
-                cv.round_box(
-                    trc,
-                    s(4, dpi) as f32,
-                    if checked { pal.card_active } else if hov { pal.card_hover } else { pal.card },
-                    if hov || checked { pal.stroke_strong } else { pal.stroke },
-                    1.0,
-                    0.0,
-                );
-                let chk_rc = pt(px + s(8, dpi), py + s(7, dpi), s(14, dpi), s(14, dpi));
-                cv.round_box(
-                    chk_rc,
-                    s(3, dpi) as f32,
-                    if checked { pal.accent } else { pal.layer },
-                    if checked { pal.accent } else { pal.stroke_strong },
-                    1.0,
-                    0.0,
-                );
-                if checked {
-                    draw_glyph(&mut cv, chk_rc.left + s(7, dpi), chk_rc.top + s(7, dpi), s(10, dpi), GlyphKind::Check, pal.accent_fg, dpi);
-                }
-                let lane_col = match pack.plane {
-                    AdaptivePlane::Direct | AdaptivePlane::DpiDirect => pal.status_ok,
-                    AdaptivePlane::Warp => pal.status_warp,
-                    AdaptivePlane::Vpn => pal.accent,
-                };
-                cv.text_line(
-                    pt(px + s(28, dpi), py, p_col_w - s(92, dpi), p_row_h),
-                    pack.name,
-                    pal.text,
-                    f_small,
-                    0,
-                );
-                cv.text_line(
-                    pt(px + p_col_w - s(62, dpi), py, s(54, dpi), p_row_h),
-                    pack.plane.short_label(),
-                    lane_col,
-                    f_small,
-                    2,
-                );
-                data.hits.push((trc, HitId::TogglePack(idx)));
-            }
-
-            // Adaptive 2.0 Card (Rules | Recent | Tools)
-            let cust_y = pack_y0 + BUILTIN_PACKS.len().div_ceil(2) as i32 * (p_row_h + s(5, dpi)) + s(4, dpi);
-            let cust_h = s(100, dpi);
-            let cust_rc = pt(pane_x, cust_y, pane_w, cust_h);
-            cv.round_box(cust_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-
-            let rules_lbl = format!("Rules ({})", data.state.adaptive.custom_rules.len());
-            let recent_lbl = format!("Recent ({})", data.state.recent_cache.len());
-            let mut tx = cust_rc.left + s(10, dpi);
-            for (sub, lbl, hid, w_dip) in [
-                (AdaptiveSubTab::Rules, rules_lbl.as_str(), HitId::AdaptiveSubRules, 76),
-                (AdaptiveSubTab::Recent, recent_lbl.as_str(), HitId::AdaptiveSubRecent, 80),
-                (AdaptiveSubTab::Tools, "Tools", HitId::AdaptiveSubTools, 54),
-            ] {
-                let sw = s(w_dip, dpi);
-                let trc = pt(tx, cust_y + s(5, dpi), sw, s(24, dpi));
-                let active = data.state.adaptive_subtab == sub;
-                draw_fluent_button(
-                    &mut cv,
-                    trc,
-                    lbl,
-                    if active { ButtonKind::Accent } else { ButtonKind::Subtle },
-                    data.hovered == Some(hid),
-                    data.pressed == Some(hid),
-                    false,
-                    dpi,
-                    f_small,
-                    pal,
-                );
-                data.hits.push((trc, hid));
-                tx += sw + s(4, dpi);
-            }
-
-            match data.state.adaptive_subtab {
-                AdaptiveSubTab::Rules => {
-                    let add_rc = pt(cust_rc.right - s(76, dpi), cust_y + s(5, dpi), s(66, dpi), s(24, dpi));
-                    draw_fluent_button(&mut cv, add_rc, "+ Add", ButtonKind::Accent, data.hovered == Some(HitId::AddCustomRule), data.pressed == Some(HitId::AddCustomRule), false, dpi, f_small, pal);
+                    // 3. Custom Sites Card (clean, spacious)
+                    let cust_y = pack_y0 + BUILTIN_PACKS.len().div_ceil(2) as i32 * (p_row_h + s(6, dpi)) + s(10, dpi);
+                    let cust_h = s(108, dpi);
+                    let cust_rc = pt(pane_x, cust_y, pane_w, cust_h);
+                    cv.round_box(cust_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                    cv.text_line(
+                        pt(cust_rc.left + s(14, dpi), cust_y + s(8, dpi), s(200, dpi), s(22, dpi)),
+                        &format!("Custom sites ({})", data.state.adaptive.custom_rules.len()),
+                        pal.text,
+                        f_card,
+                        0,
+                    );
+                    let add_rc = pt(cust_rc.right - s(96, dpi), cust_y + s(7, dpi), s(84, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, add_rc, "+ Add Site", ButtonKind::Accent, data.hovered == Some(HitId::AddCustomRule), data.pressed == Some(HitId::AddCustomRule), false, dpi, f_small, pal);
                     data.hits.push((add_rc, HitId::AddCustomRule));
 
-                    let test_rc = pt(add_rc.left - s(54, dpi), cust_y + s(5, dpi), s(48, dpi), s(24, dpi));
-                    draw_fluent_button(&mut cv, test_rc, "Test", ButtonKind::Standard, data.hovered == Some(HitId::TestDomainRule), data.pressed == Some(HitId::TestDomainRule), false, dpi, f_small, pal);
-                    data.hits.push((test_rc, HitId::TestDomainRule));
+                    let rec_rc = pt(add_rc.left - s(106, dpi), cust_y + s(7, dpi), s(98, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, rec_rc, "Recent Sites →", ButtonKind::Standard, data.hovered == Some(HitId::SmartAdvancedView), data.pressed == Some(HitId::SmartAdvancedView), false, dpi, f_small, pal);
+                    data.hits.push((rec_rc, HitId::SmartAdvancedView));
 
                     let cp_pages = ((data.state.adaptive.custom_rules.len() + 1) / 2).max(1);
                     if cp_pages > 1 {
-                        let next_rc = pt(test_rc.left - s(30, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
-                        let prev_rc = pt(next_rc.left - s(28, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
+                        let next_rc = pt(rec_rc.left - s(30, dpi), cust_y + s(7, dpi), s(24, dpi), s(24, dpi));
+                        let prev_rc = pt(next_rc.left - s(28, dpi), cust_y + s(7, dpi), s(24, dpi), s(24, dpi));
                         draw_fluent_button(&mut cv, prev_rc, "<", ButtonKind::Standard, data.hovered == Some(HitId::CustomPrevPage), data.pressed == Some(HitId::CustomPrevPage), data.state.custom_page == 0, dpi, f_small, pal);
                         draw_fluent_button(&mut cv, next_rc, ">", ButtonKind::Standard, data.hovered == Some(HitId::CustomNextPage), data.pressed == Some(HitId::CustomNextPage), data.state.custom_page + 1 >= cp_pages, dpi, f_small, pal);
                         if data.state.custom_page > 0 { data.hits.push((prev_rc, HitId::CustomPrevPage)); }
@@ -1896,8 +2160,8 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
                     if data.state.adaptive.custom_rules.is_empty() {
                         cv.text_line(
-                            pt(cust_rc.left + s(12, dpi), cust_y + s(48, dpi), pane_w - s(24, dpi), s(20, dpi)),
-                            "No custom rules yet — add domains, *.wildcards, IPs, or CIDRs (optional VPN pin).",
+                            pt(cust_rc.left + s(14, dpi), cust_y + s(54, dpi), pane_w - s(28, dpi), s(20, dpi)),
+                            "No custom rules yet — click + Add Site to send any website your way.",
                             pal.text_muted,
                             f_small,
                             0,
@@ -1905,14 +2169,8 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     } else {
                         let start = data.state.custom_page * 2;
                         for (slot, (idx, rule)) in data.state.adaptive.custom_rules.iter().enumerate().skip(start).take(2).enumerate() {
-                            let ry = cust_y + s(34, dpi) + (slot as i32) * s(30, dpi);
-                            cv.text_line(
-                                pt(cust_rc.left + s(12, dpi), ry, pane_w - s(228, dpi), s(26, dpi)),
-                                &rule.pattern,
-                                pal.text,
-                                f_body,
-                                0,
-                            );
+                            let ry = cust_y + s(38, dpi) + (slot as i32) * s(32, dpi);
+                            cv.text_line(pt(cust_rc.left + s(14, dpi), ry, pane_w - s(228, dpi), s(26, dpi)), &rule.pattern, pal.text, f_body, 0);
                             let lbl = rule.plane_label();
                             let lrc = pt(cust_rc.right - s(204, dpi), ry + s(2, dpi), s(122, dpi), s(22, dpi));
                             draw_fluent_button(&mut cv, lrc, &lbl, ButtonKind::Standard, data.hovered == Some(HitId::CustomCyclePlane(idx)), data.pressed == Some(HitId::CustomCyclePlane(idx)), false, dpi, f_small, pal);
@@ -1923,15 +2181,43 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                         }
                     }
                 }
-                AdaptiveSubTab::Recent => {
-                    let ref_rc = pt(cust_rc.right - s(78, dpi), cust_y + s(5, dpi), s(68, dpi), s(24, dpi));
+                SmartRoutingView::Advanced => {
+                    // Card 1: Fallback & ISP Bypass
+                    let c1_y = top_y + s(60, dpi);
+                    let c1_rc = pt(pane_x, c1_y, pane_w, s(76, dpi));
+                    cv.round_box(c1_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                    cv.text_line(pt(c1_rc.left + s(14, dpi), c1_y + s(6, dpi), s(190, dpi), s(28, dpi)), "Unmatched websites use:", pal.text, f_body, 0);
+                    let def_rc = pt(c1_rc.right - s(132, dpi), c1_y + s(8, dpi), s(118, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, def_rc, data.state.adaptive.default_plane.short_label(), ButtonKind::Standard, data.hovered == Some(HitId::CycleDefaultPlane), data.pressed == Some(HitId::CycleDefaultPlane), false, dpi, f_small, pal);
+                    data.hits.push((def_rc, HitId::CycleDefaultPlane));
+                    cv.fill_rect(pt(c1_rc.left + 1, c1_y + s(38, dpi), pane_w - 2, 1), pal.divider);
+                    cv.text_line(pt(c1_rc.left + s(14, dpi), c1_y + s(42, dpi), pane_w - s(80, dpi), s(28, dpi)), "ISP Bypass on Direct sites (splits TLS handshake to evade throttling)", pal.text, f_small, 0);
+                    let dpi_sw = pt(c1_rc.right - s(54, dpi), c1_y + s(47, dpi), s(40, dpi), s(20, dpi));
+                    draw_toggle_switch(&mut cv, dpi_sw, data.state.adaptive.dpi_shield_on_direct, false, data.hovered == Some(HitId::ToggleDpiShield), data.pressed == Some(HitId::ToggleDpiShield), dpi, pal);
+                    data.hits.push((pt(c1_rc.left, c1_y + s(38, dpi), pane_w, s(38, dpi)), HitId::ToggleDpiShield));
+
+                    // Card 2: Recent Sites & Rule Tester
+                    let c2_y = c1_rc.bottom + s(12, dpi);
+                    let c2_rc = pt(pane_x, c2_y, pane_w, s(114, dpi));
+                    cv.round_box(c2_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+                    cv.text_line(
+                        pt(c2_rc.left + s(14, dpi), c2_y + s(8, dpi), s(220, dpi), s(22, dpi)),
+                        &format!("Recent live sites ({} in RAM)", data.state.recent_cache.len()),
+                        pal.text,
+                        f_card,
+                        0,
+                    );
+                    let ref_rc = pt(c2_rc.right - s(80, dpi), c2_y + s(7, dpi), s(68, dpi), s(24, dpi));
                     draw_fluent_button(&mut cv, ref_rc, "Refresh", ButtonKind::Standard, data.hovered == Some(HitId::RecentRefresh), data.pressed == Some(HitId::RecentRefresh), false, dpi, f_small, pal);
                     data.hits.push((ref_rc, HitId::RecentRefresh));
+                    let test_rc = pt(ref_rc.left - s(84, dpi), c2_y + s(7, dpi), s(76, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, test_rc, "Test Site", ButtonKind::Standard, data.hovered == Some(HitId::TestDomainRule), data.pressed == Some(HitId::TestDomainRule), false, dpi, f_small, pal);
+                    data.hits.push((test_rc, HitId::TestDomainRule));
 
                     let rp_pages = ((data.state.recent_cache.len() + 1) / 2).max(1);
                     if rp_pages > 1 {
-                        let next_rc = pt(ref_rc.left - s(30, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
-                        let prev_rc = pt(next_rc.left - s(28, dpi), cust_y + s(5, dpi), s(24, dpi), s(24, dpi));
+                        let next_rc = pt(test_rc.left - s(30, dpi), c2_y + s(7, dpi), s(24, dpi), s(24, dpi));
+                        let prev_rc = pt(next_rc.left - s(28, dpi), c2_y + s(7, dpi), s(24, dpi), s(24, dpi));
                         draw_fluent_button(&mut cv, prev_rc, "<", ButtonKind::Standard, data.hovered == Some(HitId::RecentPrevPage), data.pressed == Some(HitId::RecentPrevPage), data.state.recent_page == 0, dpi, f_small, pal);
                         draw_fluent_button(&mut cv, next_rc, ">", ButtonKind::Standard, data.hovered == Some(HitId::RecentNextPage), data.pressed == Some(HitId::RecentNextPage), data.state.recent_page + 1 >= rp_pages, dpi, f_small, pal);
                         if data.state.recent_page > 0 { data.hits.push((prev_rc, HitId::RecentPrevPage)); }
@@ -1940,8 +2226,8 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
                     if data.state.recent_cache.is_empty() {
                         cv.text_line(
-                            pt(cust_rc.left + s(12, dpi), cust_y + s(48, dpi), pane_w - s(24, dpi), s(20, dpi)),
-                            "No live Adaptive hosts seen yet (RAM ring buffer, never written to disk).",
+                            pt(c2_rc.left + s(14, dpi), c2_y + s(56, dpi), pane_w - s(28, dpi), s(20, dpi)),
+                            "No live Smart Routing traffic yet (kept in memory only, never saved to disk).",
                             pal.text_muted,
                             f_small,
                             0,
@@ -1949,25 +2235,10 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     } else {
                         let start = data.state.recent_page * 2;
                         for (slot, (idx, ev)) in data.state.recent_cache.iter().enumerate().skip(start).take(2).enumerate() {
-                            let ry = cust_y + s(34, dpi) + (slot as i32) * s(30, dpi);
-                            let pin_suffix = ev
-                                .target_vpn
-                                .as_deref()
-                                .map(|t| format!(" ({t})"))
-                                .unwrap_or_default();
-                            let summary = format!(
-                                "{}  ·  {} {}{pin_suffix}",
-                                ev.host,
-                                ev.proto,
-                                ev.plane.short_label()
-                            );
-                            cv.text_line(
-                                pt(cust_rc.left + s(12, dpi), ry, pane_w - s(202, dpi), s(26, dpi)),
-                                &summary,
-                                pal.text,
-                                f_small,
-                                0,
-                            );
+                            let ry = c2_y + s(40, dpi) + (slot as i32) * s(32, dpi);
+                            let pin_suffix = ev.target_vpn.as_deref().map(|t| format!(" ({t})")).unwrap_or_default();
+                            let summary = format!("{}  ·  {} {}{pin_suffix}", ev.host, ev.proto, ev.plane.short_label());
+                            cv.text_line(pt(c2_rc.left + s(14, dpi), ry, pane_w - s(204, dpi), s(26, dpi)), &summary, pal.text, f_small, 0);
                             for (p_idx, (plane, plbl, pw)) in [
                                 (AdaptivePlane::Direct, "Direct", 52),
                                 (AdaptivePlane::Warp, "WARP", 50),
@@ -1976,96 +2247,76 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                             .into_iter()
                             .enumerate()
                             {
-                                let px = cust_rc.right - s(174, dpi) + (p_idx as i32) * s(56, dpi);
+                                let px = c2_rc.right - s(174, dpi) + (p_idx as i32) * s(56, dpi);
                                 let prc = pt(px, ry + s(2, dpi), s(pw, dpi), s(22, dpi));
                                 let active_lane = ev.plane == plane;
                                 let hid = HitId::RecentPin(idx, plane);
-                                draw_fluent_button(
-                                    &mut cv,
-                                    prc,
-                                    plbl,
-                                    if active_lane { ButtonKind::Accent } else { ButtonKind::Standard },
-                                    data.hovered == Some(hid),
-                                    data.pressed == Some(hid),
-                                    false,
-                                    dpi,
-                                    f_small,
-                                    pal,
-                                );
+                                draw_fluent_button(&mut cv, prc, plbl, if active_lane { ButtonKind::Accent } else { ButtonKind::Standard }, data.hovered == Some(hid), data.pressed == Some(hid), false, dpi, f_small, pal);
                                 data.hits.push((prc, hid));
                             }
                         }
                     }
-                }
-                AdaptiveSubTab::Tools => {
-                    let copy_rc = pt(cust_rc.right - s(124, dpi), cust_y + s(5, dpi), s(114, dpi), s(24, dpi));
-                    draw_fluent_button(&mut cv, copy_rc, "Copy ALL_PROXY", ButtonKind::Accent, data.hovered == Some(HitId::CopyProxyEnv), data.pressed == Some(HitId::CopyProxyEnv), false, dpi, f_small, pal);
-                    data.hits.push((copy_rc, HitId::CopyProxyEnv));
 
+                    // Card 3: Power Tools (Local Proxy, Rulelists, App Leak Lock)
+                    let c3_y = c2_rc.bottom + s(12, dpi);
+                    let c3_rc = pt(pane_x, c3_y, pane_w, s(120, dpi));
+                    cv.round_box(c3_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
+
+                    let r0 = c3_y + s(8, dpi);
+                    let proxy_desc = match active_adaptive_proxy_port() {
+                        Some(p) => format!("Local HTTP + SOCKS5 proxy live on 127.0.0.1:{p}"),
+                        None if data.state.adaptive.local_proxy_port >= 1024 => format!("Local HTTP + SOCKS5 proxy set to 127.0.0.1:{}", data.state.adaptive.local_proxy_port),
+                        None => "Local HTTP + SOCKS5 proxy (auto port when active)".to_string(),
+                    };
+                    cv.text_line(pt(c3_rc.left + s(14, dpi), r0, pane_w - s(248, dpi), s(26, dpi)), &proxy_desc, pal.text, f_small, 0);
+                    let copy_rc = pt(c3_rc.right - s(124, dpi), r0 + s(1, dpi), s(112, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, copy_rc, "Copy Proxy URL", ButtonKind::Accent, data.hovered == Some(HitId::CopyProxyEnv), data.pressed == Some(HitId::CopyProxyEnv), false, dpi, f_small, pal);
+                    data.hits.push((copy_rc, HitId::CopyProxyEnv));
                     let port_lbl = if data.state.adaptive.local_proxy_port >= 1024 {
                         format!("Port: :{}", data.state.adaptive.local_proxy_port)
                     } else {
                         "Port: Auto".to_string()
                     };
-                    let port_rc = pt(copy_rc.left - s(100, dpi), cust_y + s(5, dpi), s(94, dpi), s(24, dpi));
+                    let port_rc = pt(copy_rc.left - s(96, dpi), r0 + s(1, dpi), s(90, dpi), s(24, dpi));
                     draw_fluent_button(&mut cv, port_rc, &port_lbl, ButtonKind::Standard, data.hovered == Some(HitId::ToggleFixedProxyPort), data.pressed == Some(HitId::ToggleFixedProxyPort), false, dpi, f_small, pal);
                     data.hits.push((port_rc, HitId::ToggleFixedProxyPort));
 
-                    let ry0 = cust_y + s(34, dpi);
-                    let proxy_desc = match active_adaptive_proxy_port() {
-                        Some(p) => format!("HTTP + SOCKS5h live on 127.0.0.1:{p}"),
-                        None if data.state.adaptive.local_proxy_port >= 1024 => {
-                            format!("HTTP + SOCKS5h configured on 127.0.0.1:{}", data.state.adaptive.local_proxy_port)
-                        }
-                        None => "HTTP + SOCKS5h proxy ready (auto port when active)".to_string(),
-                    };
-                    cv.text_line(pt(cust_rc.left + s(12, dpi), ry0, pane_w - s(200, dpi), s(26, dpi)), &proxy_desc, pal.text_sec, f_small, 0);
-                    let imp_rc = pt(cust_rc.right - s(178, dpi), ry0 + s(2, dpi), s(80, dpi), s(22, dpi));
-                    draw_fluent_button(&mut cv, imp_rc, "Import .txt", ButtonKind::Standard, data.hovered == Some(HitId::ImportRulelist), data.pressed == Some(HitId::ImportRulelist), false, dpi, f_small, pal);
-                    data.hits.push((imp_rc, HitId::ImportRulelist));
-                    let exp_rc = pt(cust_rc.right - s(92, dpi), ry0 + s(2, dpi), s(80, dpi), s(22, dpi));
+                    cv.fill_rect(pt(c3_rc.left + 1, c3_y + s(40, dpi), pane_w - 2, 1), pal.divider);
+                    let r1 = c3_y + s(47, dpi);
+                    cv.text_line(pt(c3_rc.left + s(14, dpi), r1, pane_w - s(204, dpi), s(26, dpi)), "Share or back up custom site rules as plain text (.txt)", pal.text_sec, f_small, 0);
+                    let exp_rc = pt(c3_rc.right - s(92, dpi), r1 + s(1, dpi), s(80, dpi), s(24, dpi));
                     draw_fluent_button(&mut cv, exp_rc, "Export .txt", ButtonKind::Standard, data.hovered == Some(HitId::ExportRulelist), data.pressed == Some(HitId::ExportRulelist), false, dpi, f_small, pal);
                     data.hits.push((exp_rc, HitId::ExportRulelist));
+                    let imp_rc = pt(exp_rc.left - s(88, dpi), r1 + s(1, dpi), s(80, dpi), s(24, dpi));
+                    draw_fluent_button(&mut cv, imp_rc, "Import .txt", ButtonKind::Standard, data.hovered == Some(HitId::ImportRulelist), data.pressed == Some(HitId::ImportRulelist), false, dpi, f_small, pal);
+                    data.hits.push((imp_rc, HitId::ImportRulelist));
 
-                    let ry1 = cust_y + s(64, dpi);
+                    cv.fill_rect(pt(c3_rc.left + 1, c3_y + s(80, dpi), pane_w - 2, 1), pal.divider);
+                    let r2 = c3_y + s(87, dpi);
                     let lock_n = data.state.adaptive.locked_apps.len();
                     let lock_desc = if lock_n == 0 {
-                        "Per-app WFP leak lock: none (0 apps restricted)".to_string()
+                        "App leak lock: block chosen apps from bypassing VPN (0 apps)".to_string()
                     } else {
                         let first = std::path::Path::new(&data.state.adaptive.locked_apps[0])
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&data.state.adaptive.locked_apps[0]);
-                        format!("Per-app WFP lock: {lock_n} app(s) (e.g. {first})")
+                            .file_name().and_then(|s| s.to_str()).unwrap_or(&data.state.adaptive.locked_apps[0]);
+                        format!("App leak lock: {lock_n} app(s) restricted (e.g. {first})")
                     };
-                    cv.text_line(pt(cust_rc.left + s(12, dpi), ry1, pane_w - s(172, dpi), s(26, dpi)), &lock_desc, pal.text_sec, f_small, 0);
-                    let lock_rc = pt(cust_rc.right - s(if lock_n > 0 { 150 } else { 92 }, dpi), ry1 + s(2, dpi), s(80, dpi), s(22, dpi));
+                    cv.text_line(pt(c3_rc.left + s(14, dpi), r2, pane_w - s(174, dpi), s(26, dpi)), &lock_desc, pal.text_sec, f_small, 0);
+                    let lock_rc = pt(c3_rc.right - s(if lock_n > 0 { 150 } else { 92 }, dpi), r2 + s(1, dpi), s(80, dpi), s(24, dpi));
                     draw_fluent_button(&mut cv, lock_rc, "Lock .exe", ButtonKind::Standard, data.hovered == Some(HitId::AddLockedApp), data.pressed == Some(HitId::AddLockedApp), false, dpi, f_small, pal);
                     data.hits.push((lock_rc, HitId::AddLockedApp));
                     if lock_n > 0 {
-                        let clr_rc = pt(cust_rc.right - s(64, dpi), ry1 + s(2, dpi), s(52, dpi), s(22, dpi));
+                        let clr_rc = pt(c3_rc.right - s(64, dpi), r2 + s(1, dpi), s(52, dpi), s(24, dpi));
                         draw_fluent_button(&mut cv, clr_rc, "Clear", ButtonKind::Subtle, data.hovered == Some(HitId::ClearLockedApps), data.pressed == Some(HitId::ClearLockedApps), false, dpi, f_small, pal);
                         data.hits.push((clr_rc, HitId::ClearLockedApps));
                     }
-                }
-            }
-
-            if data.state.is_first_run {
-                if let Some((ref msg, is_err)) = data.state.status_banner {
-                    cv.text_line(
-                        pt(pane_x, cust_rc.bottom + s(6, dpi), pane_w, s(18, dpi)),
-                        msg,
-                        if is_err { pal.status_warn } else { pal.status_ok },
-                        f_small,
-                        0,
-                    );
                 }
             }
         }
         WizardStep::Configure => {
             cv.text_line(
                 pt(pane_x, top_y, pane_w, s(28, dpi)),
-                "Servers & import",
+                "VPN Servers",
                 pal.text,
                 f_page_title,
                 0,
@@ -2174,7 +2425,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             );
             cv.text_line(
                 pt(drop_tx, drop_rc.top + s(29, dpi), drop_tw, s(16, dpi)),
-                "Scripts & hooks stripped automatically · Locked in C:\\ProgramData\\LARP",
+                "Checked for safety automatically · Stored securely on this PC",
                 pal.text_muted,
                 f_small,
                 0,
@@ -2214,7 +2465,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             };
             cv.text_line(
                 pt(card_imp.left + s(14, dpi), opt_y, mtu_limit, s(20, dpi)),
-                "WireGuard MTU = 1280 when omitted",
+                "Optimize packet size (MTU 1280) for Wi-Fi & hotspots",
                 pal.text_sec,
                 f_small,
                 0,
@@ -2232,7 +2483,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
             cv.text_line(
                 pt(srv_rc.left + s(14, dpi), srv_y + s(9, dpi), s(260, dpi), s(18, dpi)),
-                &format!("Installed pool ({} servers)", data.state.pool.len()),
+                &format!("Saved VPN servers ({})", data.state.pool.len()),
                 pal.text,
                 f_card,
                 0,
@@ -2318,14 +2569,14 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                     };
                     let title = format!("{} [{}]{}", srv.label, srv.engine.short_tag(), rtt_txt);
                     cv.text_line(
-                        pt(srv_rc.left + s(32, dpi), ry + s(5, dpi), pane_w - s(172, dpi), s(18, dpi)),
+                        pt(srv_rc.left + s(32, dpi), ry + s(5, dpi), pane_w - s(248, dpi), s(18, dpi)),
                         &title,
                         pal.text,
                         f_body,
                         0,
                     );
                     cv.text_line(
-                        pt(srv_rc.left + s(32, dpi), ry + s(23, dpi), pane_w - s(172, dpi), s(16, dpi)),
+                        pt(srv_rc.left + s(32, dpi), ry + s(23, dpi), pane_w - s(248, dpi), s(16, dpi)),
                         &format!(
                             "{} · {}:{}",
                             srv.country,
@@ -2337,12 +2588,25 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                         0,
                     );
 
+                    let conn_rc = pt(srv_rc.right - s(208, dpi), ry + s(9, dpi), s(70, dpi), s(26, dpi));
                     let test_rc = pt(srv_rc.right - s(132, dpi), ry + s(9, dpi), s(52, dpi), s(26, dpi));
                     let rem_rc = pt(srv_rc.right - s(74, dpi), ry + s(9, dpi), s(60, dpi), s(26, dpi));
                     draw_fluent_button(
                         &mut cv,
+                        conn_rc,
+                        "Connect",
+                        ButtonKind::Accent,
+                        data.hovered == Some(HitId::SrvConnect(idx)),
+                        data.pressed == Some(HitId::SrvConnect(idx)),
+                        !svc_ok,
+                        dpi,
+                        f_small,
+                        pal,
+                    );
+                    draw_fluent_button(
+                        &mut cv,
                         test_rc,
-                        "Test",
+                        "Ping",
                         ButtonKind::Standard,
                         data.hovered == Some(HitId::SrvTest(idx)),
                         data.pressed == Some(HitId::SrvTest(idx)),
@@ -2363,6 +2627,9 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                         f_small,
                         pal,
                     );
+                    if svc_ok {
+                        data.hits.push((conn_rc, HitId::SrvConnect(idx)));
+                    }
                     data.hits.push((test_rc, HitId::SrvTest(idx)));
                     data.hits.push((rem_rc, HitId::SrvRemove(idx)));
                 }
@@ -2383,44 +2650,43 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
         WizardStep::Rules => {
             cv.text_line(
                 pt(pane_x, top_y, pane_w, s(28, dpi)),
-                "Network & rules",
+                "Protection",
                 pal.text,
                 f_page_title,
                 0,
             );
             cv.text_line(
                 pt(pane_x, top_y + s(32, dpi), pane_w, s(18, dpi)),
-                "Startup behavior, Explorer file associations, Wi-Fi rules, and crash-safe kill switch.",
+                "Startup, appearance, Wi-Fi auto-protection, and leak prevention.",
                 pal.text_sec,
                 f_body,
                 0,
             );
 
             let cy0 = top_y + s(58, dpi);
-            let row_h = s(38, dpi);
-            let card_r = pt(pane_x, cy0, pane_w, row_h * 6);
+            let row_h = s(36, dpi);
+            let card_r = pt(pane_x, cy0, pane_w, row_h * 7);
             cv.round_box(card_r, r_card, pal.card, pal.stroke, 1.0, card_sheen);
 
             let startup_lbl = match data.state.opt_startup_mode {
                 StartupMode::Normal => "Normal Internet",
                 StartupMode::Warp => "Cloudflare WARP",
-                StartupMode::Vpn => "VPN Pool",
-                StartupMode::Adaptive => "Adaptive Tri-Plane",
+                StartupMode::Vpn => "VPN",
+                StartupMode::Adaptive => "Smart Routing",
                 StartupMode::Last => "Last Used",
             };
+            let theme_lbl = match data.state.theme_mode {
+                ThemeMode::System => "Follow Windows",
+                ThemeMode::Dark => "Dark",
+                ThemeMode::Light => "Light",
+            };
             let target_lbl = if data.state.opt_wifi_target == Mode::Vpn {
-                "VPN Pool"
+                "VPN"
             } else {
                 "Cloudflare WARP"
             };
 
-            // Row 0: Autostart
-            // Row 1: Startup Mode
-            // Row 2: Global Hotkey
-            // Row 3: Explorer Associations
-            // Row 4: Strict Kill Switch (WFP)
-            // Row 5: Wi-Fi Auto-Protect + Target
-            for i in 1..6 {
+            for i in 1..7 {
                 cv.fill_rect(
                     pt(card_r.left + 1, cy0 + (i as i32) * row_h, pane_w - 2, 1),
                     pal.divider,
@@ -2428,20 +2694,20 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             }
 
             let toggles = [
-                (0, "Start LARP automatically with Windows", data.state.opt_autostart, HitId::ToggleAutostart),
-                (2, "Global hotkey (Ctrl+Alt+Shift+V)", data.state.opt_hotkey, HitId::ToggleHotkey),
+                (0, "Start LARP with Windows", data.state.opt_autostart, HitId::ToggleAutostart),
+                (3, "Keyboard shortcut (Ctrl+Alt+Shift+V)", data.state.opt_hotkey, HitId::ToggleHotkey),
                 (
-                    3,
-                    "Open .ovpn / .wg / .conf VPN files with LARP",
+                    4,
+                    "Double-click .ovpn / .wg / .conf files to import",
                     data.state.file_assoc_enabled,
                     HitId::ToggleFileAssoc,
                 ),
                 (
-                    4,
+                    5,
                     if data.state.killswitch_installed {
-                        "Strict WFP Kill Switch (dynamic crash-safe)"
+                        "Internet Kill Switch (blocks leaks if VPN drops)"
                     } else {
-                        "Strict WFP Kill Switch (1 UAC to provision)"
+                        "Internet Kill Switch (admin approval once)"
                     },
                     data.state.opt_kill_switch,
                     HitId::ToggleKillSwitch,
@@ -2459,7 +2725,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 );
                 draw_toggle_switch(
                     &mut cv,
-                    pt(card_r.right - s(54, dpi), ry + s(9, dpi), s(40, dpi), s(20, dpi)),
+                    pt(card_r.right - s(54, dpi), ry + s(8, dpi), s(40, dpi), s(20, dpi)),
                     on,
                     false,
                     data.hovered == Some(hid),
@@ -2472,63 +2738,27 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
             // Row 1: Startup mode cycle button
             let r1y = cy0 + row_h;
-            cv.text_line(
-                pt(card_r.left + s(14, dpi), r1y, pane_w - s(156, dpi), row_h),
-                "Startup network mode",
-                pal.text,
-                f_body,
-                0,
-            );
-            let sm_rc = pt(card_r.right - s(142, dpi), r1y + s(6, dpi), s(128, dpi), s(26, dpi));
-            draw_fluent_button(
-                &mut cv,
-                sm_rc,
-                startup_lbl,
-                ButtonKind::Standard,
-                data.hovered == Some(HitId::CycleStartupMode),
-                data.pressed == Some(HitId::CycleStartupMode),
-                false,
-                dpi,
-                f_small,
-                pal,
-            );
+            cv.text_line(pt(card_r.left + s(14, dpi), r1y, pane_w - s(156, dpi), row_h), "Startup mode", pal.text, f_body, 0);
+            let sm_rc = pt(card_r.right - s(142, dpi), r1y + s(5, dpi), s(128, dpi), s(26, dpi));
+            draw_fluent_button(&mut cv, sm_rc, startup_lbl, ButtonKind::Standard, data.hovered == Some(HitId::CycleStartupMode), data.pressed == Some(HitId::CycleStartupMode), false, dpi, f_small, pal);
             data.hits.push((sm_rc, HitId::CycleStartupMode));
 
-            // Row 5: Wi-Fi Auto-Protect + Target
-            let r5y = cy0 + 5 * row_h;
-            cv.text_line(
-                pt(card_r.left + s(14, dpi), r5y, pane_w - s(200, dpi), row_h),
-                "Auto-protect untrusted Wi-Fi",
-                pal.text,
-                f_body,
-                0,
-            );
-            let wt_rc = pt(card_r.right - s(184, dpi), r5y + s(6, dpi), s(118, dpi), s(26, dpi));
-            draw_fluent_button(
-                &mut cv,
-                wt_rc,
-                target_lbl,
-                ButtonKind::Standard,
-                data.hovered == Some(HitId::CycleWifiTarget),
-                data.pressed == Some(HitId::CycleWifiTarget),
-                false,
-                dpi,
-                f_small,
-                pal,
-            );
+            // Row 2: Live Appearance switcher
+            let r2y = cy0 + 2 * row_h;
+            cv.text_line(pt(card_r.left + s(14, dpi), r2y, pane_w - s(156, dpi), row_h), "Appearance", pal.text, f_body, 0);
+            let th_rc = pt(card_r.right - s(142, dpi), r2y + s(5, dpi), s(128, dpi), s(26, dpi));
+            draw_fluent_button(&mut cv, th_rc, theme_lbl, ButtonKind::Standard, data.hovered == Some(HitId::CycleTheme), data.pressed == Some(HitId::CycleTheme), false, dpi, f_small, pal);
+            data.hits.push((th_rc, HitId::CycleTheme));
+
+            // Row 6: Wi-Fi Auto-Protect + Target
+            let r6y = cy0 + 6 * row_h;
+            cv.text_line(pt(card_r.left + s(14, dpi), r6y, pane_w - s(200, dpi), row_h), "Auto-protect untrusted Wi-Fi", pal.text, f_body, 0);
+            let wt_rc = pt(card_r.right - s(184, dpi), r6y + s(5, dpi), s(118, dpi), s(26, dpi));
+            draw_fluent_button(&mut cv, wt_rc, target_lbl, ButtonKind::Standard, data.hovered == Some(HitId::CycleWifiTarget), data.pressed == Some(HitId::CycleWifiTarget), false, dpi, f_small, pal);
             data.hits.push((wt_rc, HitId::CycleWifiTarget));
-            let wp_sw = pt(card_r.right - s(54, dpi), r5y + s(9, dpi), s(40, dpi), s(20, dpi));
-            draw_toggle_switch(
-                &mut cv,
-                wp_sw,
-                data.state.opt_wifi_autoprotect,
-                false,
-                data.hovered == Some(HitId::ToggleWifiProtect),
-                data.pressed == Some(HitId::ToggleWifiProtect),
-                dpi,
-                pal,
-            );
-            data.hits.push((pt(wp_sw.left - s(6, dpi), r5y, s(56, dpi), row_h), HitId::ToggleWifiProtect));
+            let wp_sw = pt(card_r.right - s(54, dpi), r6y + s(8, dpi), s(40, dpi), s(20, dpi));
+            draw_toggle_switch(&mut cv, wp_sw, data.state.opt_wifi_autoprotect, false, data.hovered == Some(HitId::ToggleWifiProtect), data.pressed == Some(HitId::ToggleWifiProtect), dpi, pal);
+            data.hits.push((pt(wp_sw.left - s(6, dpi), r6y, s(56, dpi), row_h), HitId::ToggleWifiProtect));
 
             // Trusted Wi-Fi SSIDs card
             let ssid_y = card_r.bottom + s(10, dpi);
@@ -2542,11 +2772,14 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 f_card,
                 0,
             );
+            let trust_rc = pt(ssid_rc.right - s(146, dpi), ssid_y + s(5, dpi), s(134, dpi), s(24, dpi));
+            draw_fluent_button(&mut cv, trust_rc, "+ Trust Current Wi-Fi", ButtonKind::Standard, data.hovered == Some(HitId::TrustCurrentWifi), data.pressed == Some(HitId::TrustCurrentWifi), false, dpi, f_small, pal);
+            data.hits.push((trust_rc, HitId::TrustCurrentWifi));
 
             if data.state.trusted_ssids.is_empty() {
                 cv.text_line(
-                    pt(ssid_rc.left + s(14, dpi), ssid_y + s(46, dpi), pane_w - s(28, dpi), s(20, dpi)),
-                    "No trusted Wi-Fi networks yet (use Preferences -> Trust Current Wi-Fi when connected).",
+                    pt(ssid_rc.left + s(14, dpi), ssid_y + s(48, dpi), pane_w - s(28, dpi), s(20, dpi)),
+                    "No trusted Wi-Fi networks yet — click + Trust Current Wi-Fi on your home network.",
                     pal.text_muted,
                     f_small,
                     0,
@@ -2554,229 +2787,20 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             } else {
                 let sp_pages = ((data.state.trusted_ssids.len() + 1) / 2).max(1);
                 if sp_pages > 1 {
-                    let prev_rc = pt(ssid_rc.right - s(66, dpi), ssid_y + s(6, dpi), s(24, dpi), s(20, dpi));
-                    let next_rc = pt(ssid_rc.right - s(38, dpi), ssid_y + s(6, dpi), s(24, dpi), s(20, dpi));
-                    draw_fluent_button(
-                        &mut cv,
-                        prev_rc,
-                        "<",
-                        ButtonKind::Standard,
-                        data.hovered == Some(HitId::SsidPrevPage),
-                        data.pressed == Some(HitId::SsidPrevPage),
-                        data.state.ssid_page == 0,
-                        dpi,
-                        f_small,
-                        pal,
-                    );
-                    draw_fluent_button(
-                        &mut cv,
-                        next_rc,
-                        ">",
-                        ButtonKind::Standard,
-                        data.hovered == Some(HitId::SsidNextPage),
-                        data.pressed == Some(HitId::SsidNextPage),
-                        data.state.ssid_page + 1 >= sp_pages,
-                        dpi,
-                        f_small,
-                        pal,
-                    );
-                    if data.state.ssid_page > 0 {
-                        data.hits.push((prev_rc, HitId::SsidPrevPage));
-                    }
-                    if data.state.ssid_page + 1 < sp_pages {
-                        data.hits.push((next_rc, HitId::SsidNextPage));
-                    }
+                    let prev_rc = pt(trust_rc.left - s(58, dpi), ssid_y + s(7, dpi), s(24, dpi), s(20, dpi));
+                    let next_rc = pt(trust_rc.left - s(30, dpi), ssid_y + s(7, dpi), s(24, dpi), s(20, dpi));
+                    draw_fluent_button(&mut cv, prev_rc, "<", ButtonKind::Standard, data.hovered == Some(HitId::SsidPrevPage), data.pressed == Some(HitId::SsidPrevPage), data.state.ssid_page == 0, dpi, f_small, pal);
+                    draw_fluent_button(&mut cv, next_rc, ">", ButtonKind::Standard, data.hovered == Some(HitId::SsidNextPage), data.pressed == Some(HitId::SsidNextPage), data.state.ssid_page + 1 >= sp_pages, dpi, f_small, pal);
+                    if data.state.ssid_page > 0 { data.hits.push((prev_rc, HitId::SsidPrevPage)); }
+                    if data.state.ssid_page + 1 < sp_pages { data.hits.push((next_rc, HitId::SsidNextPage)); }
                 }
                 let start = data.state.ssid_page * 2;
-                for (slot, (idx, name)) in data
-                    .state
-                    .trusted_ssids
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(2)
-                    .enumerate()
-                {
-                    let ry = ssid_y + s(32, dpi) + (slot as i32) * s(32, dpi);
-                    cv.text_line(
-                        pt(ssid_rc.left + s(16, dpi), ry, pane_w - s(104, dpi), s(28, dpi)),
-                        name,
-                        pal.text,
-                        f_body,
-                        0,
-                    );
-                    let r_rc = pt(ssid_rc.right - s(76, dpi), ry + s(2, dpi), s(62, dpi), s(24, dpi));
-                    draw_fluent_button(
-                        &mut cv,
-                        r_rc,
-                        "Remove",
-                        ButtonKind::Subtle,
-                        data.hovered == Some(HitId::SsidRemove(idx)),
-                        data.pressed == Some(HitId::SsidRemove(idx)),
-                        false,
-                        dpi,
-                        f_small,
-                        pal,
-                    );
+                for (slot, (idx, name)) in data.state.trusted_ssids.iter().enumerate().skip(start).take(2).enumerate() {
+                    let ry = ssid_y + s(34, dpi) + (slot as i32) * s(30, dpi);
+                    cv.text_line(pt(ssid_rc.left + s(16, dpi), ry, pane_w - s(104, dpi), s(26, dpi)), name, pal.text, f_body, 0);
+                    let r_rc = pt(ssid_rc.right - s(76, dpi), ry + s(2, dpi), s(62, dpi), s(22, dpi));
+                    draw_fluent_button(&mut cv, r_rc, "Remove", ButtonKind::Subtle, data.hovered == Some(HitId::SsidRemove(idx)), data.pressed == Some(HitId::SsidRemove(idx)), false, dpi, f_small, pal);
                     data.hits.push((r_rc, HitId::SsidRemove(idx)));
-                }
-            }
-
-            if data.state.is_first_run {
-                if let Some((ref msg, is_err)) = data.state.status_banner {
-                    cv.text_line(
-                        pt(pane_x, ssid_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
-                        msg,
-                        if is_err { pal.status_warn } else { pal.status_ok },
-                        f_small,
-                        0,
-                    );
-                }
-            }
-        }
-        WizardStep::Ready => {
-            draw_brand_chameleon(&mut cv, pane_x, top_y + s(3, dpi), s(42, dpi));
-            cv.text_line(
-                pt(pane_x + s(56, dpi), top_y, pane_w - s(56, dpi), s(28, dpi)),
-                "System summary",
-                pal.text,
-                f_page_title,
-                0,
-            );
-            cv.text_line(
-                pt(pane_x + s(56, dpi), top_y + s(30, dpi), pane_w - s(56, dpi), s(18, dpi)),
-                "Ready in your system tray. Left-click the tray icon to switch modes.",
-                pal.text_sec,
-                f_body,
-                0,
-            );
-
-            let table_y = top_y + s(64, dpi);
-            let row_h = s(38, dpi);
-            let sum_rc = pt(pane_x, table_y, pane_w, row_h * 4);
-            cv.round_box(sum_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-
-            let warp_summary = if data.state.native_warp_provisioned {
-                ("Native WARP services configured", pal.status_ok)
-            } else {
-                match data.state.warp_status {
-                    WarpBackendStatus::Ready => ("Official service ready", pal.status_ok),
-                    WarpBackendStatus::Locked => ("Installed (click Unlock in Engines)", pal.status_warn),
-                    WarpBackendStatus::NotInstalled => ("Not set up", pal.text_muted),
-                }
-            };
-            let vpn_summary = if data.state.existing_pool_count > 0 {
-                (format!("{} server(s) in Smart Pool", data.state.existing_pool_count), pal.status_ok)
-            } else if !data.state.staged_confs.is_empty() {
-                ("Importing staged profiles...".to_string(), pal.accent)
-            } else {
-                ("No profiles added yet".to_string(), pal.text_muted)
-            };
-
-            let rows = [
-                ("Cloudflare WARP", warp_summary.0.to_string(), warp_summary.1),
-                ("VPN Smart Pool", vpn_summary.0, vpn_summary.1),
-                (
-                    "Kill Switch (WFP)",
-                    if data.state.opt_kill_switch && data.state.killswitch_installed {
-                        "Active (crash-safe dynamic)".to_string()
-                    } else if data.state.killswitch_installed {
-                        "Provisioned (off)".to_string()
-                    } else {
-                        "Disabled".to_string()
-                    },
-                    if data.state.opt_kill_switch && data.state.killswitch_installed {
-                        pal.status_ok
-                    } else {
-                        pal.text_muted
-                    },
-                ),
-                (
-                    "Explorer File Handler",
-                    if data.state.file_assoc_enabled {
-                        "Registered (.ovpn / .wg / .conf)".to_string()
-                    } else {
-                        "Not registered".to_string()
-                    },
-                    if data.state.file_assoc_enabled { pal.status_ok } else { pal.text_muted },
-                ),
-            ];
-
-            for (i, (k, v, dc)) in rows.iter().enumerate() {
-                let ry = table_y + (i as i32) * row_h;
-                if i > 0 {
-                    cv.fill_rect(pt(sum_rc.left + 1, ry, pane_w - 2, 1), pal.divider);
-                }
-                cv.text_line(pt(sum_rc.left + s(16, dpi), ry, s(156, dpi), row_h), k, pal.text_sec, f_body, 0);
-                let val_x = sum_rc.left + s(176, dpi);
-                draw_status_dot(&mut cv, val_x + s(4, dpi), ry + row_h / 2, s(7, dpi), *dc);
-                cv.text_line(pt(val_x + s(16, dpi), ry, pane_w - s(196, dpi), row_h), v, pal.text, f_body, 0);
-            }
-
-            // Diagnostics / Uninstall utility row
-            let util_y = sum_rc.bottom + s(14, dpi);
-            let u_w = (pane_w - s(16, dpi)) / 3;
-            for (idx, (lbl, hit)) in [
-                ("Copy Diagnostics", HitId::BtnCopyDiag),
-                ("Open Log File", HitId::BtnOpenLog),
-                ("Uninstall Services", HitId::BtnUninstallSvcs),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let ux = pane_x + (idx as i32) * (u_w + s(8, dpi));
-                let urc = pt(ux, util_y, u_w, s(32, dpi));
-                draw_fluent_button(
-                    &mut cv,
-                    urc,
-                    lbl,
-                    ButtonKind::Standard,
-                    data.hovered == Some(*hit),
-                    data.pressed == Some(*hit),
-                    false,
-                    dpi,
-                    f_small,
-                    pal,
-                );
-                data.hits.push((urc, *hit));
-            }
-
-            // Tray Icon Legend Strip
-            let leg_y = util_y + s(44, dpi);
-            let leg_rc = pt(pane_x, leg_y, pane_w, s(66, dpi));
-            cv.round_box(leg_rc, r_card, pal.card, pal.stroke, 1.0, card_sheen);
-            cv.text_line(
-                pt(leg_rc.left + s(16, dpi), leg_y + s(7, dpi), s(260, dpi), s(16, dpi)),
-                "Taskbar icon legend",
-                pal.text_sec,
-                f_small,
-                0,
-            );
-            let states = [
-                (IconState::Normal, "Normal"),
-                (IconState::Warp, "WARP"),
-                (IconState::Vpn, "VPN"),
-                (IconState::VpnAwg, "AWG"),
-                (IconState::Adaptive, "Adapt"),
-                (IconState::Switching, "Switch"),
-                (IconState::Error, "Alert"),
-            ];
-            let slot_w = (pane_w - s(24, dpi)) / (states.len() as i32);
-            for (idx, (st_kind, st_lbl)) in states.iter().enumerate() {
-                let sx = leg_rc.left + s(12, dpi) + (idx as i32) * slot_w;
-                draw_chameleon_mark(&mut cv, sx + (slot_w - s(20, dpi)) / 2, leg_y + s(25, dpi), s(20, dpi), *st_kind, !pal.dark);
-                cv.text_line(pt(sx, leg_y + s(46, dpi), slot_w, s(14, dpi)), st_lbl, pal.text_muted, f_small, 1);
-            }
-
-            if data.state.is_first_run {
-                if let Some((ref msg, is_err)) = data.state.status_banner {
-                    cv.text_line(
-                        pt(pane_x, leg_rc.bottom + s(8, dpi), pane_w, s(18, dpi)),
-                        msg,
-                        if is_err { pal.status_warn } else { pal.status_ok },
-                        f_small,
-                        0,
-                    );
                 }
             }
         }
@@ -2795,7 +2819,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
     let prim_rc = pt(cw - pad_x - prim_w, btn_y, prim_w, btn_h);
     if data.state.is_first_run {
     let prim_lbl = match data.state.step {
-        WizardStep::Engines | WizardStep::Adaptive => "Next",
+        WizardStep::Engines | WizardStep::Adaptive | WizardStep::Overview => "Next",
         WizardStep::Configure => {
             if !data.state.staged_confs.is_empty() {
                 "Import (1 UAC)"
@@ -2803,8 +2827,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
                 "Next"
             }
         }
-        WizardStep::Rules => "Next",
-        WizardStep::Ready => "Finish",
+        WizardStep::Rules => "Finish",
     };
     draw_fluent_button(
         &mut cv,
@@ -2852,7 +2875,7 @@ unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
             );
             data.hits.push((ref_rc, HitId::BtnRefresh));
         }
-        WizardStep::Adaptive | WizardStep::Configure | WizardStep::Rules | WizardStep::Ready => {
+        WizardStep::Overview | WizardStep::Adaptive | WizardStep::Configure | WizardStep::Rules => {
             let back_rc = pt(pane_x, btn_y, sec_w, btn_h);
             draw_fluent_button(
                 &mut cv,
@@ -3054,6 +3077,10 @@ fn save_adaptive_edit(data: &mut WizardWindowData, next: AdaptiveConfig) -> bool
 
 unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
     match hit {
+        HitId::StepOverview => {
+            data.state.step = WizardStep::Overview;
+            data.state.status_banner = None;
+        }
         HitId::Step1 => {
             data.state.step = WizardStep::Engines;
             data.state.status_banner = None;
@@ -3070,9 +3097,71 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             data.state.step = WizardStep::Rules;
             data.state.status_banner = None;
         }
-        HitId::Step4 => {
-            data.state.step = WizardStep::Ready;
-            data.state.status_banner = None;
+        HitId::ModeSwitch(mode) => {
+            let cmd = match mode {
+                Mode::Normal => crate::ID_MODE_NORMAL,
+                Mode::Warp => crate::ID_MODE_WARP,
+                Mode::Vpn => crate::ID_MODE_VPN,
+                Mode::Adaptive => crate::ID_MODE_ADAPTIVE,
+            };
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(cmd),
+                LPARAM(0),
+            );
+            data.state.status_banner = Some((format!("Switching to {}…", mode.label()), false));
+        }
+        HitId::OverviewVerify => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_VERIFY_NOW),
+                LPARAM(0),
+            );
+            data.state.status_banner = Some(("Checking connection status…".into(), false));
+        }
+        HitId::OverviewPause15 => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_PAUSE_15),
+                LPARAM(0),
+            );
+        }
+        HitId::OverviewResume => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_RESUME_PAUSE),
+                LPARAM(0),
+            );
+        }
+        HitId::OverviewNextServer => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_NEXT_VPN_SERVER),
+                LPARAM(0),
+            );
+        }
+        HitId::OverviewCopyIp => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_COPY_IP),
+                LPARAM(0),
+            );
+            data.state.status_banner = Some(("Public IP copied to clipboard.".into(), false));
+        }
+        HitId::SmartSimpleView => {
+            data.state.smart_view = SmartRoutingView::Simple;
+        }
+        HitId::SmartAdvancedView => {
+            data.state.smart_view = SmartRoutingView::Advanced;
+            data.state.recent_cache = snapshot_recent_adaptive_routes();
+            let pages = data.state.recent_cache.len().div_ceil(2);
+            data.state.recent_page = data.state.recent_page.min(pages.saturating_sub(1));
         }
         HitId::ProvisionWarp
         | HitId::RescanWarp
@@ -3149,9 +3238,8 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             next.enabled = !next.enabled;
             save_adaptive_edit(data, next);
         }
-        HitId::PresetOff | HitId::PresetPrivacy | HitId::PresetSpeed | HitId::PresetCustom => {
+        HitId::PresetPrivacy | HitId::PresetSpeed | HitId::PresetCustom => {
             let preset = match hit {
-                HitId::PresetOff => AdaptivePreset::Off,
                 HitId::PresetPrivacy => AdaptivePreset::PrivacyFirst,
                 HitId::PresetSpeed => AdaptivePreset::SpeedFirst,
                 _ => AdaptivePreset::CustomOnly,
@@ -3187,18 +3275,6 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 next.enabled = true;
                 save_adaptive_edit(data, next);
             }
-        }
-        HitId::AdaptiveSubRules => {
-            data.state.adaptive_subtab = AdaptiveSubTab::Rules;
-        }
-        HitId::AdaptiveSubRecent => {
-            data.state.adaptive_subtab = AdaptiveSubTab::Recent;
-            data.state.recent_cache = snapshot_recent_adaptive_routes();
-            let pages = data.state.recent_cache.len().div_ceil(2);
-            data.state.recent_page = data.state.recent_page.min(pages.saturating_sub(1));
-        }
-        HitId::AdaptiveSubTools => {
-            data.state.adaptive_subtab = AdaptiveSubTab::Tools;
         }
         HitId::AddCustomRule => {
             if let Some((pat, plane, target_vpn)) = prompt_custom_rule(hwnd, data.state.dark) {
@@ -3502,6 +3578,18 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
         HitId::SrvNextPage => {
             data.state.srv_page = data.state.srv_page.saturating_add(1);
         }
+        HitId::SrvConnect(idx) => {
+            if let Some(srv) = data.state.pool.get(idx) {
+                let lbl = srv.label.clone();
+                let _ = PostMessageW(
+                    HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                    WM_COMMAND,
+                    WPARAM(crate::ID_VPN_SERVER_BASE + idx),
+                    LPARAM(0),
+                );
+                data.state.status_banner = Some((format!("Connecting to {lbl}…"), false));
+            }
+        }
         HitId::SrvTest(idx) => {
             if let Some(srv) = data.state.pool.get(idx).cloned() {
                 let id = srv.id.clone();
@@ -3604,6 +3692,42 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 }
             }
         }
+        HitId::CycleTheme => {
+            let cmd = match data.state.theme_mode {
+                ThemeMode::System => crate::ID_THEME_DARK,
+                ThemeMode::Dark => crate::ID_THEME_LIGHT,
+                ThemeMode::Light => crate::ID_THEME_SYSTEM,
+            };
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(cmd),
+                LPARAM(0),
+            );
+            let next = match data.state.theme_mode {
+                ThemeMode::System => ThemeMode::Dark,
+                ThemeMode::Dark => ThemeMode::Light,
+                ThemeMode::Light => ThemeMode::System,
+            };
+            data.state.theme_mode = next;
+            data.state.dark = match next {
+                ThemeMode::Dark => true,
+                ThemeMode::Light => false,
+                ThemeMode::System => !is_system_apps_light_theme(),
+            };
+            apply_fluent_dwm_chrome(hwnd, data.state.dark, false);
+        }
+        HitId::TrustCurrentWifi => {
+            let _ = PostMessageW(
+                HWND(data.notify_hwnd_raw as *mut core::ffi::c_void),
+                WM_COMMAND,
+                WPARAM(crate::ID_WIFI_TRUST_CURRENT),
+                LPARAM(0),
+            );
+            data.state.status_banner = Some(("Updated trusted Wi-Fi list.".into(), false));
+            data.wiz_refresh_ticks = 0;
+            let _ = SetTimer(hwnd, ID_TIMER_WIZ_REFRESH, 400, None);
+        }
         HitId::ToggleKillSwitch => {
             if !data.state.killswitch_installed {
                 let Ok(sid) = current_user_sid() else {
@@ -3684,7 +3808,7 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             WizardStep::Adaptive => data.state.step = WizardStep::Engines,
             WizardStep::Configure => data.state.step = WizardStep::Adaptive,
             WizardStep::Rules => data.state.step = WizardStep::Configure,
-            WizardStep::Ready => data.state.step = WizardStep::Rules,
+            WizardStep::Overview => data.state.step = WizardStep::Overview,
             WizardStep::Engines => {}
         },
         HitId::BtnClose => {
@@ -3700,6 +3824,15 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
             }
         }
         HitId::BtnPrimary => match data.state.step {
+            WizardStep::Overview => {
+                if !data.state.is_first_run {
+                    notify_host_reload(data);
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
+                data.state.step = WizardStep::Engines;
+                data.state.status_banner = None;
+            }
             WizardStep::Engines => {
                 if !data.state.is_first_run {
                     notify_host_reload(data);
@@ -3732,15 +3865,6 @@ unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: HitId) {
                 }
             }
             WizardStep::Rules => {
-                if !data.state.is_first_run {
-                    notify_host_reload(data);
-                    let _ = DestroyWindow(hwnd);
-                    return;
-                }
-                data.state.step = WizardStep::Ready;
-                data.state.status_banner = None;
-            }
-            WizardStep::Ready => {
                 finish_wizard_and_notify(hwnd, data);
                 return;
             }
@@ -3956,7 +4080,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                     notify_host_reload(&*ptr);
                     let _ = DestroyWindow(hwnd);
                 } else if vk == 0x31 {
-                    handle_hit(hwnd, &mut *ptr, HitId::Step1);
+                    handle_hit(hwnd, &mut *ptr, HitId::StepOverview);
                 } else if vk == 0x32 {
                     handle_hit(hwnd, &mut *ptr, HitId::StepAdaptive);
                 } else if vk == 0x33 {
@@ -3964,7 +4088,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                 } else if vk == 0x34 {
                     handle_hit(hwnd, &mut *ptr, HitId::Step3);
                 } else if vk == 0x35 {
-                    handle_hit(hwnd, &mut *ptr, HitId::Step4);
+                    handle_hit(hwnd, &mut *ptr, HitId::Step1);
                 }
             }
             LRESULT(0)
@@ -4232,7 +4356,12 @@ pub fn show_manager_tab(
 }
 
 pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u32) {
-    show_manager_tab(cfg, WizardStep::Engines, Vec::new(), notify_hwnd_raw, notify_msg);
+    let tab = if cfg.setup_completed {
+        WizardStep::Overview
+    } else {
+        WizardStep::Engines
+    };
+    show_manager_tab(cfg, tab, Vec::new(), notify_hwnd_raw, notify_msg);
 }
 
 pub fn should_auto_open_wizard(cfg: &AppConfig, pool_len: usize, force_flag: bool) -> bool {
@@ -4246,6 +4375,8 @@ mod tests {
     fn sample_state() -> WizardState {
         WizardState {
             step: WizardStep::Engines,
+            smart_view: SmartRoutingView::Simple,
+            theme_mode: ThemeMode::Dark,
             is_first_run: true,
             dark: true,
             warp_status: WarpBackendStatus::Locked,
@@ -4265,7 +4396,6 @@ mod tests {
             killswitch_installed: false,
             file_assoc_enabled: false,
             adaptive: AdaptiveConfig::default(),
-            adaptive_subtab: AdaptiveSubTab::Rules,
             custom_page: 0,
             recent_page: 0,
             recent_cache: Vec::new(),
@@ -4394,11 +4524,11 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_subtabs_start_on_rules_and_preserve_page_bounds() {
+    fn smart_routing_defaults_to_simple_view_and_toggles_advanced() {
         let mut st = sample_state();
-        assert_eq!(st.adaptive_subtab, AdaptiveSubTab::Rules);
+        assert_eq!(st.smart_view, SmartRoutingView::Simple);
         assert_eq!(st.recent_page, 0);
-        st.adaptive_subtab = AdaptiveSubTab::Tools;
-        assert_eq!(st.adaptive_subtab, AdaptiveSubTab::Tools);
+        st.smart_view = SmartRoutingView::Advanced;
+        assert_eq!(st.smart_view, SmartRoutingView::Advanced);
     }
 }

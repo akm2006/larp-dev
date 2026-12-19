@@ -369,7 +369,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
     cv.round_box(st_rc, s(6, dpi) as f32, pal.layer, pal.stroke, 1.0, 0.0);
 
     let dot_color = if d.snap.switching {
-        pal.accent
+        pal.status_connecting
     } else if d.snap.ipv6_leak_warning || d.snap.pause_remaining.is_some() {
         pal.status_warn
     } else {
@@ -377,8 +377,8 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             IconState::Error => pal.status_err,
             IconState::Warp => pal.status_warp,
             IconState::Vpn | IconState::VpnAwg => pal.status_ok,
-            IconState::Adaptive => pal.accent,
-            IconState::Switching => pal.accent,
+            IconState::Adaptive => pal.status_adaptive,
+            IconState::Switching => pal.status_connecting,
             IconState::Normal => pal.text_muted,
         }
     };
@@ -542,7 +542,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         (
             Mode::Normal,
             "Normal Internet",
-            "Direct ISP · No background tunnel",
+            "Direct connection · No VPN",
             GlyphKind::Normal,
             HitFly::ModeNormal,
         ),
@@ -555,7 +555,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         ),
         (
             Mode::Vpn,
-            "VPN Pool",
+            "VPN",
             vpn_sub.as_str(),
             GlyphKind::Vpn,
             HitFly::ModeVpn,
@@ -564,7 +564,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
     if d.snap.adaptive_enabled {
         mode_specs.push((
             Mode::Adaptive,
-            "Adaptive Tri-Plane",
+            "Smart Routing",
             d.snap.adaptive_summary.as_str(),
             GlyphKind::Adaptive,
             HitFly::ModeAdaptive,
@@ -578,6 +578,13 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         let hov = d.hovered == Some(*hit_id);
         let press = d.pressed == Some(*hit_id);
 
+        let mode_color = match *m {
+            Mode::Normal => pal.text_sec,
+            Mode::Warp => pal.status_warp,
+            Mode::Vpn => pal.status_ok,
+            Mode::Adaptive => pal.status_adaptive,
+        };
+
         let (fill, stroke, sheen) = if is_selected {
             (pal.card_active, pal.stroke_strong, card_sheen)
         } else if press {
@@ -590,18 +597,27 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         cv.round_box(crc, s(6, dpi) as f32, fill, stroke, 1.0, sheen);
 
         if is_selected {
+            let ind_col = if d.snap.switching {
+                pal.status_connecting
+            } else {
+                mode_color
+            };
             draw_nav_indicator(
                 &mut cv,
                 crc.left + s(4, dpi),
                 cy + card_h / 2,
                 s(3, dpi),
                 s(22, dpi),
-                pal.accent,
+                ind_col,
             );
         }
 
         let glyph_col = if is_selected {
-            pal.accent
+            if d.snap.switching {
+                pal.status_connecting
+            } else {
+                mode_color
+            }
         } else if hov {
             pal.text
         } else {
@@ -700,7 +716,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             cv.round_box(info_rc, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, 0.0);
             cv.text_line(
                 pt(info_rc.left + s(10, dpi), bar_y, info_w - s(16, dpi), bar_h),
-                if d.snap.icon_state == IconState::Error { "Check lane setup" } else { "Adaptive rules active" },
+                if d.snap.icon_state == IconState::Error { "Needs setup in Manager" } else { "Smart Routing is active" },
                 pal.text_sec,
                 f_small,
                 0,
@@ -726,7 +742,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             cv.round_box(info_rc, s(4, dpi) as f32, pal.card, pal.stroke, 1.0, 0.0);
             cv.text_line(
                 pt(info_rc.left + s(10, dpi), bar_y, info_w - s(16, dpi), bar_h),
-                "Need banking/CAPTCHA bypass?",
+                "Site blocking VPN? Pause briefly",
                 pal.text_sec,
                 f_small,
                 0,
@@ -881,7 +897,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         draw_fluent_button(
             &mut cv,
             ad_rc,
-            "Adaptive: Off",
+            "Smart: Off",
             ButtonKind::Subtle,
             d.hovered == Some(HitFly::OpenAdaptive),
             d.pressed == Some(HitFly::OpenAdaptive),

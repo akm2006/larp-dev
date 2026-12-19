@@ -35,7 +35,7 @@ use probe::{
     check_captive_portal, check_ipv6_leak, check_vpn_trace_ok, flush_windows_dns_cache,
     probe_ipify, probe_ipify_v6, probe_trace, PortalStatus,
 };
-use rules::{AdaptiveConfig, AdaptivePlane, BUILTIN_PACKS};
+use rules::{AdaptiveConfig, AdaptivePlane, AdaptivePreset, BUILTIN_PACKS};
 use scm::{
     query_state, register_network_watcher, spawn_service_watcher, start_service_and_wait,
     start_service_with_arg_and_wait, stop_service_and_wait, SvcState, SVC_STATE_DELETED,
@@ -139,21 +139,21 @@ const ID_ADD_CONFIGS: usize = 1044;
 const ID_VPN_AUTO: usize = 1045;
 pub(crate) const ID_OPEN_ADAPTIVE_TAB: usize = 1046;
 pub(crate) const ID_OPEN_LOG: usize = 1040;
-const ID_PAUSE_5: usize = 1080;
-const ID_PAUSE_15: usize = 1081;
-const ID_PAUSE_30: usize = 1082;
+pub(crate) const ID_PAUSE_5: usize = 1080;
+pub(crate) const ID_PAUSE_15: usize = 1081;
+pub(crate) const ID_PAUSE_30: usize = 1082;
 pub(crate) const ID_RESUME_PAUSE: usize = 1083;
 pub(crate) const ID_DISCONNECT_EXIT: usize = 1049;
 pub(crate) const ID_EXIT: usize = 1050;
-const ID_THEME_SYSTEM: usize = 1060;
-const ID_THEME_DARK: usize = 1061;
-const ID_THEME_LIGHT: usize = 1062;
+pub(crate) const ID_THEME_SYSTEM: usize = 1060;
+pub(crate) const ID_THEME_DARK: usize = 1061;
+pub(crate) const ID_THEME_LIGHT: usize = 1062;
 const ID_WIFI_AUTOPROTECT: usize = 1070;
 const ID_WIFI_TARGET_WARP: usize = 1071;
 const ID_WIFI_TARGET_VPN: usize = 1072;
-const ID_WIFI_TRUST_CURRENT: usize = 1073;
+pub(crate) const ID_WIFI_TRUST_CURRENT: usize = 1073;
 const ID_HOTKEY_SETTING: usize = 1074;
-const ID_VPN_SERVER_BASE: usize = 2000;
+pub(crate) const ID_VPN_SERVER_BASE: usize = 2000;
 
 const TAG_CF_WARP: usize = 1;
 const TAG_NATIVE_WARP: usize = 2;
@@ -1102,8 +1102,8 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
                 ctx.self_heal_attempts.store(0, Ordering::Relaxed);
                 st.icon_state = IconState::Adaptive;
                 st.connected_since.get_or_insert_with(Instant::now);
-                st.status_line = format!("Adaptive · {lanes}");
-                st.tooltip = format!("LARP — Adaptive · {lanes}");
+                st.status_line = format!("Smart Routing · {lanes}");
+                st.tooltip = format!("LARP — Smart Routing · {lanes}");
                 log_line(&format!("Verified Adaptive · {lanes}"));
             }
             Err(warning) => {
@@ -1360,15 +1360,8 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
                         if expected == Mode::Warp {
                             st.icon_state = IconState::Warp;
                             let loc_str = format_location(&t.loc, &t.colo);
-                            let via = if query_state(SVC_MASQUE_WARP) == SvcState::Running {
-                                "MASQUE :443 · "
-                            } else if query_state(SVC_NATIVE_WARP) == SvcState::Running {
-                                "WGNT · "
-                            } else {
-                                ""
-                            };
-                            st.status_line = format!("{via}{loc_str} · {now_hm}");
-                            st.tooltip = format!("LARP — Cloudflare WARP · {via}{loc_str}");
+                            st.status_line = format!("WARP · {loc_str} · {now_hm}");
+                            st.tooltip = format!("LARP — Cloudflare WARP · {loc_str}");
                         } else {
                             st.ipv6_leak_warning = check_ipv6_leak(
                                 st.last_direct_ipv6.as_deref(),
@@ -2634,14 +2627,31 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
     let acfg = AdaptiveConfig::load();
     let adaptive_enabled = acfg.enabled;
     let adaptive_summary = if !acfg.enabled {
-        "Off · Configure".to_string()
+        "Off · Set up in Manager".to_string()
     } else {
-        format!(
-            "{} · {}p · {}r",
-            acfg.default_plane.short_label(),
-            acfg.enabled_packs.len(),
-            acfg.custom_rules.len()
-        )
+        match acfg.detected_preset() {
+            Some(AdaptivePreset::PrivacyFirst) => {
+                if acfg.custom_rules.is_empty() {
+                    "Balanced Privacy".to_string()
+                } else {
+                    format!("Balanced Privacy · {} sites", acfg.custom_rules.len())
+                }
+            }
+            Some(AdaptivePreset::SpeedFirst) => {
+                if acfg.custom_rules.is_empty() {
+                    "Speed First".to_string()
+                } else {
+                    format!("Speed First · {} sites", acfg.custom_rules.len())
+                }
+            }
+            _ => {
+                let p = acfg.enabled_packs.len();
+                let r = acfg.custom_rules.len();
+                let p_lbl = if p == 1 { "category" } else { "categories" };
+                let r_lbl = if r == 1 { "site" } else { "sites" };
+                format!("{p} {p_lbl} · {r} {r_lbl}")
+            }
+        }
     };
     let Some(ctx) = APP.get() else {
         return flyout::FlyoutSnapshot {
@@ -2689,13 +2699,11 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
     let kill_switch_on =
         st.config.kill_switch && query_state(SVC_KILLSWITCH) == SvcState::Running;
     let warp_transport_tag = if query_state(SVC_MASQUE_WARP) == SvcState::Running {
-        "MASQUE :443".to_string()
-    } else if query_state(SVC_NATIVE_WARP) == SvcState::Running {
-        "WGNT".to_string()
+        "Connected via HTTPS".to_string()
     } else if query_state(SVC_CF_WARP) == SvcState::Running {
-        "Official".to_string()
+        "Official Cloudflare app".to_string()
     } else {
-        st.config.warp_transport.short_label().to_string()
+        "Fast everyday privacy".to_string()
     };
 
     flyout::FlyoutSnapshot {
@@ -2840,9 +2848,9 @@ unsafe fn build_preferences_submenu(
     if let Ok(sub) = CreatePopupMenu() {
         add_menu_item(sub, ID_STARTUP_NORMAL, "Normal Internet (Default)", MF_STRING);
         add_menu_item(sub, ID_STARTUP_WARP, "Cloudflare WARP", MF_STRING);
-        add_menu_item(sub, ID_STARTUP_VPN, "VPN Pool (Auto Best)", MF_STRING);
+        add_menu_item(sub, ID_STARTUP_VPN, "VPN (Auto Fastest)", MF_STRING);
         add_menu_item(sub, ID_STARTUP_LAST, "Last Used Mode", MF_STRING);
-        add_menu_item(sub, ID_STARTUP_ADAPTIVE, "Adaptive Tri-Plane", MF_STRING);
+        add_menu_item(sub, ID_STARTUP_ADAPTIVE, "Smart Routing", MF_STRING);
         let sub_id = match cfg.startup_mode {
             StartupMode::Normal => ID_STARTUP_NORMAL,
             StartupMode::Warp => ID_STARTUP_WARP,
@@ -2863,17 +2871,17 @@ unsafe fn build_preferences_submenu(
 
     if warp_st != WarpBackendStatus::NotInstalled {
         let lbl = if warp_st == WarpBackendStatus::Locked {
-            "Unlock Headless WARP (Admin)..."
+            "Enable 1-click WARP switching (Admin)..."
         } else {
-            "Re-apply Headless WARP (Admin)..."
+            "Repair WARP permissions (Admin)..."
         };
         add_menu_item(prefs, ID_ENABLE_WARP_ADMIN, lbl, MF_STRING);
     }
 
     let ks_lbl = if ks_installed {
-        "Strict WFP Kill Switch"
+        "Internet Kill Switch"
     } else {
-        "Strict WFP Kill Switch (Admin)..."
+        "Internet Kill Switch (Admin)..."
     };
     add_menu_item(
         prefs,
@@ -2894,7 +2902,7 @@ unsafe fn build_preferences_submenu(
             if cfg.wifi_autoprotect { MF_STRING | MF_CHECKED } else { MF_STRING },
         );
         add_menu_item(wmenu, ID_WIFI_TARGET_WARP, "Protect Using: Cloudflare WARP", MF_STRING);
-        add_menu_item(wmenu, ID_WIFI_TARGET_VPN, "Protect Using: VPN Pool", MF_STRING);
+        add_menu_item(wmenu, ID_WIFI_TARGET_VPN, "Protect Using: VPN", MF_STRING);
         let tgt_id = if cfg.wifi_protect_mode == Mode::Vpn {
             ID_WIFI_TARGET_VPN
         } else {
@@ -2957,7 +2965,7 @@ unsafe fn build_preferences_submenu(
     );
     let _ = AppendMenuW(prefs, MF_SEPARATOR, 0, PCWSTR::null());
     add_menu_item(prefs, ID_SETUP_WIZARD, "LARP Manager...", MF_STRING);
-    add_menu_item(prefs, ID_ADD_CONFIGS, "Add VPN Config(s)...", mf);
+    add_menu_item(prefs, ID_ADD_CONFIGS, "Import VPN Profiles...", mf);
     add_menu_item(prefs, ID_COPY_DIAGNOSTICS, "Copy Diagnostics (Sanitized)", MF_STRING);
     add_menu_item(prefs, ID_OPEN_LOG, "Open Log File", MF_STRING);
 
@@ -3064,28 +3072,28 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
 
         let mf = if switching { MF_STRING | MF_GRAYED } else { MF_STRING };
         let warp_label = match warp_st {
-            WarpBackendStatus::Ready => "Cloudflare WARP (MASQUE)",
+            WarpBackendStatus::Ready => "Cloudflare WARP",
             WarpBackendStatus::Locked => "Cloudflare WARP (Unlock...)",
-            WarpBackendStatus::NotInstalled => "Cloudflare WARP (Install...)",
+            WarpBackendStatus::NotInstalled => "Cloudflare WARP (Set up...)",
         };
         let vpn_label = if has_pool_with_missing_engine(&pool) && installed_count == 0 {
-            "VPN Pool (Engine missing...)".to_string()
+            "VPN (Engine missing...)".to_string()
         } else if installed_count == 0 {
-            "VPN Pool (Add configs...)".to_string()
+            "VPN (Import profiles...)".to_string()
         } else if let Some(ref aid) = active_vpn_id {
             if let Some(s) = pool.iter().find(|x| &x.id == aid) {
                 format!("VPN ({})", s.label)
             } else {
-                "VPN Pool (Auto Best)".to_string()
+                "VPN (Auto Fastest)".to_string()
             }
         } else if cfg.vpn_selection != "auto" {
             if let Some(s) = pool.iter().find(|x| x.id == cfg.vpn_selection) {
                 format!("VPN ({})", s.label)
             } else {
-                "VPN Pool (Auto Best)".to_string()
+                "VPN (Auto Fastest)".to_string()
             }
         } else {
-            "VPN Pool (Auto Best)".to_string()
+            "VPN (Auto Fastest)".to_string()
         };
 
         add_menu_item(menu, ID_MODE_NORMAL, Mode::Normal.label(), mf);
@@ -3093,9 +3101,9 @@ fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
         add_menu_item(menu, ID_MODE_VPN, &vpn_label, mf);
         let acfg = AdaptiveConfig::load();
         let adaptive_label = if acfg.enabled {
-            "Adaptive Tri-Plane"
+            "Smart Routing"
         } else {
-            "Adaptive Tri-Plane (Configure...)"
+            "Smart Routing (Set up...)"
         };
         add_menu_item(menu, ID_MODE_ADAPTIVE, adaptive_label, mf);
 
@@ -3499,6 +3507,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Some(ctx) = APP.get() {
                 ensure_tray_icon(ctx, false);
                 flyout::refresh_if_open();
+                wizard::refresh_if_open();
             }
             LRESULT(0)
         }

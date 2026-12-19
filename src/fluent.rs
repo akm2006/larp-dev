@@ -164,6 +164,8 @@ pub struct FluentPalette {
     pub status_warn: u32,
     pub status_err: u32,
     pub status_warp: u32,
+    pub status_adaptive: u32,
+    pub status_connecting: u32,
 }
 
 pub fn fluent_palette(dark: bool) -> FluentPalette {
@@ -200,10 +202,12 @@ pub fn fluent_palette(dark: bool) -> FluentPalette {
             accent_hover,
             accent_pressed,
             accent_fg,
-            status_ok: rgb(108, 203, 95),   // #6CCB5F WinUI Success
-            status_warn: rgb(252, 225, 0),  // #FCE100 WinUI Caution
-            status_err: rgb(255, 153, 164), // #FF99A4 WinUI Critical
-            status_warp: rgb(246, 130, 31), // #F6821F
+            status_ok: rgb(108, 203, 95),        // #6CCB5F WinUI Success
+            status_warn: rgb(252, 225, 0),       // #FCE100 WinUI Caution
+            status_err: rgb(255, 153, 164),      // #FF99A4 WinUI Critical
+            status_warp: rgb(246, 130, 31),      // #F6821F Cloudflare Orange
+            status_adaptive: rgb(167, 139, 250), // #A78BFA Violet (Smart Routing)
+            status_connecting: rgb(96, 165, 250),// #60A5FA Blue (Connecting)
         }
     } else {
         FluentPalette {
@@ -228,6 +232,8 @@ pub fn fluent_palette(dark: bool) -> FluentPalette {
             status_warn: rgb(157, 93, 0),
             status_err: rgb(196, 43, 28),
             status_warp: rgb(217, 107, 18),
+            status_adaptive: rgb(124, 58, 237),
+            status_connecting: rgb(37, 99, 235),
         }
     }
 }

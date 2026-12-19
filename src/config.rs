@@ -57,8 +57,8 @@ impl Mode {
         match self {
             Mode::Normal => "Normal Internet",
             Mode::Warp => "Cloudflare WARP",
-            Mode::Vpn => "VPN Pool",
-            Mode::Adaptive => "Adaptive Tri-Plane",
+            Mode::Vpn => "VPN",
+            Mode::Adaptive => "Smart Routing",
         }
     }
 
@@ -67,7 +67,7 @@ impl Mode {
             Mode::Normal => "Normal",
             Mode::Warp => "WARP",
             Mode::Vpn => "VPN",
-            Mode::Adaptive => "Adaptive",
+            Mode::Adaptive => "Smart",
         }
     }
 }
@@ -101,10 +101,10 @@ impl WarpTransport {
 
     pub fn short_label(self) -> &'static str {
         match self {
-            WarpTransport::Auto => "Auto (WG -> :443)",
-            WarpTransport::KernelWg => "Kernel WGNT",
-            WarpTransport::Masque443 => "MASQUE :443",
-            WarpTransport::OfficialSvc => "Official Svc",
+            WarpTransport::Auto => "Auto (Fastest)",
+            WarpTransport::KernelWg => "WireGuard",
+            WarpTransport::Masque443 => "HTTPS (:443)",
+            WarpTransport::OfficialSvc => "Official App",
         }
     }
 

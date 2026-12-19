@@ -33,7 +33,7 @@ impl AdaptivePlane {
     pub fn short_label(self) -> &'static str {
         match self {
             AdaptivePlane::Direct => "Direct",
-            AdaptivePlane::DpiDirect => "DPI Shield",
+            AdaptivePlane::DpiDirect => "ISP Bypass",
             AdaptivePlane::Warp => "WARP",
             AdaptivePlane::Vpn => "VPN",
         }
@@ -69,8 +69,8 @@ pub struct RulePack {
 pub const BUILTIN_PACKS: &[RulePack] = &[
     RulePack {
         id: "local_lan",
-        name: "Local Network & Dev",
-        description: "localhost, .local, LAN routers & Windows connectivity probes",
+        name: "Local Devices",
+        description: "Routers, printers & localhost stay direct",
         plane: AdaptivePlane::Direct,
         domains: &[
             "localhost",
@@ -83,8 +83,8 @@ pub const BUILTIN_PACKS: &[RulePack] = &[
     },
     RulePack {
         id: "india_banking",
-        name: "India Banking, UPI & Gov",
-        description: "Banks, UPI, IRCTC, DigiLocker & tax portals stay Direct (never blocked)",
+        name: "Banking & UPI (India)",
+        description: "Banks, UPI, IRCTC, DigiLocker & tax sites stay direct",
         plane: AdaptivePlane::Direct,
         domains: &[
             "hdfcbank.com",
@@ -107,8 +107,8 @@ pub const BUILTIN_PACKS: &[RulePack] = &[
     },
     RulePack {
         id: "global_banking",
-        name: "Payments & Gateways",
-        description: "PayPal, Stripe, Wise, Razorpay & Cashfree bypass tunnels cleanly",
+        name: "Payments & Cards",
+        description: "PayPal, Stripe, Wise & Razorpay bypass VPN",
         plane: AdaptivePlane::Direct,
         domains: &[
             "paypal.com",
@@ -121,8 +121,8 @@ pub const BUILTIN_PACKS: &[RulePack] = &[
     },
     RulePack {
         id: "streaming_ott",
-        name: "OTT & Streaming",
-        description: "Hotstar, JioCinema, Netflix, Prime Video stay on native ISP speed",
+        name: "Streaming & OTT",
+        description: "Hotstar, JioCinema, Netflix & Prime stay direct",
         plane: AdaptivePlane::Direct,
         domains: &[
             "hotstar.com",
@@ -137,8 +137,8 @@ pub const BUILTIN_PACKS: &[RulePack] = &[
     },
     RulePack {
         id: "gaming",
-        name: "Gaming & Anti-Cheat",
-        description: "Steam, Riot, Epic & Battle.net stay at lowest Direct latency",
+        name: "Gaming",
+        description: "Steam, Riot, Epic & Battle.net stay lowest ping",
         plane: AdaptivePlane::Direct,
         domains: &[
             "steampowered.com",
@@ -152,8 +152,8 @@ pub const BUILTIN_PACKS: &[RulePack] = &[
     },
     RulePack {
         id: "dev_privacy",
-        name: "Dev, AI & Throttled Sites",
-        description: "GitHub, Reddit, ChatGPT, Claude, crates/npm/PyPI route via WARP",
+        name: "AI & Dev Tools",
+        description: "ChatGPT, Claude, GitHub & Reddit use WARP",
         plane: AdaptivePlane::Warp,
         domains: &[
             "github.com",
@@ -173,8 +173,8 @@ pub const BUILTIN_PACKS: &[RulePack] = &[
     },
     RulePack {
         id: "geo_unblock",
-        name: "Strict Foreign-IP Sites",
-        description: "Sites requiring a conventional Proton/VPN exit IP",
+        name: "Foreign-IP Sites",
+        description: "Sites that need a VPN exit IP",
         plane: AdaptivePlane::Vpn,
         domains: &["archive.is", "archive.ph", "archive.today"],
     },
