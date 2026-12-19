@@ -142,7 +142,7 @@ fn render_wg_endpoint(tag: &str, wg: &NativeWgConfig) -> Result<String, String> 
     };
 
     Ok(format!(
-        "    {{\n      \"type\": \"wireguard\",\n      \"tag\": {},\n      \"system\": false,\n      \"detour\": \"direct\",\n      \"mtu\": {mtu},\n      \"address\": {},\n      \"private_key\": {},\n      \"peers\": [\n        {{\n          \"address\": {},\n          \"port\": {ep_port},\n          \"public_key\": {}{psk_line},\n          \"allowed_ips\": [\"0.0.0.0/0\", \"::/0\"],\n          \"persistent_keepalive_interval\": {keepalive}\n        }}\n      ]\n    }}",
+        "    {{\n      \"type\": \"wireguard\",\n      \"tag\": {},\n      \"system\": false,\n      \"mtu\": {mtu},\n      \"address\": {},\n      \"private_key\": {},\n      \"peers\": [\n        {{\n          \"address\": {},\n          \"port\": {ep_port},\n          \"public_key\": {}{psk_line},\n          \"allowed_ips\": [\"0.0.0.0/0\", \"::/0\"],\n          \"persistent_keepalive_interval\": {keepalive}\n        }}\n      ]\n    }}",
         json_escape(tag),
         json_str_array(&addrs),
         json_escape(&priv_b64),
@@ -862,6 +862,7 @@ mod tests {
         assert!(json.contains("\"action\": \"hijack-dns\""));
         assert!(json.contains("\"default_domain_resolver\": \"dns_local\""));
         assert!(json.contains("\"type\": \"wireguard\""));
+        assert!(!json.contains("\"detour\": \"direct\""));
         assert!(json.contains("\"tag\": \"vpn_sg\""));
         assert!(json.contains(r#"C:\\Program Files\\qBittorrent\\qbittorrent.exe"#));
         assert!(json.contains(r#"C:\\Program Files (x86)\\Steam\\steam.exe"#));
