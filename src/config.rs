@@ -460,15 +460,10 @@ pub fn wintun_dll_path() -> Option<PathBuf> {
     find_bundled_driver_dll("wintun.dll")
 }
 
-pub fn singbox_exe_path() -> Option<PathBuf> {
-    let p = PathBuf::from(PROGRAMDATA_SINGBOX_EXE);
-    p.is_file().then_some(p)
-}
-
+/// Checks service registration via SCM so standard-user processes work even though
+/// `C:\ProgramData\LARP` is ACL-locked to SYSTEM and Administrators.
 pub fn is_singbox_ready() -> bool {
-    singbox_exe_path().is_some()
-        && std::path::Path::new(PROGRAMDATA_WINTUN_DLL).is_file()
-        && crate::scm::query_state(SVC_SINGBOX) != crate::scm::SvcState::Missing
+    crate::scm::query_state(SVC_SINGBOX) != crate::scm::SvcState::Missing
 }
 
 impl AppConfig {

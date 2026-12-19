@@ -1,6 +1,6 @@
 use crate::config::{
-    amneziawg_exe_path, config_path, is_singbox_ready, log_path, openvpn_exe_path,
-    singbox_exe_path, to_wide, warp_cli_path, wireguard_dll_path, wireguard_exe_path,
+    amneziawg_exe_path, config_path, is_singbox_ready, log_path, openvpn_exe_path, to_wide,
+    warp_cli_path, wireguard_dll_path, wireguard_exe_path,
     wintun_dll_path, AppConfig, Mode, APP_VERSION, SVC_CF_WARP, SVC_KILLSWITCH, SVC_MASQUE_WARP,
     SVC_NATIVE_WARP, SVC_SINGBOX,
 };
@@ -181,7 +181,6 @@ pub fn build_diagnostics_report(
     let masque_svc = query_state(SVC_MASQUE_WARP);
     let ks_svc = query_state(SVC_KILLSWITCH);
     let sb_svc = query_state(SVC_SINGBOX);
-    let sb_ok = singbox_exe_path().is_some();
     let sb_ready = is_singbox_ready();
     let wg_dll_ok = wireguard_dll_path().is_some();
     let wt_dll_ok = wintun_dll_path().is_some();
@@ -212,7 +211,7 @@ pub fn build_diagnostics_report(
         ad.locked_apps.len()
     ));
     report.push_str(&format!(
-        "Backends     : NativeWARP={native_warp_svc:?}, Masque443={masque_svc:?}, wg_dll={wg_dll_ok}, wintun_dll={wt_dll_ok}, CloudflareWARP={cf_svc:?}, warp-cli={warp_cli_ok}, wireguard={wg_ok}, openvpn={ovpn_ok}, amneziawg={awg_ok}, sing-box={sb_ok} (svc={sb_svc:?}, ready={sb_ready}), killswitch={ks_svc:?}\n"
+        "Backends     : NativeWARP={native_warp_svc:?}, Masque443={masque_svc:?}, wg_dll={wg_dll_ok}, wintun_dll={wt_dll_ok}, CloudflareWARP={cf_svc:?}, warp-cli={warp_cli_ok}, wireguard={wg_ok}, openvpn={ovpn_ok}, amneziawg={awg_ok}, sing-box={sb_svc:?} (ready={sb_ready}), killswitch={ks_svc:?}\n"
     ));
 
     report.push_str("\n--- Pool Summary (endpoints omitted) ---\n");

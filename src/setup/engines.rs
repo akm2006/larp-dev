@@ -1105,9 +1105,13 @@ pub fn run_install_ovpn_headless() -> Result<(), String> {
     if openvpn_exe_path().is_none() {
         return Err("OpenVPN core executable not found after headless installation".to_string());
     }
-    let _ = remove_openvpn_gui_autorun();
-    append_setup_log("Installed Headless OpenVPN 2.7 DCO (zero GUI or idle services)");
-    notify_running_tray_reload();
+    if crate::config::ovpn_engine_state() == crate::config::OvpnEngineState::GuiBloatPresent {
+        run_optimize_ovpn()?;
+    } else {
+        let _ = remove_openvpn_gui_autorun();
+        append_setup_log("Installed Headless OpenVPN 2.7 DCO (zero GUI or idle services)");
+        notify_running_tray_reload();
+    }
     Ok(())
 }
 
@@ -1354,9 +1358,9 @@ pub fn run_rescan_warp() -> Result<(), String> {
             set_native_warp_endpoint(ep)?;
             if start_service_and_wait(SVC_NATIVE_WARP, Duration::from_secs(6)).is_ok() {
                 let mut verified_colo: Option<String> = None;
-                for delay_ms in [350u64, 450] {
+                for delay_ms in [700u64, 800] {
                     std::thread::sleep(Duration::from_millis(delay_ms));
-                    if let Some(trace) = crate::probe::probe_trace_fast_ip(1800) {
+                    if let Some(trace) = crate::probe::probe_trace_fast_ip(2200) {
                         if matches!(trace.warp.as_str(), "on" | "plus") {
                             verified_colo = Some(trace.colo);
                             break;
