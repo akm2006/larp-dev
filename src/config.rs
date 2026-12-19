@@ -109,15 +109,6 @@ impl WarpTransport {
             WarpTransport::OfficialSvc => "Official App",
         }
     }
-
-    pub fn next(self) -> Self {
-        match self {
-            WarpTransport::Auto => WarpTransport::KernelWg,
-            WarpTransport::KernelWg => WarpTransport::Masque443,
-            WarpTransport::Masque443 => WarpTransport::OfficialSvc,
-            WarpTransport::OfficialSvc => WarpTransport::Auto,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

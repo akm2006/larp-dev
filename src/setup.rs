@@ -731,17 +731,37 @@ pub fn sanitize_openvpn_conf(
     ))
 }
 
-/// Validates a path inside a `.zip` archive to block Zip-Slip traversal and absolute paths.
-pub fn is_safe_zip_entry_name(entry: &str) -> bool {
+/// Validates a relative path inside a `.zip` archive to block Zip-Slip traversal and absolute paths.
+pub fn is_safe_zip_relative_path(entry: &str) -> bool {
     let t = entry.trim();
     if t.is_empty() || t.starts_with('/') || t.starts_with('\\') || t.contains(':') {
         return false;
     }
-    if t.split(['/', '\\']).any(|seg| seg == ".." || seg == ".") {
+    !t.split(['/', '\\']).any(|seg| seg == ".." || seg == ".")
+}
+
+/// Validates a VPN profile path inside a `.zip` archive (`.conf`, `.wg`, or `.ovpn`).
+pub fn is_safe_zip_entry_name(entry: &str) -> bool {
+    if !is_safe_zip_relative_path(entry) {
         return false;
     }
-    let low = t.to_ascii_lowercase();
+    let low = entry.trim().to_ascii_lowercase();
     low.ends_with(".conf") || low.ends_with(".wg") || low.ends_with(".ovpn")
+}
+
+/// Finds the single safe `sing-box.exe` entry in a `tar -tf` listing of the official archive.
+pub fn find_singbox_exe_entry(tar_listing: &str) -> Option<String> {
+    tar_listing
+        .lines()
+        .map(str::trim)
+        .find(|entry| {
+            is_safe_zip_relative_path(entry)
+                && entry
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("sing-box.exe"))
+        })
+        .map(str::to_string)
 }
 
 struct TempExtractDir(PathBuf);
@@ -1296,6 +1316,13 @@ fn sync_file_atomically(src: &Path, dst: &Path) -> Result<(), String> {
 const HKLM_LARP_KEY: &str = r"SOFTWARE\LARP";
 const SVC_HOST_SHA_VAL: &str = "SvcHostSha256";
 const LAST_WARP_SCAN_VAL: &str = "LastWarpScan";
+const LAST_SETUP_ERR_VAL: &str = "LastSetupError";
+
+pub fn last_setup_error() -> Option<String> {
+    read_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_SETUP_ERR_VAL))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 pub fn last_warp_scan_summary() -> Option<String> {
     read_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_WARP_SCAN_VAL))
@@ -1329,6 +1356,7 @@ fn sync_locked_service_host_binary(_pd_dir: &Path) -> Result<PathBuf, String> {
 pub fn is_service_host_outdated() -> bool {
     let pool = load_vpn_pool_from(&vpn_pool_path());
     let has_larp_hosted = [
+        SVC_SINGBOX,
         SVC_NATIVE_WARP,
         SVC_NATIVE_WARP_SEC,
         SVC_MASQUE_WARP,
@@ -1361,6 +1389,7 @@ pub fn run_sync_service_host(pool_path: &Path) -> Result<(), String> {
     let pd_dir = ensure_locked_programdata_dir()?;
     let pool = load_vpn_pool_from(pool_path);
     let mut candidates: Vec<String> = vec![
+        SVC_SINGBOX.to_string(),
         SVC_NATIVE_WARP_SEC.to_string(),
         SVC_NATIVE_WARP.to_string(),
         SVC_MASQUE_WARP.to_string(),
@@ -3093,18 +3122,22 @@ pub fn extract_latest_singbox_zip_asset(json: &str) -> Option<(String, Option<St
     None
 }
 
-pub fn run_install_singbox(user_sid: &str, user_data_dir: &Path) -> Result<(), String> {
+pub fn run_install_singbox(
+    user_sid: &str,
+    user_data_dir: &Path,
+    pool_path: &Path,
+) -> Result<(), String> {
     if !is_valid_user_sid(user_sid) {
         return Err(format!("Invalid user SID: {user_sid}"));
     }
+    let _maint = MaintenanceGuard::enter();
     let pd_dir = ensure_locked_programdata_dir()?;
-    let svc_host = sync_locked_service_host_binary(&pd_dir)?;
     let tmp_dir = pd_dir.join("tmp");
     fs::create_dir_all(&tmp_dir)
         .map_err(|e| format!("Failed creating staging dir {}: {e}", tmp_dir.display()))?;
     let tar_exe = Path::new(r"C:\Windows\System32\tar.exe");
 
-    // 1. Ensure signed wintun.dll is present inside C:\ProgramData\LARP
+    // 1. Ensure signed wintun.dll is present inside C:\ProgramData\LARP (keep tunnel alive!)
     let wintun_dst = Path::new(PROGRAMDATA_WINTUN_DLL);
     if !wintun_dst.is_file() {
         let wt_zip = tmp_dir.join("larp_wintun.zip");
@@ -3156,18 +3189,8 @@ pub fn run_install_singbox(user_sid: &str, user_data_dir: &Path) -> Result<(), S
     }
 
     let list_out = run_hidden(tar_exe, &["-tf", &sb_zip.to_string_lossy()])?;
-    let exe_entry = list_out
-        .lines()
-        .map(str::trim)
-        .find(|entry| {
-            is_safe_zip_entry_name(entry)
-                && entry
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("sing-box.exe"))
-        })
-        .ok_or_else(|| "sing-box.exe not found inside official release archive".to_string())?
-        .to_string();
+    let exe_entry = find_singbox_exe_entry(&list_out)
+        .ok_or_else(|| "sing-box.exe not found inside official release archive".to_string())?;
 
     let ext_dir = tmp_dir.join("larp_singbox_ext");
     let _ext_guard = TempExtractDir(ext_dir.clone());
@@ -3190,6 +3213,12 @@ pub fn run_install_singbox(user_sid: &str, user_data_dir: &Path) -> Result<(), S
     }
     // Sanity-check the downloaded binary runs cleanly before installing
     let _ = run_hidden(&extracted_exe, &["version"])?;
+
+    // 3. Hot-swap larp-svc.exe safely if outdated or missing (stop running hosts briefly, then restart)
+    let svc_host = PathBuf::from(PROGRAMDATA_SVC_EXE);
+    if !svc_host.is_file() || is_service_host_outdated() {
+        run_sync_service_host(pool_path)?;
+    }
 
     if matches!(
         query_state(SVC_SINGBOX),
@@ -4160,7 +4189,7 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
                     .or_else(|| resolved_pool.parent())
                     .map(Path::to_path_buf)
                     .unwrap_or_else(app_data_dir);
-                run_install_singbox(sid, &user_dir)
+                run_install_singbox(sid, &user_dir, &resolved_pool)
             }
             None => Err("User SID unavailable for sing-box install".to_string()),
         }
@@ -4183,8 +4212,13 @@ pub fn try_handle_cli() -> Option<CliStartupAction> {
     };
 
     match res {
-        Ok(()) => Some(CliStartupAction::Exit(0)),
+        Ok(()) => {
+            let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_SETUP_ERR_VAL), "");
+            Some(CliStartupAction::Exit(0))
+        }
         Err(e) => {
+            let short: String = e.chars().take(220).collect();
+            let _ = set_reg_sz(HKEY_LOCAL_MACHINE, HKLM_LARP_KEY, Some(LAST_SETUP_ERR_VAL), &short);
             append_setup_log(&format!("CLI setup error: {e}"));
             eprintln!("LARP setup error: {e}");
             Some(CliStartupAction::Exit(1))
@@ -4520,6 +4554,12 @@ mod tests {
             sha.as_deref(),
             Some("d7511909646e200c4e37ca518755d9c111d890eb41db7314e88c92c5f8005a77")
         );
+        let listing = "sing-box-1.14.10-windows-amd64/LICENSE\n../sing-box.exe\n/sing-box.exe\nsing-box-1.14.10-windows-amd64/sing-box.exe\n";
+        assert_eq!(
+            find_singbox_exe_entry(listing).as_deref(),
+            Some("sing-box-1.14.10-windows-amd64/sing-box.exe")
+        );
+        assert_eq!(find_singbox_exe_entry("../sing-box.exe\n/sing-box.exe\n"), None);
     }
 
     #[test]

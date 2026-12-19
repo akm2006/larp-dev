@@ -38,15 +38,6 @@ impl AdaptivePlane {
             AdaptivePlane::Vpn => "VPN",
         }
     }
-
-    pub fn next(self) -> Self {
-        match self {
-            AdaptivePlane::Direct => AdaptivePlane::DpiDirect,
-            AdaptivePlane::DpiDirect => AdaptivePlane::Warp,
-            AdaptivePlane::Warp => AdaptivePlane::Vpn,
-            AdaptivePlane::Vpn => AdaptivePlane::Direct,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,11 +466,12 @@ impl AdaptiveConfig {
         exe_path: &str,
         plane: Option<AdaptivePlane>,
         target_vpn: Option<String>,
-    ) {
+    ) -> bool {
         let norm = crate::apps::normalize_slashes(exe_path);
         if norm.is_empty() {
-            return;
+            return false;
         }
+        let mut cleared_lock = false;
         let pos = self
             .app_rules
             .iter()
@@ -491,6 +483,13 @@ impl AdaptiveConfig {
                 }
             }
             Some(p) => {
+                if matches!(p, AdaptivePlane::Direct | AdaptivePlane::DpiDirect) {
+                    let before = self.locked_apps.len();
+                    self.locked_apps.retain(|existing| {
+                        !crate::apps::normalize_slashes(existing).eq_ignore_ascii_case(&norm)
+                    });
+                    cleared_lock = self.locked_apps.len() < before;
+                }
                 let target = if p == AdaptivePlane::Vpn {
                     target_vpn.as_deref().and_then(normalize_vpn_target)
                 } else {
@@ -509,6 +508,33 @@ impl AdaptiveConfig {
                 }
             }
         }
+        cleared_lock
+    }
+
+    /// Toggles per-app Leak Lock for `exe_path`, returning `(now_locked, cleared_direct)`.
+    /// Locking an app with a conflicting `Direct`/`DpiDirect` route clears that route so
+    /// the app is never both forced Direct and firewall-blocked on Direct ISP.
+    pub fn toggle_app_lock(&mut self, exe_path: &str) -> (bool, bool) {
+        let norm = crate::apps::normalize_slashes(exe_path);
+        if norm.is_empty() {
+            return (false, false);
+        }
+        if let Some(pos) = self
+            .locked_apps
+            .iter()
+            .position(|existing| crate::apps::normalize_slashes(existing).eq_ignore_ascii_case(&norm))
+        {
+            self.locked_apps.remove(pos);
+            return (false, false);
+        }
+        self.locked_apps.push(norm.clone());
+        let before = self.app_rules.len();
+        self.app_rules.retain(|r| {
+            !(crate::apps::normalize_slashes(&r.exe_path).eq_ignore_ascii_case(&norm)
+                && matches!(r.plane, AdaptivePlane::Direct | AdaptivePlane::DpiDirect))
+        });
+        let cleared_direct = self.app_rules.len() < before;
+        (true, cleared_direct)
     }
 
     pub fn needs_lane(&self, plane: AdaptivePlane) -> bool {
@@ -675,6 +701,19 @@ impl AdaptiveConfig {
         }
         if !saw_packs && text.trim().is_empty() {
             return Self::default();
+        }
+        // Self-heal contradictory Direct route + Leak Lock entries from older files.
+        let direct_apps: Vec<String> = cfg
+            .app_rules
+            .iter()
+            .filter(|r| matches!(r.plane, AdaptivePlane::Direct | AdaptivePlane::DpiDirect))
+            .map(|r| crate::apps::normalize_slashes(&r.exe_path).to_ascii_lowercase())
+            .collect();
+        if !direct_apps.is_empty() {
+            cfg.locked_apps.retain(|p| {
+                let low = crate::apps::normalize_slashes(p).to_ascii_lowercase();
+                !direct_apps.iter().any(|d| d == &low)
+            });
         }
         cfg
     }
@@ -1057,5 +1096,38 @@ mod tests {
 
         cfg.set_app_rule(r"C:\Program Files\Discord\Discord.exe", None, None);
         assert!(!cfg.needs_lane(AdaptivePlane::Warp));
+    }
+
+    #[test]
+    fn enforces_direct_and_leak_lock_mutual_exclusion() {
+        let app = r"C:\Program Files\NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe";
+        let mut cfg = AdaptiveConfig::default();
+
+        // Locking a Direct app clears Direct route back to Auto
+        assert!(!cfg.set_app_rule(app, Some(AdaptivePlane::Direct), None));
+        let (locked, cleared_direct) = cfg.toggle_app_lock(app);
+        assert!(locked);
+        assert!(cleared_direct);
+        assert!(cfg.app_rule_for(app).is_none());
+        assert_eq!(cfg.locked_apps.len(), 1);
+
+        // Setting Direct clears Leak Lock
+        assert!(cfg.set_app_rule(app, Some(AdaptivePlane::Direct), None));
+        assert!(cfg.locked_apps.is_empty());
+        assert_eq!(cfg.app_rule_for(app).map(|r| r.plane), Some(AdaptivePlane::Direct));
+
+        // WARP & VPN can coexist with Leak Lock
+        assert!(!cfg.set_app_rule(app, Some(AdaptivePlane::Warp), None));
+        let (locked_warp, cleared_warp) = cfg.toggle_app_lock(app);
+        assert!(locked_warp);
+        assert!(!cleared_warp);
+        assert_eq!(cfg.app_rule_for(app).map(|r| r.plane), Some(AdaptivePlane::Warp));
+        assert_eq!(cfg.locked_apps.len(), 1);
+
+        // Parsing contradictory legacy ini self-heals by dropping Leak Lock on Direct app
+        let raw = format!("enabled=1\napp_rule={app}|direct\nlock_app={app}\n");
+        let parsed = AdaptiveConfig::parse(&raw);
+        assert_eq!(parsed.app_rule_for(app).map(|r| r.plane), Some(AdaptivePlane::Direct));
+        assert!(parsed.locked_apps.is_empty());
     }
 }

@@ -676,6 +676,64 @@ pub unsafe fn draw_fluent_button(
     }
 }
 
+/// Fluent 2 ComboBox / dropdown selector with optional status dot and trailing chevron.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_fluent_dropdown(
+    cv: &mut DibCanvas,
+    rc: RECT,
+    label: &str,
+    dot_color: Option<u32>,
+    hovered: bool,
+    pressed: bool,
+    disabled: bool,
+    dpi: u32,
+    font: HFONT,
+    pal: FluentPalette,
+) {
+    let r = s(4, dpi) as f32;
+    let sheen = if pal.dark && !disabled { 0.08 } else { 0.0 };
+    let (bg, border, fg) = if disabled {
+        (pal.layer, pal.stroke, pal.text_muted)
+    } else if pressed {
+        (pal.card_pressed, pal.stroke, pal.text_sec)
+    } else if hovered {
+        (pal.card_hover, pal.stroke_strong, pal.text)
+    } else {
+        (pal.card, pal.stroke, pal.text)
+    };
+    cv.round_box(rc, r, bg, border, 1.0, sheen);
+
+    let mid_y = (rc.top + rc.bottom) / 2;
+    let text_left = if let Some(col) = dot_color {
+        draw_status_dot(cv, rc.left + s(11, dpi), mid_y, s(6, dpi), col);
+        rc.left + s(20, dpi)
+    } else {
+        rc.left + s(10, dpi)
+    };
+    let text_w = (rc.right - s(22, dpi) - text_left).max(8);
+    cv.text_line(
+        RECT {
+            left: text_left,
+            top: rc.top,
+            right: text_left + text_w,
+            bottom: rc.bottom,
+        },
+        label,
+        fg,
+        font,
+        0,
+    );
+    draw_glyph(
+        cv,
+        rc.right - s(11, dpi),
+        mid_y,
+        s(9, dpi),
+        GlyphKind::ChevronDown,
+        if disabled { pal.text_muted } else { pal.text_sec },
+        dpi,
+    );
+}
+
 /// Authentic anti-aliased WinUI 3 ToggleSwitch (40 x 20 DIPs, stretches thumb slightly on press).
 pub unsafe fn draw_toggle_switch(
     cv: &mut DibCanvas,
