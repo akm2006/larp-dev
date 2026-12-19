@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -691,6 +691,22 @@ fn is_startup_approved_disabled() -> bool {
     }
 }
 
+fn parse_autostart_exe_path(raw: &str) -> &str {
+    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = after_quote.find('"') {
+            return after_quote[..end_quote].trim();
+        }
+        return after_quote.trim();
+    }
+    if let Some(pos) = trimmed.find(|c: char| c.is_whitespace()) {
+        // Keep full path if it itself exists? Pure helper checks common unquoted exe+args split.
+        // If no args are present, trimmed has no whitespace and is returned whole.
+        return trimmed[..pos].trim();
+    }
+    trimmed
+}
+
 pub fn is_autostart_enabled() -> bool {
     if is_startup_approved_disabled() {
         return false;
@@ -710,10 +726,44 @@ pub fn is_autostart_enabled() -> bool {
             return false;
         }
         let val_name = to_wide(VALUE_NAME);
-        let exists =
-            RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).is_ok();
+        let mut byte_len: u32 = 0;
+        let mut val_type = REG_VALUE_TYPE::default();
+        let valid = if RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+        .is_ok()
+            && byte_len >= 2
+            && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+        {
+            let mut wbuf = vec![0u16; (byte_len as usize).div_ceil(2)];
+            let mut actual_len = (wbuf.len() * std::mem::size_of::<u16>()) as u32;
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                None,
+                Some(wbuf.as_mut_ptr() as *mut u8),
+                Some(&mut actual_len),
+            )
+            .is_ok()
+            {
+                let u16_len = (actual_len as usize / 2).min(wbuf.len());
+                let raw = String::from_utf16_lossy(&wbuf[..u16_len]);
+                let exe = parse_autostart_exe_path(&raw);
+                !exe.is_empty() && std::path::Path::new(exe).is_file()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let _ = RegCloseKey(hkey);
-        exists
+        valid
     }
 }
 
@@ -863,5 +913,26 @@ mod tests {
         assert_eq!(classify_awg_state(false, true), AwgEngineState::NotInstalled);
         assert_eq!(classify_awg_state(true, true), AwgEngineState::ManagerBloatPresent);
         assert_eq!(classify_awg_state(true, false), AwgEngineState::HeadlessReady);
+    }
+
+    #[test]
+    fn parses_autostart_exe_paths() {
+        assert_eq!(
+            parse_autostart_exe_path("\"C:\\Program Files\\LARP\\larp.exe\"\0"),
+            "C:\\Program Files\\LARP\\larp.exe"
+        );
+        assert_eq!(
+            parse_autostart_exe_path("  \"C:\\Users\\User\\AppData\\Local\\LARP\\larp.exe\" --minimized  \0\0"),
+            "C:\\Users\\User\\AppData\\Local\\LARP\\larp.exe"
+        );
+        assert_eq!(
+            parse_autostart_exe_path("C:\\LARP\\larp.exe\0"),
+            "C:\\LARP\\larp.exe"
+        );
+        assert_eq!(
+            parse_autostart_exe_path("C:\\LARP\\larp.exe --tray"),
+            "C:\\LARP\\larp.exe"
+        );
+        assert_eq!(parse_autostart_exe_path("  \0\0  "), "");
     }
 }

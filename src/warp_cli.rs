@@ -1,4 +1,4 @@
-use crate::config::{warp_cli_path, SVC_CF_WARP};
+use crate::config::{log_line, warp_cli_path, SVC_CF_WARP};
 use crate::scm::{query_state, start_service_and_wait, stop_service_and_wait, SvcState};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -107,6 +107,32 @@ fn ensure_warp_registered() -> Result<(), String> {
     Ok(())
 }
 
+fn is_access_denied_err(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("access denied") || low.contains("access is denied") || low.contains("0x80070005")
+}
+
+/// Resolves the result of stopping the official CloudflareWARP service.
+/// Returns `Ok(true)` when the service stopped cleanly, `Ok(false)` when stopping
+/// was denied by the service DACL but the tunnel itself is confirmed disconnected
+/// (safe to leave idle), or `Err(...)` otherwise.
+fn resolve_official_warp_stop_result(
+    stop_res: Result<(), String>,
+    cli_state_after: Option<WarpCliState>,
+) -> Result<bool, String> {
+    match stop_res {
+        Ok(()) => Ok(true),
+        Err(e) if is_access_denied_err(&e) => {
+            if cli_state_after == Some(WarpCliState::Disconnected) {
+                Ok(false)
+            } else {
+                Err("WARP_LOCKED".to_string())
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn connect_official_warp(cancel_gen: &AtomicU64, my_gen: u64) -> Result<(), String> {
     if warp_cli_path().is_none() || query_state(SVC_CF_WARP) == SvcState::Missing {
         return Err("Cloudflare WARP is not installed".to_string());
@@ -115,13 +141,15 @@ pub fn connect_official_warp(cancel_gen: &AtomicU64, my_gen: u64) -> Result<(), 
         return Err("CANCELLED".to_string());
     }
 
-    start_service_and_wait(SVC_CF_WARP, Duration::from_secs(12)).map_err(|e| {
-        if e.contains("access denied") || e.contains("0x80070005") {
-            "WARP_LOCKED".to_string()
-        } else {
-            e
-        }
-    })?;
+    if query_state(SVC_CF_WARP) != SvcState::Running {
+        start_service_and_wait(SVC_CF_WARP, Duration::from_secs(12)).map_err(|e| {
+            if is_access_denied_err(&e) {
+                "WARP_LOCKED".to_string()
+            } else {
+                e
+            }
+        })?;
+    }
 
     let ipc_start = Instant::now();
     let mut current = WarpCliState::Unknown;
@@ -195,26 +223,33 @@ pub fn disconnect_and_stop_official_warp() -> Result<(), String> {
         return Ok(());
     }
 
-    if let Ok(cli_st) = query_warp_status() {
-        if cli_st != WarpCliState::Disconnected {
-            let _ = run_warp_cli(&["disconnect"], Duration::from_secs(5));
-            let wait_start = Instant::now();
-            while wait_start.elapsed() < Duration::from_secs(4) {
-                if let Ok(WarpCliState::Disconnected) = query_warp_status() {
+    let mut cli_st = query_warp_status().ok();
+    if cli_st != Some(WarpCliState::Disconnected) {
+        let _ = run_warp_cli(&["disconnect"], Duration::from_secs(5));
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(4) {
+            if let Ok(next_st) = query_warp_status() {
+                cli_st = Some(next_st);
+                if next_st == WarpCliState::Disconnected {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(250));
             }
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 
-    stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(12)).map_err(|e| {
-        if e.contains("access denied") || e.contains("0x80070005") {
-            "WARP_LOCKED".to_string()
-        } else {
-            e
+    let stop_res = stop_service_and_wait(SVC_CF_WARP, Duration::from_secs(12));
+    let state_after = match &stop_res {
+        Err(e) if is_access_denied_err(e) => query_warp_status().ok().or(cli_st),
+        _ => cli_st,
+    };
+    match resolve_official_warp_stop_result(stop_res, state_after)? {
+        true => Ok(()),
+        false => {
+            log_line("CloudflareWARP tunnel is disconnected; leaving idle service running (service stop requires admin unlock)");
+            Ok(())
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -243,5 +278,50 @@ mod tests {
             "Status update: Disconnected\nReason: Registration Missing"
         ));
         assert!(!needs_warp_registration("Status update: Connected"));
+    }
+
+    #[test]
+    fn resolves_official_warp_stop_when_service_is_locked() {
+        assert!(is_access_denied_err("Access is denied. (0x80070005)"));
+        assert!(is_access_denied_err("ACCESS DENIED"));
+        assert!(is_access_denied_err("OpenServiceW failed: 0x80070005"));
+        assert!(!is_access_denied_err("Service stop timed out"));
+
+        assert_eq!(
+            resolve_official_warp_stop_result(Ok(()), Some(WarpCliState::Disconnected)),
+            Ok(true)
+        );
+        assert_eq!(
+            resolve_official_warp_stop_result(
+                Err("Access is denied.".to_string()),
+                Some(WarpCliState::Disconnected)
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_official_warp_stop_result(
+                Err("open service failed: access denied (0x80070005)".to_string()),
+                Some(WarpCliState::Connected)
+            ),
+            Err("WARP_LOCKED".to_string())
+        );
+        assert_eq!(
+            resolve_official_warp_stop_result(
+                Err("Access is denied.".to_string()),
+                Some(WarpCliState::Connecting)
+            ),
+            Err("WARP_LOCKED".to_string())
+        );
+        assert_eq!(
+            resolve_official_warp_stop_result(Err("Access is denied.".to_string()), None),
+            Err("WARP_LOCKED".to_string())
+        );
+        assert_eq!(
+            resolve_official_warp_stop_result(
+                Err("Service stop timed out".to_string()),
+                Some(WarpCliState::Disconnected)
+            ),
+            Err("Service stop timed out".to_string())
+        );
     }
 }

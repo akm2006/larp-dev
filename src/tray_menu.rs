@@ -164,7 +164,9 @@ pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
         st.config.kill_switch && query_state(SVC_KILLSWITCH) == SvcState::Running;
     let warp_transport_tag = if query_state(SVC_MASQUE_WARP) == SvcState::Running {
         "Connected via HTTPS".to_string()
-    } else if query_state(SVC_CF_WARP) == SvcState::Running {
+    } else if query_state(SVC_NATIVE_WARP) == SvcState::Running {
+        "Fast everyday privacy".to_string()
+    } else if st.active_mode == Mode::Warp && query_state(SVC_CF_WARP) == SvcState::Running {
         "Official Cloudflare app".to_string()
     } else {
         "Fast everyday privacy".to_string()
