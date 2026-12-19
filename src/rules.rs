@@ -687,14 +687,13 @@ impl AdaptiveConfig {
                         }
                     }
                 }
-                "lock_app" => {
+                "lock_app"
                     if !val.is_empty()
                         && val.len() <= 260
                         && !val.bytes().any(|b| b.is_ascii_control())
-                        && !cfg.locked_apps.iter().any(|p| p.eq_ignore_ascii_case(val))
-                    {
-                        cfg.locked_apps.push(val.to_string());
-                    }
+                        && !cfg.locked_apps.iter().any(|p| p.eq_ignore_ascii_case(val)) =>
+                {
+                    cfg.locked_apps.push(val.to_string());
                 }
                 _ => {}
             }

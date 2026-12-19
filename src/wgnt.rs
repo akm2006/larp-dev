@@ -218,7 +218,7 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
         return Err("Invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0]).ok_or_else(|| "Invalid base64 char".to_string())?;
         let b = val(chunk[1]).ok_or_else(|| "Invalid base64 char".to_string())?;
         out.push((a << 2) | (b >> 4));

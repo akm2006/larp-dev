@@ -592,9 +592,23 @@ impl AdaptiveRouter {
                         if stop_c.load(Ordering::SeqCst) {
                             break;
                         }
-                        if sessions.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                            (n < 256).then_some(n + 1)
-                        }).is_err() {
+                        let mut cur = sessions.load(Ordering::Relaxed);
+                        let mut acquired = false;
+                        while cur < 256 {
+                            match sessions.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => {
+                                    acquired = true;
+                                    break;
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                        if !acquired {
                             proxy_error(&mut client, "503 Service Unavailable");
                             continue;
                         }
