@@ -895,16 +895,6 @@ pub(super) fn provision_warp_services(user_sid: &str, license_key: Option<&str>,
         )?;
     }
     append_setup_log(&format!("Provisioned Native WARP + MASQUE :443 for {user_sid}"));
-    if (renew
-        || license_key.is_some()
-        || account.wg_endpoint == "engage.cloudflareclient.com:2408")
-        && !has_running_non_warp_tunnel(&pd_dir)
-    {
-        match probe_and_select_warp_edge(12, 4, true) {
-            Ok(summary) => append_setup_log(&format!("Auto-selected local {summary}")),
-            Err(msg) => append_setup_log(&format!("Auto local WARP edge check skipped/fallback: {msg}")),
-        }
-    }
     Ok(())
 }
 
@@ -1345,49 +1335,6 @@ pub fn run_optimize_awg() -> Result<(), String> {
     append_setup_log("Removed AmneziaWGManager idle service cleanly");
     notify_running_tray_reload();
     Ok(())
-}
-
-fn has_running_non_warp_tunnel(pd_dir: &Path) -> bool {
-    if query_state(SVC_CF_WARP) == SvcState::Running
-        || query_state(SVC_SINGBOX) == SvcState::Running
-    {
-        return true;
-    }
-    let Ok(entries) = fs::read_dir(pd_dir) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with("larp_") || name_str.eq_ignore_ascii_case("larp_warp.conf") {
-            continue;
-        }
-        let stem = if let Some(s) = name_str.strip_suffix(".conf") {
-            s
-        } else if let Some(s) = name_str.strip_suffix(".ovpn") {
-            s
-        } else {
-            continue;
-        };
-        if [
-            TunnelEngine::NativeWg,
-            TunnelEngine::WireGuard,
-            TunnelEngine::OpenVpn,
-            TunnelEngine::AmneziaWg,
-        ]
-        .into_iter()
-        .any(|engine| {
-            matches!(
-                query_state(&service_name_for(engine, stem)),
-                SvcState::Running | SvcState::Pending
-            )
-        }) {
-            return true;
-        }
-    }
-    false
 }
 
 fn probe_and_select_warp_edge(

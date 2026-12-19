@@ -63,6 +63,8 @@ fn main() {
     let status = Command::new(&rc_exe)
         .args([
             "/nologo",
+            "/c",
+            "65001",
             "/fo",
             res_path.to_str().expect("res_path utf8"),
             "assets/larp.rc",

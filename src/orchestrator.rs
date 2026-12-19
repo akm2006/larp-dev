@@ -1571,18 +1571,27 @@ pub(crate) fn connect_warp_transport(
             let verified = if service == SVC_CF_WARP {
                 probe_trace().is_some_and(|trace| matches!(trace.warp.as_str(), "on" | "plus"))
             } else {
-                let deadline = Instant::now() + Duration::from_secs(6);
+                let deadline = Instant::now() + Duration::from_secs(5);
                 let mut ok = false;
-                for attempt in 0..5 {
+                for attempt in 0..3 {
                     if is_cancelled(ctx, gen) {
                         break;
                     }
-                    let delay = Duration::from_millis(if attempt == 0 { 300 } else { 700 });
+                    let delay = Duration::from_millis(match attempt {
+                        0 => 300,
+                        1 => 500,
+                        _ => 400,
+                    });
                     std::thread::sleep(delay);
                     if is_cancelled(ctx, gen) {
                         break;
                     }
-                    if probe_trace().is_some_and(|trace| matches!(trace.warp.as_str(), "on" | "plus")) {
+                    let hit = if attempt < 2 {
+                        crate::probe::probe_trace_fast_ip(1800)
+                    } else {
+                        probe_trace()
+                    };
+                    if hit.is_some_and(|trace| matches!(trace.warp.as_str(), "on" | "plus")) {
                         ok = true;
                         break;
                     }
