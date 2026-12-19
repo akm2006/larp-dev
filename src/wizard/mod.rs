@@ -247,6 +247,7 @@ pub struct WizardState {
     pub apps_filter_locked_only: bool,
     pub apps_search: String,
     pub apps_dirty: bool,
+    pub applied_locked_apps: Vec<String>,
     pub pool: Vec<VpnServer>,
     pub existing_pool_count: usize,
     pub pool_rtts: HashMap<String, Option<u32>>,
@@ -293,6 +294,8 @@ impl WizardState {
             ThemeMode::System => !is_system_apps_light_theme(),
         };
 
+        let adaptive = AdaptiveConfig::load();
+        let applied_locked_apps = adaptive.locked_apps.clone();
         Self {
             step: if cfg.setup_completed {
                 WizardStep::Overview
@@ -320,7 +323,7 @@ impl WizardState {
             legacy_idle_services,
             killswitch_installed,
             file_assoc_enabled: are_file_associations_registered(),
-            adaptive: AdaptiveConfig::load(),
+            adaptive,
             custom_page: 0,
             recent_page: 0,
             recent_cache: snapshot_recent_adaptive_routes(),
@@ -330,6 +333,7 @@ impl WizardState {
             apps_filter_locked_only: false,
             apps_search: String::new(),
             apps_dirty: false,
+            applied_locked_apps,
             pool,
             existing_pool_count,
             pool_rtts: HashMap::new(),
@@ -858,6 +862,9 @@ unsafe extern "system" fn wizard_wnd_proc(
         WM_KEYDOWN => {
             if !ptr.is_null() {
                 let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 && (lparam.0 & (1 << 30)) != 0 {
+                    return LRESULT(0);
+                }
                 if (*ptr).active_info.is_some() {
                     if vk == VK_ESCAPE.0 || vk == VK_RETURN.0 {
                         (*ptr).active_info = None;
@@ -895,11 +902,20 @@ unsafe extern "system" fn wizard_wnd_proc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xffff) != 0 && !ptr.is_null() {
-                let cfg = AppConfig::load();
-                (*ptr).state.refresh_live(&cfg);
-                apply_fluent_dwm_chrome(hwnd, (*ptr).state.dark, false);
-                let _ = InvalidateRect(hwnd, None, false);
+            if !ptr.is_null() {
+                if (wparam.0 & 0xffff) == 0 {
+                    if (*ptr).active_info.is_some() {
+                        (*ptr).active_info = None;
+                        (*ptr).hovered = None;
+                        (*ptr).pressed = None;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else {
+                    let cfg = AppConfig::load();
+                    (*ptr).state.refresh_live(&cfg);
+                    apply_fluent_dwm_chrome(hwnd, (*ptr).state.dark, false);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -945,6 +961,7 @@ unsafe extern "system" fn wizard_wnd_proc(
                             }
                             (Ok(0), HitId::SyncServiceHost) => ("Service host binary updated to match LARP.".to_string(), false),
                             (Ok(0), HitId::AppApplyFirewall) => {
+                                d.state.applied_locked_apps = d.state.adaptive.locked_apps.clone();
                                 d.state.apps_dirty = false;
                                 ("App filter applied to Windows Firewall.".to_string(), false)
                             }
@@ -1205,6 +1222,13 @@ pub fn show_setup_wizard(cfg: &AppConfig, notify_hwnd_raw: isize, notify_msg: u3
     show_manager_tab(cfg, tab, Vec::new(), notify_hwnd_raw, notify_msg);
 }
 
+pub(super) fn locked_apps_differ(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    a.iter().any(|item| !b.iter().any(|other| item.eq_ignore_ascii_case(other)))
+}
+
 pub fn should_auto_open_wizard(cfg: &AppConfig, pool_len: usize, force_flag: bool) -> bool {
     force_flag || (!cfg.setup_completed && pool_len == 0 && !can_control_warp_without_admin())
 }
@@ -1247,6 +1271,7 @@ mod tests {
             apps_filter_locked_only: false,
             apps_search: String::new(),
             apps_dirty: false,
+            applied_locked_apps: Vec::new(),
             pool: Vec::new(),
             existing_pool_count: 0,
             pool_rtts: HashMap::new(),
@@ -1461,5 +1486,19 @@ mod tests {
             assert!(!title.trim().is_empty(), "empty title for {topic:?}");
             assert!(body.trim().len() >= 40, "body too short for {topic:?}");
         }
+    }
+
+    #[test]
+    fn compares_locked_apps_case_insensitively() {
+        assert!(!locked_apps_differ(&[], &[]));
+        assert!(!locked_apps_differ(
+            &["C:\\App\\Foo.exe".into(), "C:\\App\\Bar.exe".into()],
+            &["c:\\app\\bar.exe".into(), "C:\\app\\foo.exe".into()],
+        ));
+        assert!(locked_apps_differ(&["C:\\App\\Foo.exe".into()], &[]));
+        assert!(locked_apps_differ(
+            &["C:\\App\\Foo.exe".into()],
+            &["C:\\App\\Bar.exe".into()],
+        ));
     }
 }

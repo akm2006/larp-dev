@@ -65,7 +65,7 @@ pub(super) fn info_topic_content(topic: InfoTopic) -> (&'static str, &'static st
         ),
         InfoTopic::WarpTransport => (
             "Cloudflare WARP transport",
-            "Controls how built-in Cloudflare WARP connects:\n\n• Auto — tries fast WireGuard first, then falls back to HTTPS :443 (MASQUE) if UDP is blocked\n• WireGuard — lowest latency on open networks\n• MASQUE (:443) — disguises traffic as standard HTTPS for strict firewalls & campus Wi-Fi\n\nUse Scan Edges to pick the lowest-ping Cloudflare server near you.",
+            "Controls how built-in Cloudflare WARP connects:\n\n• Auto — tries fast WireGuard first, then falls back to HTTPS :443 (MASQUE) if UDP is blocked\n• WireGuard — lowest latency on open networks\n• MASQUE (:443) — disguises traffic as standard HTTPS for strict firewalls & campus Wi-Fi\n\nUse Find Fastest to pick the lowest-ping Cloudflare server near you.",
         ),
         InfoTopic::OptionalEngines => (
             "Optional headless engines",

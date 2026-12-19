@@ -704,14 +704,19 @@ pub(super) unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: Hi
             let cleared_lock = next.set_app_rule(&exe_path, next_route, None);
             if save_adaptive_edit(data, next) {
                 if cleared_lock {
-                    data.state.apps_dirty = true;
+                    data.state.apps_dirty = locked_apps_differ(
+                        &data.state.adaptive.locked_apps,
+                        &data.state.applied_locked_apps,
+                    );
                 }
                 let lbl = match next_route {
                     None => "Auto (default)",
                     Some(p) => p.short_label(),
                 };
-                let hint = if cleared_lock {
+                let hint = if cleared_lock && data.state.apps_dirty {
                     " · Removed Leak Lock (conflicts with Direct). Click Apply Lock."
+                } else if cleared_lock {
+                    " · Removed Leak Lock (matches current firewall state)."
                 } else if !data.state.singbox_ready {
                     " · Install TUN above to enforce"
                 } else if !data.state.adaptive.tun_mode {
@@ -729,8 +734,17 @@ pub(super) unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: Hi
             let mut next = data.state.adaptive.clone();
             let (now_locked, cleared_direct) = next.toggle_app_lock(&exe_path);
             if save_adaptive_edit(data, next) {
-                data.state.apps_dirty = true;
-                let msg = if cleared_direct {
+                data.state.apps_dirty = locked_apps_differ(
+                    &data.state.adaptive.locked_apps,
+                    &data.state.applied_locked_apps,
+                );
+                let msg = if !data.state.apps_dirty {
+                    if now_locked {
+                        format!("Locked {name} (matches current Windows Firewall state).")
+                    } else {
+                        format!("Unlocked {name} (matches current Windows Firewall state).")
+                    }
+                } else if cleared_direct {
                     format!("Locked {name} (cleared Direct route — Leak Lock blocks Direct ISP). Click Apply Lock (1 UAC).")
                 } else if now_locked {
                     format!("Locked {name} — click Apply Lock (1 UAC) when ready.")
@@ -788,7 +802,10 @@ pub(super) unsafe fn handle_hit(hwnd: HWND, data: &mut WizardWindowData, hit: Hi
                         next.locked_apps.push(app_str.clone());
                     }
                     if save_adaptive_edit(data, next) {
-                        data.state.apps_dirty = true;
+                        data.state.apps_dirty = locked_apps_differ(
+                            &data.state.adaptive.locked_apps,
+                            &data.state.applied_locked_apps,
+                        );
                         data.state.apps_page = 0;
                         data.state.status_banner = Some((
                             format!("Added {exe_name} — click Apply (1 UAC) to enforce."),

@@ -717,7 +717,7 @@ if data.state.svc_host_outdated {
     let brc = pt(hrc.right - s(12, ctx.dpi) - bw, hy + s(5, ctx.dpi), bw, s(26, ctx.dpi));
     cv.text_line(
         pt(hrc.left + s(28, ctx.dpi), hy + s(9, ctx.dpi), ctx.pane_w - bw - s(48, ctx.dpi), s(18, ctx.dpi)),
-        "Service host binary outdated — sync C:\\ProgramData\\LARP\\larp-svc.exe",
+        "Background service outdated — click Update Service",
         ctx.pal.status_warn,
         ctx.f_small,
         0,
@@ -853,9 +853,9 @@ match data.state.smart_view {
         let pre_h = s(58, ctx.dpi);
         let cur_pre = data.state.adaptive.detected_preset();
         let presets = [
-            (AdaptivePreset::PrivacyFirst, "Balanced Privacy", "WARP default · banks & OTT direct", HitId::PresetPrivacy),
-            (AdaptivePreset::SpeedFirst, "Speed First", "Direct default · AI & dev on WARP", HitId::PresetSpeed),
-            (AdaptivePreset::CustomOnly, "Custom", "Only your rules & selected packs", HitId::PresetCustom),
+            (AdaptivePreset::PrivacyFirst, "Balanced Privacy", "WARP default · banks direct", HitId::PresetPrivacy),
+            (AdaptivePreset::SpeedFirst, "Speed First", "Direct · AI & dev on WARP", HitId::PresetSpeed),
+            (AdaptivePreset::CustomOnly, "Custom", "Your rules & categories", HitId::PresetCustom),
         ];
         for (idx, (pk, title, sub, phit)) in presets.iter().enumerate() {
             let prc = pt(ctx.pane_x + (idx as i32) * (pre_w + pre_gap), pre_y, pre_w, pre_h);
@@ -1042,7 +1042,7 @@ match data.state.smart_view {
         let eng_sub = if !data.state.singbox_ready {
             "Optional plugin · 0 MB when off, ~30 MB when active · routes any TCP/UDP app"
         } else if data.state.adaptive.tun_mode {
-            "Enabled · Smart Routing uses Wintun TUN (stops completely when turned off)"
+            "Active · Routes any app via Wintun TUN (0 MB off)"
         } else {
             "Installed · toggle on to route non-browser apps (games, Discord, torrents)"
         };
@@ -1695,18 +1695,6 @@ if data.state.pool.is_empty() {
     }
 }
 
-if data.state.is_first_run {
-    if let Some((ref msg, is_err)) = data.state.status_banner {
-        cv.text_line(
-            pt(ctx.pane_x, srv_rc.bottom + s(8, ctx.dpi), ctx.pane_w, s(18, ctx.dpi)),
-            msg,
-            if is_err { ctx.pal.status_warn } else { ctx.pal.status_ok },
-            ctx.f_small,
-            0,
-        );
-    }
-}
-
 }
 
 unsafe fn paint_protection_tab(cv: &mut DibCanvas, data: &mut WizardWindowData, ctx: &PaintCtx) {
@@ -1735,7 +1723,7 @@ let startup_lbl = match data.state.opt_startup_mode {
     StartupMode::Warp => "Cloudflare WARP",
     StartupMode::Vpn => "VPN",
     StartupMode::Adaptive => "Smart Routing",
-    StartupMode::Last => "Last Used",
+    StartupMode::Last => "Remember Last",
 };
 let theme_lbl = match data.state.theme_mode {
     ThemeMode::System => "Follow Windows",
@@ -1894,7 +1882,7 @@ let prim_lbl = match data.state.step {
 draw_fluent_button(cv, prim_rc, prim_lbl, crate::fluent::UiState { hovered: data.hovered == Some(HitId::BtnPrimary), pressed: data.pressed == Some(HitId::BtnPrimary), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Accent, dpi: ctx.dpi, font: ctx.f_card, pal: ctx.pal });
 data.hits.push((prim_rc, HitId::BtnPrimary));
 
-match data.state.step {
+let (msg_left, msg_right) = match data.state.step {
     WizardStep::Engines => {
         let skip_rc = pt(ctx.pane_x, btn_y, s(72, ctx.dpi), btn_h);
         draw_fluent_button(cv, skip_rc, "Skip", crate::fluent::UiState { hovered: data.hovered == Some(HitId::BtnSkip), pressed: data.pressed == Some(HitId::BtnSkip), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Subtle, dpi: ctx.dpi, font: ctx.f_body, pal: ctx.pal });
@@ -1903,12 +1891,19 @@ match data.state.step {
         let ref_rc = pt(prim_rc.left - s(8, ctx.dpi) - sec_w, btn_y, sec_w, btn_h);
         draw_fluent_button(cv, ref_rc, "Refresh", crate::fluent::UiState { hovered: data.hovered == Some(HitId::BtnRefresh), pressed: data.pressed == Some(HitId::BtnRefresh), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi: ctx.dpi, font: ctx.f_body, pal: ctx.pal });
         data.hits.push((ref_rc, HitId::BtnRefresh));
+        (skip_rc.right + s(12, ctx.dpi), ref_rc.left - s(12, ctx.dpi))
     }
     WizardStep::Overview | WizardStep::Adaptive | WizardStep::Configure | WizardStep::Rules => {
         let back_rc = pt(ctx.pane_x, btn_y, sec_w, btn_h);
         draw_fluent_button(cv, back_rc, "Back", crate::fluent::UiState { hovered: data.hovered == Some(HitId::BtnBack), pressed: data.pressed == Some(HitId::BtnBack), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi: ctx.dpi, font: ctx.f_body, pal: ctx.pal });
         data.hits.push((back_rc, HitId::BtnBack));
+        (back_rc.right + s(12, ctx.dpi), prim_rc.left - s(12, ctx.dpi))
     }
+};
+if let Some((message, is_error)) = &data.state.status_banner {
+    let status_color = if *is_error { ctx.pal.status_warn } else { ctx.pal.status_ok };
+    let msg_w = (msg_right - msg_left).max(s(40, ctx.dpi));
+    cv.text_line(pt(msg_left, btn_y, msg_w, btn_h), message, status_color, ctx.f_small, 0);
 }
 } else {
     let close_rc = pt(ctx.cw - ctx.pad_x - prim_w, btn_y, prim_w, btn_h);
