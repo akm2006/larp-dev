@@ -1,4 +1,5 @@
 use crate::config::{app_data_dir, log_line, to_wide};
+use crate::netutil::{lock_or_recover, rw_read, rw_write};
 use crate::rules::{resolve_route, AdaptiveConfig, AdaptivePlane, RouteDecision};
 #[cfg(test)]
 use crate::wgnt::adapter_binding_by_name;
@@ -39,7 +40,7 @@ fn pac_backup_path() -> PathBuf {
 // ============================================================================
 
 /// Splits an initial TLS `ClientHello` payload so the SNI sits across two TCP segments, evading passive ISP SNI filters.
-pub fn split_tls_client_hello(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+fn split_tls_client_hello(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     if buf.len() < 16 || buf[0] != 0x16 || buf[1] != 0x03 || buf[5] != 0x01 {
         return None;
     }
@@ -54,7 +55,7 @@ pub fn split_tls_client_hello(buf: &[u8]) -> Option<(&[u8], &[u8])> {
 // Interface-Bound DNS (1.1.1.1 UDP/53 over target IfIndex) & TCP Dialer
 // ============================================================================
 
-pub fn build_dns_a_query(host: &str, tx_id: u16, qtype: u16) -> Option<Vec<u8>> {
+fn build_dns_a_query(host: &str, tx_id: u16, qtype: u16) -> Option<Vec<u8>> {
     let mut pkt = Vec::with_capacity(64);
     pkt.extend_from_slice(&tx_id.to_be_bytes());
     pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
@@ -194,17 +195,25 @@ fn ensure_winsock() -> io::Result<()> {
 fn with_sockaddr(addr: SocketAddr, f: impl FnOnce(*const SOCKADDR, i32) -> i32) -> i32 {
     match addr {
         SocketAddr::V4(v4) => {
-            let mut raw = SOCKADDR_IN::default();
-            raw.sin_family = AF_INET;
-            raw.sin_port = v4.port().to_be();
-            raw.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
+            let mut sin_addr = windows::Win32::Networking::WinSock::IN_ADDR::default();
+            sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
+            let raw = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: v4.port().to_be(),
+                sin_addr,
+                ..Default::default()
+            };
             f((&raw as *const SOCKADDR_IN).cast(), size_of::<SOCKADDR_IN>() as i32)
         }
         SocketAddr::V6(v6) => {
-            let mut raw = SOCKADDR_IN6::default();
-            raw.sin6_family = AF_INET6;
-            raw.sin6_port = v6.port().to_be();
-            raw.sin6_addr.u.Byte = v6.ip().octets();
+            let mut sin6_addr = windows::Win32::Networking::WinSock::IN6_ADDR::default();
+            sin6_addr.u.Byte = v6.ip().octets();
+            let raw = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: v6.port().to_be(),
+                sin6_addr,
+                ..Default::default()
+            };
             f((&raw as *const SOCKADDR_IN6).cast(), size_of::<SOCKADDR_IN6>() as i32)
         }
     }
@@ -316,8 +325,7 @@ fn read_hkcu_internet_str(name: &str) -> Option<String> {
             Some(&mut len),
         )
         .is_err()
-            || len < 2
-            || len > 4096
+            || !(2..=4096).contains(&len)
             || (ty != REG_SZ && ty != REG_EXPAND_SZ)
         {
             let _ = RegCloseKey(hkey);
@@ -465,7 +473,7 @@ impl ActiveTelemetry {
         if clean.is_empty() {
             return;
         }
-        let mut ring = self.recent.lock().unwrap();
+        let mut ring = lock_or_recover(&self.recent);
         if let Some(pos) = ring.iter().position(|item| item.host == clean) {
             ring.remove(pos);
         }
@@ -485,18 +493,14 @@ impl ActiveTelemetry {
 static ACTIVE_ADAPTIVE_TELEMETRY: Mutex<Option<Arc<ActiveTelemetry>>> = Mutex::new(None);
 
 pub fn snapshot_recent_adaptive_routes() -> Vec<RecentRouteEvent> {
-    ACTIVE_ADAPTIVE_TELEMETRY
-        .lock()
-        .unwrap()
+    lock_or_recover(&ACTIVE_ADAPTIVE_TELEMETRY)
         .as_ref()
-        .map(|t| t.recent.lock().unwrap().iter().cloned().collect())
+        .map(|t| lock_or_recover(&t.recent).iter().cloned().collect())
         .unwrap_or_default()
 }
 
 pub fn active_adaptive_proxy_port() -> Option<u16> {
-    ACTIVE_ADAPTIVE_TELEMETRY
-        .lock()
-        .unwrap()
+    lock_or_recover(&ACTIVE_ADAPTIVE_TELEMETRY)
         .as_ref()
         .map(|t| t.port)
 }
@@ -534,6 +538,28 @@ impl AdaptiveRouter {
         Self::start_with_adapters(cfg, adapters, true)
     }
 
+    /// Starts an isolated SOCKS5/HTTP loopback bridge that routes all traffic strictly
+    /// through the provided VPN secondary adapter (used by `sing-box` TUN for OpenVPN).
+    pub fn start_vpn_socks_bridge(vpn_binding: AdapterBinding) -> io::Result<Self> {
+        let cfg = AdaptiveConfig {
+            enabled: true,
+            default_plane: AdaptivePlane::Vpn,
+            enabled_packs: Vec::new(),
+            custom_rules: Vec::new(),
+            app_rules: Vec::new(),
+            locked_apps: Vec::new(),
+            dpi_shield_on_direct: false,
+            tun_mode: false,
+            local_proxy_port: 0,
+        };
+        let adapters = AdaptiveAdapters {
+            warp_if: None,
+            vpn_if: Some(vpn_binding),
+            pinned_vpns: HashMap::new(),
+        };
+        Self::start_with_adapters(cfg, adapters, false)
+    }
+
     fn start_with_adapters(cfg: AdaptiveConfig, interfaces: AdaptiveAdapters, publish_telemetry: bool) -> io::Result<Self> {
         let listener = if cfg.local_proxy_port >= 1024 {
             TcpListener::bind(("127.0.0.1", cfg.local_proxy_port))
@@ -547,7 +573,7 @@ impl AdaptiveRouter {
         let adapters = Arc::new(RwLock::new(interfaces));
         let telemetry = publish_telemetry.then(|| {
             let t = ActiveTelemetry::new(port);
-            *ACTIVE_ADAPTIVE_TELEMETRY.lock().unwrap() = Some(Arc::clone(&t));
+            *lock_or_recover(&ACTIVE_ADAPTIVE_TELEMETRY) = Some(Arc::clone(&t));
             t
         });
 
@@ -605,7 +631,7 @@ impl AdaptiveRouter {
     }
 
     pub fn update_rules(&self, cfg: AdaptiveConfig) -> bool {
-        let mut rules = self.rules.write().unwrap();
+        let mut rules = rw_write(&self.rules);
         if rules.serialize() == cfg.serialize() {
             return false;
         }
@@ -626,11 +652,11 @@ impl AdaptiveRouter {
     }
 
     pub fn interfaces(&self) -> AdaptiveAdapters {
-        self.adapters.read().unwrap().clone()
+        rw_read(&self.adapters).clone()
     }
 
     pub fn refresh_bindings(&self, next: AdaptiveAdapters) {
-        let mut adapters = self.adapters.write().unwrap();
+        let mut adapters = rw_write(&self.adapters);
         if *adapters != next {
             *adapters = next;
             self.route_epoch.fetch_add(1, Ordering::AcqRel);
@@ -640,7 +666,7 @@ impl AdaptiveRouter {
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(ref own_tel) = self.telemetry {
-            let mut slot = ACTIVE_ADAPTIVE_TELEMETRY.lock().unwrap();
+            let mut slot = lock_or_recover(&ACTIVE_ADAPTIVE_TELEMETRY);
             if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, own_tel)) {
                 *slot = None;
             }
@@ -795,7 +821,7 @@ fn handle_client(
 
     if method == "GET" && target.split('?').next() == Some("/proxy.pac") {
         let port = client.local_addr().map(|addr| addr.port()).unwrap_or(0);
-        let pac = crate::rules::generate_pac_script(&rules.read().unwrap(), port);
+        let pac = crate::rules::generate_pac_script(&rw_read(&rules), port);
         let _ = write!(
             client,
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
@@ -850,8 +876,8 @@ fn handle_client(
     }
 
     let proto = if connect { "CONNECT" } else { "HTTP" };
-    let decision = resolve_route(host, &rules.read().unwrap());
-    let Ok(binding) = select_binding(&decision, &adapters.read().unwrap()) else {
+    let decision = resolve_route(host, &rw_read(&rules));
+    let Ok(binding) = select_binding(&decision, &rw_read(&adapters)) else {
         if let Some(ref t) = telemetry { t.record(host, &decision, false, proto); }
         return proxy_error(&mut client, "502 Bad Gateway");
     };
@@ -1076,8 +1102,8 @@ fn handle_socks5(
         return;
     }
 
-    let decision = resolve_route(&host, &rules.read().unwrap());
-    let Ok(binding) = select_binding(&decision, &adapters.read().unwrap()) else {
+    let decision = resolve_route(&host, &rw_read(&rules));
+    let Ok(binding) = select_binding(&decision, &rw_read(&adapters)) else {
         if let Some(ref t) = telemetry { t.record(&host, &decision, false, "SOCKS5"); }
         send_socks5_reply(&mut client, 0x04, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
         return;
@@ -1157,8 +1183,8 @@ fn handle_socks5_udp_associate(
                 client_udp_addr.get_or_insert(src);
                 last_io = Instant::now();
                 if let Some((host, port, payload)) = parse_socks5_udp_datagram(&buf[..n]) {
-                    let decision = resolve_route(&host, &rules.read().unwrap());
-                    let binding = match select_binding(&decision, &adapters.read().unwrap()) {
+                    let decision = resolve_route(&host, &rw_read(&rules));
+                    let binding = match select_binding(&decision, &rw_read(&adapters)) {
                         Ok(b) => b,
                         Err(()) => {
                             if let Some(ref t) = telemetry { t.record(&host, &decision, false, "UDP"); }
@@ -1539,6 +1565,23 @@ mod tests {
         let (_, _, pl) = parse_socks5_udp_datagram(&rbuf[..rn]).expect("valid udp reply");
         assert_eq!(pl, b"ping-udp");
 
+        router.stop();
+    }
+
+    #[test]
+    fn vpn_socks_bridge_forces_vpn_plane_without_pack_overrides() {
+        let dummy = AdapterBinding {
+            v4: Some((1, Ipv4Addr::new(10, 0, 0, 2))),
+            v6: None,
+        };
+        let router = AdaptiveRouter::start_vpn_socks_bridge(dummy).expect("bridge starts");
+        assert!(router.port >= 1024);
+        let cfg = rw_read(&router.rules).clone();
+        assert_eq!(cfg.default_plane, AdaptivePlane::Vpn);
+        assert!(cfg.enabled_packs.is_empty());
+        assert!(cfg.custom_rules.is_empty());
+        assert_eq!(resolve_route("hdfcbank.com", &cfg).plane, AdaptivePlane::Vpn);
+        assert_eq!(resolve_route("example.com", &cfg).plane, AdaptivePlane::Vpn);
         router.stop();
     }
 }

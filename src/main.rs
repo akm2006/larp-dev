@@ -10,6 +10,9 @@ mod icons;
 mod icons_data;
 mod killswitch;
 mod masque;
+mod netutil;
+mod orchestrator;
+mod tray_menu;
 mod ovpn_svc;
 mod pool;
 mod probe;
@@ -32,6 +35,9 @@ use config::{
 };
 use diag::build_diagnostics_report;
 use icons::{create_tray_icon, tray_icon_size_for_dpi, IconState};
+use netutil::lock_or_recover;
+pub(crate) use orchestrator::*;
+pub(crate) use tray_menu::*;
 use pool::{load_vpn_pool, probe_pool, vpn_pool_path, ProbeStat, TunnelEngine, VpnServer};
 use probe::{
     check_captive_portal, check_ipv6_leak, check_vpn_trace_ok, flush_windows_dns_cache,
@@ -56,7 +62,7 @@ use wizard::{
     WizardStep,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -66,7 +72,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
     POINT, WPARAM,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
 };
@@ -100,20 +106,20 @@ const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 const CF_UNICODETEXT: u32 = 13;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
-const WM_STATE_UPDATED: u32 = WM_APP + 2;
-const WM_SCM_CHANGED: u32 = WM_APP + 3;
+pub(crate) const WM_STATE_UPDATED: u32 = WM_APP + 2;
+pub(crate) const WM_SCM_CHANGED: u32 = WM_APP + 3;
 const WM_NET_CHANGED: u32 = WM_APP + 4;
 const WM_SHOW_MENU: u32 = WM_APP + 5;
-const WM_ARM_SELF_HEAL: u32 = WM_APP + 6;
-const WM_FINISH_EXIT: u32 = WM_APP + 7;
+pub(crate) const WM_ARM_SELF_HEAL: u32 = WM_APP + 6;
+pub(crate) const WM_FINISH_EXIT: u32 = WM_APP + 7;
 const WM_WIFI_CHANGED: u32 = WM_APP + 8;
-const WM_ARM_PORTAL_POLL: u32 = WM_APP + 9;
-const WM_ARM_ADAPTIVE_RETRY: u32 = WM_APP + 10;
+pub(crate) const WM_ARM_PORTAL_POLL: u32 = WM_APP + 9;
+pub(crate) const WM_ARM_ADAPTIVE_RETRY: u32 = WM_APP + 10;
 
 const ID_TIMER_TRAY_RETRY: usize = 1;
-const ID_TIMER_SELF_HEAL: usize = 2;
-const ID_TIMER_PORTAL_CHECK: usize = 3;
-const ID_TIMER_PAUSE_RESUME: usize = 4;
+pub(crate) const ID_TIMER_SELF_HEAL: usize = 2;
+pub(crate) const ID_TIMER_PORTAL_CHECK: usize = 3;
+pub(crate) const ID_TIMER_PAUSE_RESUME: usize = 4;
 const ID_TIMER_PAC_REFRESH: usize = 5;
 const ID_TIMER_ADAPTIVE_RETRY: usize = 6;
 const ID_HOTKEY_TOGGLE: i32 = 1;
@@ -125,20 +131,20 @@ pub(crate) const ID_MODE_ADAPTIVE: usize = 1004;
 pub(crate) const ID_NEXT_VPN_SERVER: usize = 1008;
 pub(crate) const ID_COPY_IP: usize = 1009;
 pub(crate) const ID_VERIFY_NOW: usize = 1010;
-const ID_PROBE_POOL_NOW: usize = 1011;
-const ID_AUTOSTART: usize = 1020;
-const ID_NOTIFICATIONS: usize = 1021;
-const ID_KILL_SWITCH_TOGGLE: usize = 1022;
-const ID_STARTUP_NORMAL: usize = 1030;
-const ID_STARTUP_WARP: usize = 1031;
-const ID_STARTUP_VPN: usize = 1032;
-const ID_STARTUP_LAST: usize = 1033;
-const ID_STARTUP_ADAPTIVE: usize = 1034;
-const ID_ENABLE_WARP_ADMIN: usize = 1038;
+pub(crate) const ID_PROBE_POOL_NOW: usize = 1011;
+pub(crate) const ID_AUTOSTART: usize = 1020;
+pub(crate) const ID_NOTIFICATIONS: usize = 1021;
+pub(crate) const ID_KILL_SWITCH_TOGGLE: usize = 1022;
+pub(crate) const ID_STARTUP_NORMAL: usize = 1030;
+pub(crate) const ID_STARTUP_WARP: usize = 1031;
+pub(crate) const ID_STARTUP_VPN: usize = 1032;
+pub(crate) const ID_STARTUP_LAST: usize = 1033;
+pub(crate) const ID_STARTUP_ADAPTIVE: usize = 1034;
+pub(crate) const ID_ENABLE_WARP_ADMIN: usize = 1038;
 pub(crate) const ID_COPY_DIAGNOSTICS: usize = 1041;
 pub(crate) const ID_SETUP_WIZARD: usize = 1043;
-const ID_ADD_CONFIGS: usize = 1044;
-const ID_VPN_AUTO: usize = 1045;
+pub(crate) const ID_ADD_CONFIGS: usize = 1044;
+pub(crate) const ID_VPN_AUTO: usize = 1045;
 pub(crate) const ID_OPEN_ADAPTIVE_TAB: usize = 1046;
 pub(crate) const ID_OPEN_LOG: usize = 1040;
 pub(crate) const ID_PAUSE_5: usize = 1080;
@@ -150,19 +156,19 @@ pub(crate) const ID_EXIT: usize = 1050;
 pub(crate) const ID_THEME_SYSTEM: usize = 1060;
 pub(crate) const ID_THEME_DARK: usize = 1061;
 pub(crate) const ID_THEME_LIGHT: usize = 1062;
-const ID_WIFI_AUTOPROTECT: usize = 1070;
-const ID_WIFI_TARGET_WARP: usize = 1071;
-const ID_WIFI_TARGET_VPN: usize = 1072;
+pub(crate) const ID_WIFI_AUTOPROTECT: usize = 1070;
+pub(crate) const ID_WIFI_TARGET_WARP: usize = 1071;
+pub(crate) const ID_WIFI_TARGET_VPN: usize = 1072;
 pub(crate) const ID_WIFI_TRUST_CURRENT: usize = 1073;
-const ID_HOTKEY_SETTING: usize = 1074;
+pub(crate) const ID_HOTKEY_SETTING: usize = 1074;
 pub(crate) const ID_VPN_SERVER_BASE: usize = 2000;
 
-const TAG_CF_WARP: usize = 1;
-const TAG_NATIVE_WARP: usize = 2;
-const TAG_MASQUE_WARP: usize = 3;
-const TAG_VPN_BASE: usize = 100;
+pub(crate) const TAG_CF_WARP: usize = 1;
+pub(crate) const TAG_NATIVE_WARP: usize = 2;
+pub(crate) const TAG_MASQUE_WARP: usize = 3;
+pub(crate) const TAG_VPN_BASE: usize = 100;
 
-enum WorkerCmd {
+pub(crate) enum WorkerCmd {
     Switch(Mode, u64),
     NextVpnServer(u64),
     SelectVpnServer(String, u64),
@@ -178,7 +184,7 @@ enum WorkerCmd {
     Shutdown,
 }
 
-struct SharedState {
+pub(crate) struct SharedState {
     desired_mode: Mode,
     active_mode: Mode,
     icon_state: IconState,
@@ -202,7 +208,7 @@ struct SharedState {
     paused_resume_mode: Option<Mode>,
 }
 
-struct AppContext {
+pub(crate) struct AppContext {
     hwnd_raw: isize,
     state: Mutex<SharedState>,
     tx: mpsc::Sender<WorkerCmd>,
@@ -225,7 +231,7 @@ struct AppContext {
     switch_gen: AtomicU64,
 }
 
-static APP: OnceLock<Arc<AppContext>> = OnceLock::new();
+pub(crate) static APP: OnceLock<Arc<AppContext>> = OnceLock::new();
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WM_RELOAD_POOL: AtomicU32 = AtomicU32::new(0);
 static WM_SHOW_WIZARD: AtomicU32 = AtomicU32::new(0);
@@ -234,10 +240,10 @@ static WM_MAINTENANCE_STATE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn set_maintenance_active(active: bool) {
     if let Some(ctx) = APP.get() {
-        *ctx.maintenance_until.lock().unwrap() =
+        *lock_or_recover(&ctx.maintenance_until) =
             active.then(|| Instant::now() + Duration::from_secs(90));
         if active {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = lock_or_recover(&ctx.state);
             st.icon_state = IconState::Switching;
             st.status_line = "Updating WARP edge...".to_string();
             st.tooltip = "LARP — Updating WARP edge...".to_string();
@@ -247,8 +253,8 @@ pub(crate) fn set_maintenance_active(active: bool) {
     }
 }
 
-fn is_maintenance_active(ctx: &AppContext) -> bool {
-    let mut guard = ctx.maintenance_until.lock().unwrap();
+pub(crate) fn is_maintenance_active(ctx: &AppContext) -> bool {
+    let mut guard = lock_or_recover(&ctx.maintenance_until);
     if let Some(until) = *guard {
         if Instant::now() < until {
             return true;
@@ -275,8 +281,8 @@ fn get_uxtheme_api() -> Option<UxThemeApi> {
         let p135 = GetProcAddress(hmod, PCSTR(135usize as *const u8))?;
         let p136 = GetProcAddress(hmod, PCSTR(136usize as *const u8));
         Some(UxThemeApi {
-            set_preferred: std::mem::transmute(p135),
-            flush_menus: p136.map(|f| std::mem::transmute(f)),
+            set_preferred: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(p135),
+            flush_menus: p136.map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn()>(f)),
         })
     })
 }
@@ -337,7 +343,7 @@ fn rebuild_icons(ctx: &AppContext, dpi_override: u32) {
     let light_tb = is_system_taskbar_light_theme();
     let fresh = build_icon_set(size, light_tb);
     let old = {
-        let mut guard = ctx.icons.lock().unwrap();
+        let mut guard = lock_or_recover(&ctx.icons);
         let prev = *guard;
         *guard = fresh;
         prev
@@ -376,7 +382,7 @@ pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
     }
 }
 
-fn friendly_colo(colo: &str) -> &'static str {
+pub(crate) fn friendly_colo(colo: &str) -> &'static str {
     match colo {
         "BOM" => "Mumbai",
         "CCU" => "Kolkata",
@@ -395,7 +401,7 @@ fn friendly_colo(colo: &str) -> &'static str {
     }
 }
 
-fn format_location(loc: &str, colo: &str) -> String {
+pub(crate) fn format_location(loc: &str, colo: &str) -> String {
     let city = friendly_colo(colo);
     if !city.is_empty() {
         format!("{city} ({colo})")
@@ -425,7 +431,7 @@ pub fn format_pause_remaining(until: Instant) -> Option<String> {
         return None;
     }
     let secs = until.duration_since(now).as_secs();
-    let mins = (secs + 59) / 60;
+    let mins = secs.div_ceil(60);
     Some(format!("{mins}m"))
 }
 
@@ -441,7 +447,7 @@ fn icon_index(s: IconState) -> usize {
     }
 }
 
-fn active_vpn_icon(pool: &[VpnServer], active_vpn_id: Option<&str>) -> IconState {
+pub(crate) fn active_vpn_icon(pool: &[VpnServer], active_vpn_id: Option<&str>) -> IconState {
     if let Some(aid) = active_vpn_id {
         if let Some(s) = pool.iter().find(|x| x.id == aid) {
             if s.engine == TunnelEngine::AmneziaWg {
@@ -459,15 +465,15 @@ fn copy_wide_into(dst: &mut [u16], text: &str) {
     }
 }
 
-fn ensure_tray_icon(ctx: &AppContext, force_add: bool) {
+pub(crate) fn ensure_tray_icon(ctx: &AppContext, force_add: bool) {
     let (icon_state, tooltip, balloon) = {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = lock_or_recover(&ctx.state);
         let b = st.pending_balloon.take();
         (st.icon_state, st.tooltip.clone(), b)
     };
 
     let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
-    let hicon_raw = ctx.icons.lock().unwrap()[icon_index(icon_state)];
+    let hicon_raw = lock_or_recover(&ctx.icons)[icon_index(icon_state)];
     let hicon = HICON(hicon_raw as *mut core::ffi::c_void);
 
     let mut nid = NOTIFYICONDATAW {
@@ -507,7 +513,7 @@ fn ensure_tray_icon(ctx: &AppContext, force_add: bool) {
         if !ok && added {
             let err = GetLastError().0;
             let tries = ctx.tray_retries.fetch_add(1, Ordering::SeqCst);
-            if tries == 0 || tries % 10 == 0 {
+            if tries == 0 || tries.is_multiple_of(10) {
                 log_line(&format!(
                     "Shell_NotifyIconW(NIM_ADD) failed (err={err:#x}, retry={tries}); scheduling retry"
                 ));
@@ -539,2808 +545,6 @@ fn remove_tray_icon(hwnd: HWND) {
     }
 }
 
-fn engine_exe_installed(engine: TunnelEngine) -> bool {
-    match engine {
-        TunnelEngine::NativeWg => wireguard_dll_path().is_some(),
-        TunnelEngine::WireGuard => wireguard_exe_path().is_some(),
-        TunnelEngine::AmneziaWg => amneziawg_exe_path().is_some(),
-        TunnelEngine::OpenVpn => openvpn_exe_path().is_some(),
-    }
-}
-
-fn installed_vpn_servers(pool: &[VpnServer]) -> Vec<VpnServer> {
-    pool.iter()
-        .filter(|s| query_state(&s.service_name) != SvcState::Missing && engine_exe_installed(s.engine))
-        .cloned()
-        .collect()
-}
-
-fn has_pool_with_missing_engine(pool: &[VpnServer]) -> bool {
-    !pool.is_empty()
-        && pool
-            .iter()
-            .any(|s| !engine_exe_installed(s.engine) || query_state(&s.service_name) == SvcState::Missing)
-}
-
-fn is_official_warp_connected() -> bool {
-    query_state(SVC_CF_WARP) == SvcState::Running
-        && matches!(query_warp_status(), Ok(WarpCliState::Connected))
-}
-
-fn is_any_warp_running() -> bool {
-    query_state(SVC_NATIVE_WARP) == SvcState::Running
-        || query_state(SVC_MASQUE_WARP) == SvcState::Running
-        || is_official_warp_connected()
-}
-
-fn detect_live_mode(pool: &[VpnServer]) -> (Mode, Option<String>) {
-    let adaptive_live = APP
-        .get()
-        .is_some_and(|c| c.adaptive_router.lock().unwrap().is_some())
-        || query_state(SVC_SINGBOX) == SvcState::Running
-        || query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running
-        || pool.iter().any(|s| {
-            matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
-                && query_state(&format!("{}_sec", s.service_name)) == SvcState::Running
-        });
-    if adaptive_live {
-        return (Mode::Adaptive, None);
-    }
-    if is_any_warp_running() {
-        return (Mode::Warp, None);
-    }
-    for s in pool {
-        if query_state(&s.service_name) == SvcState::Running {
-            return (Mode::Vpn, Some(s.id.clone()));
-        }
-    }
-    (Mode::Normal, None)
-}
-
-fn expected_active_service<'a>(
-    mode: Mode,
-    active_vpn_id: Option<&str>,
-    pool: &'a [VpnServer],
-    state: impl Fn(&str) -> SvcState,
-) -> Option<&'a str> {
-    match mode {
-        Mode::Normal | Mode::Adaptive => None,
-        Mode::Warp => {
-            if state(SVC_NATIVE_WARP) == SvcState::Running {
-                Some(SVC_NATIVE_WARP)
-            } else if state(SVC_MASQUE_WARP) == SvcState::Running {
-                Some(SVC_MASQUE_WARP)
-            } else {
-                Some(SVC_CF_WARP)
-            }
-        }
-        Mode::Vpn => active_vpn_id
-            .and_then(|id| pool.iter().find(|s| s.id == id))
-            .map(|s| s.service_name.as_str()),
-    }
-}
-
-fn service_for_tag(ctx: &AppContext, tag: usize) -> Option<String> {
-    match tag {
-        TAG_CF_WARP => Some(SVC_CF_WARP.to_string()),
-        TAG_NATIVE_WARP => Some(SVC_NATIVE_WARP.to_string()),
-        TAG_MASQUE_WARP => Some(SVC_MASQUE_WARP.to_string()),
-        t if t >= TAG_VPN_BASE => ctx
-            .tag_registry
-            .lock()
-            .unwrap()
-            .get(t - TAG_VPN_BASE)
-            .cloned(),
-        _ => None,
-    }
-}
-
-fn ensure_watchers_for_pool(ctx: &AppContext, pool: &[VpnServer]) {
-    let mut reg = ctx.tag_registry.lock().unwrap();
-    let mut active_map = ctx.active_watcher_flags.lock().unwrap();
-    let hwnd_raw = ctx.hwnd_raw;
-
-    if reg.is_empty() {
-        reg.push(String::new());
-    }
-
-    if !ctx.cf_watcher_spawned.load(Ordering::SeqCst)
-        && query_state(SVC_CF_WARP) != SvcState::Missing
-        && !ctx.cf_watcher_spawned.swap(true, Ordering::SeqCst)
-    {
-        spawn_service_watcher(
-            SVC_CF_WARP,
-            hwnd_raw,
-            WM_SCM_CHANGED,
-            TAG_CF_WARP,
-            Arc::clone(&ctx.shutdown),
-            Some(Arc::clone(&ctx.cf_watcher_spawned)),
-        );
-    }
-
-    if !ctx.native_warp_watcher_spawned.load(Ordering::SeqCst)
-        && query_state(SVC_NATIVE_WARP) != SvcState::Missing
-        && !ctx.native_warp_watcher_spawned.swap(true, Ordering::SeqCst)
-    {
-        spawn_service_watcher(
-            SVC_NATIVE_WARP,
-            hwnd_raw,
-            WM_SCM_CHANGED,
-            TAG_NATIVE_WARP,
-            Arc::clone(&ctx.shutdown),
-            Some(Arc::clone(&ctx.native_warp_watcher_spawned)),
-        );
-    }
-
-    if !ctx.masque_warp_watcher_spawned.load(Ordering::SeqCst)
-        && query_state(SVC_MASQUE_WARP) != SvcState::Missing
-        && !ctx.masque_warp_watcher_spawned.swap(true, Ordering::SeqCst)
-    {
-        spawn_service_watcher(
-            SVC_MASQUE_WARP,
-            hwnd_raw,
-            WM_SCM_CHANGED,
-            TAG_MASQUE_WARP,
-            Arc::clone(&ctx.shutdown),
-            Some(Arc::clone(&ctx.masque_warp_watcher_spawned)),
-        );
-    }
-
-    let services = std::iter::once(SVC_NATIVE_WARP_SEC.to_owned()).chain(
-        pool.iter().flat_map(|server| {
-            [
-                Some(server.service_name.clone()),
-                matches!(server.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
-                    .then(|| format!("{}_sec", server.service_name)),
-            ]
-            .into_iter()
-            .flatten()
-        }),
-    );
-    for service in services {
-        if query_state(&service) == SvcState::Missing
-            || active_map.get(&service).is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
-            continue;
-        }
-        let tag_idx = if let Some(pos) = reg.iter().position(|name| name == &service) {
-            pos
-        } else {
-            let idx = reg.len();
-            reg.push(service.clone());
-            idx
-        };
-        let flag = Arc::new(AtomicBool::new(true));
-        active_map.insert(service.clone(), Arc::clone(&flag));
-        spawn_service_watcher(
-            service,
-            hwnd_raw,
-            WM_SCM_CHANGED,
-            TAG_VPN_BASE + tag_idx,
-            Arc::clone(&ctx.shutdown),
-            Some(flag),
-        );
-    }
-}
-
-fn enforce_startup_cleanliness(startup_target: Mode, pool: &[VpnServer]) -> (Mode, Option<String>) {
-    // Stop any secondary Adaptive adapters left running from an unexpected crash.
-    if query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running {
-        let _ = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8));
-    }
-    for s in pool {
-        if matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn) {
-            let sec = format!("{}_sec", s.service_name);
-            if query_state(&sec) == SvcState::Running {
-                let _ = stop_service_and_wait(&sec, Duration::from_secs(8));
-            }
-        }
-    }
-
-    let cf_running = query_state(SVC_CF_WARP) == SvcState::Running;
-    let cf_connected = cf_running && matches!(query_warp_status(), Ok(WarpCliState::Connected));
-
-    if cf_running && !cf_connected && startup_target != Mode::Warp {
-        log_line("Stopping idle disconnected CloudflareWARP service on startup");
-        let _ = disconnect_and_stop_official_warp();
-    }
-
-    let native_warp_running = query_state(SVC_NATIVE_WARP) == SvcState::Running;
-    let masque_warp_running = query_state(SVC_MASQUE_WARP) == SvcState::Running;
-    let warp_active = cf_connected || native_warp_running || masque_warp_running;
-
-    if native_warp_running && masque_warp_running {
-        let _ = stop_service_and_wait(SVC_MASQUE_WARP, Duration::from_secs(8));
-    }
-
-    let running_vpns: Vec<&VpnServer> = pool
-        .iter()
-        .filter(|s| query_state(&s.service_name) == SvcState::Running)
-        .collect();
-
-    let total_tunnels = (warp_active as usize) + running_vpns.len();
-    if total_tunnels > 1 {
-        log_line("Multiple tunnels detected running on startup; enforcing single active tunnel");
-        let keep_first_vpn = !warp_active;
-        for (i, s) in running_vpns.iter().enumerate() {
-            if !(keep_first_vpn && i == 0) {
-                let _ = stop_service_and_wait(&s.service_name, Duration::from_secs(10));
-            }
-        }
-    }
-
-    detect_live_mode(pool)
-}
-
-const KS_OFF: u8 = 0;
-const KS_PER_APP_ONLY: u8 = 1;
-const KS_GLOBAL: u8 = 2;
-
-fn sync_killswitch(ctx: &AppContext, allow_global: bool) {
-    let st = query_state(SVC_KILLSWITCH);
-    if st == SvcState::Missing {
-        ctx.ks_mode.store(KS_OFF, Ordering::SeqCst);
-        return;
-    }
-    let cfg_ks = ctx.state.lock().unwrap().config.kill_switch;
-    let has_locked_apps = !AdaptiveConfig::load().locked_apps.is_empty();
-    let desired = if allow_global && cfg_ks {
-        KS_GLOBAL
-    } else if has_locked_apps {
-        KS_PER_APP_ONLY
-    } else {
-        KS_OFF
-    };
-    if desired == KS_OFF {
-        if st != SvcState::Stopped {
-            if let Err(e) = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6)) {
-                log_line(&format!("Warning: failed stopping KillSwitch: {e}"));
-            }
-        }
-        ctx.ks_mode.store(KS_OFF, Ordering::SeqCst);
-        return;
-    }
-    let current = ctx.ks_mode.load(Ordering::SeqCst);
-    if st == SvcState::Running && current == desired {
-        return;
-    }
-    if st != SvcState::Stopped {
-        let _ = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6));
-    }
-    let res = if desired == KS_GLOBAL {
-        start_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6))
-    } else {
-        start_service_with_arg_and_wait(SVC_KILLSWITCH, "per-app-only", Duration::from_secs(6))
-    };
-    match res {
-        Ok(()) => ctx.ks_mode.store(desired, Ordering::SeqCst),
-        Err(e) => log_line(&format!("Warning: failed starting KillSwitch (mode={desired}): {e}")),
-    }
-}
-
-fn stop_killswitch_on_exit(ctx: &AppContext) {
-    let st = query_state(SVC_KILLSWITCH);
-    if st != SvcState::Missing && st != SvcState::Stopped {
-        if let Err(e) = stop_service_and_wait(SVC_KILLSWITCH, Duration::from_secs(6)) {
-            log_line(&format!("Warning: failed stopping KillSwitch on exit: {e}"));
-        }
-    }
-    ctx.ks_mode.store(KS_OFF, Ordering::SeqCst);
-}
-
-fn stop_singbox_if_running() {
-    let st = query_state(SVC_SINGBOX);
-    if st != SvcState::Stopped && st != SvcState::Missing {
-        if let Err(e) = stop_service_and_wait(SVC_SINGBOX, Duration::from_secs(8)) {
-            log_line(&format!("Warning: failed stopping LarpSingBox: {e}"));
-        }
-    }
-}
-
-fn write_singbox_runtime_meta(vpn_selection: &str, ovpn_socks_port: Option<u16>) {
-    let mut body = format!("vpn_selection={vpn_selection}\n");
-    if let Some(p) = ovpn_socks_port {
-        body.push_str(&format!("ovpn_socks_port={p}\n"));
-    }
-    let path = app_data_dir().join(singbox::SINGBOX_RUNTIME_FILE);
-    let _ = crate::setup::replace_protected_file(&path, body.as_bytes());
-}
-
-fn stop_adaptive_router_and_pac(ctx: &AppContext) {
-    stop_singbox_if_running();
-    let mut slot = ctx.adaptive_router.lock().unwrap();
-    if let Err(error) = adaptive::restore_system_pac() {
-        log_line(&format!("Failed restoring Windows proxy settings: {error}"));
-    }
-    if let Some(router) = slot.take() {
-        router.stop();
-    }
-}
-
-fn stop_all_tunnels(keep_service: Option<&str>, pool: &[VpnServer]) -> Result<(), String> {
-    if keep_service != Some(SVC_SINGBOX) {
-        let st = query_state(SVC_SINGBOX);
-        if st != SvcState::Stopped && st != SvcState::Missing {
-            stop_service_and_wait(SVC_SINGBOX, Duration::from_secs(8))?;
-        }
-    }
-    if keep_service != Some(SVC_CF_WARP) {
-        let st = query_state(SVC_CF_WARP);
-        if st != SvcState::Stopped && st != SvcState::Missing {
-            disconnect_and_stop_official_warp()?;
-        }
-    }
-    for svc in [SVC_NATIVE_WARP, SVC_NATIVE_WARP_SEC, SVC_MASQUE_WARP] {
-        if keep_service != Some(svc) {
-            let st = query_state(svc);
-            if st != SvcState::Stopped && st != SvcState::Missing {
-                stop_service_and_wait(svc, Duration::from_secs(10))?;
-            }
-        }
-    }
-    for s in pool {
-        if keep_service != Some(s.service_name.as_str()) {
-            let st = query_state(&s.service_name);
-            if st != SvcState::Stopped && st != SvcState::Missing {
-                stop_service_and_wait(&s.service_name, Duration::from_secs(10))?;
-            }
-        }
-        if matches!(s.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn) {
-            let sec = format!("{}_sec", s.service_name);
-            if keep_service != Some(sec.as_str()) {
-                let st = query_state(&sec);
-                if st != SvcState::Stopped && st != SvcState::Missing {
-                    stop_service_and_wait(&sec, Duration::from_secs(10))?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn should_skip_net_verify_cooldown(is_error: bool, elapsed_secs: u64) -> bool {
-    !is_error && elapsed_secs < 15
-}
-
-fn arm_self_heal_if_eligible(ctx: &AppContext) {
-    let (desired, active_vpn_id, pool) = {
-        let st = ctx.state.lock().unwrap();
-        (st.desired_mode, st.active_vpn_id.clone(), st.vpn_pool.clone())
-    };
-    if desired == Mode::Normal {
-        return;
-    }
-    let svc_running = expected_active_service(desired, active_vpn_id.as_deref(), &pool, query_state)
-        .is_some_and(|svc| query_state(svc) == SvcState::Running);
-    if !svc_running {
-        return;
-    }
-    if ctx.self_heal_attempts.fetch_add(1, Ordering::SeqCst) < 2 {
-        unsafe {
-            let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
-            let _ = PostMessageW(hwnd, WM_ARM_SELF_HEAL, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-fn adaptive_retry_delay_ms(attempt: u32) -> u32 {
-    match attempt {
-        0 => 3_000,
-        1 => 10_000,
-        2 => 30_000,
-        _ => 60_000,
-    }
-}
-
-fn arm_adaptive_retry(ctx: &AppContext, generation: u64) {
-    let attempt = ctx.self_heal_attempts.fetch_add(1, Ordering::Relaxed);
-    unsafe {
-        let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
-        let _ = PostMessageW(
-            hwnd,
-            WM_ARM_ADAPTIVE_RETRY,
-            WPARAM(generation as usize),
-            LPARAM(adaptive_retry_delay_ms(attempt) as isize),
-        );
-    }
-}
-
-fn notify_ui(ctx: &AppContext) {
-    unsafe {
-        let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
-        let _ = PostMessageW(hwnd, WM_STATE_UPDATED, WPARAM(0), LPARAM(0));
-    }
-}
-
-fn is_cancelled(ctx: &AppContext, my_gen: u64) -> bool {
-    ctx.switch_gen.load(Ordering::SeqCst) != my_gen
-}
-
-fn wait_for_warp_reconnect_if_needed(ctx: &AppContext, expected: Mode, my_gen: u64) {
-    if expected != Mode::Warp
-        || query_state(SVC_CF_WARP) != SvcState::Running
-        || query_state(SVC_NATIVE_WARP) == SvcState::Running
-        || query_state(SVC_MASQUE_WARP) == SvcState::Running
-    {
-        return;
-    }
-    let need_wait = matches!(
-        query_warp_status(),
-        Ok(WarpCliState::Connecting) | Ok(WarpCliState::Unknown) | Err(_)
-    );
-    if !need_wait {
-        return;
-    }
-
-    log_line("WARP MASQUE is reconnecting; waiting up to 12s...");
-    {
-        let mut st = ctx.state.lock().unwrap();
-        st.icon_state = IconState::Switching;
-        st.status_line = "Reconnecting WARP...".to_string();
-        st.tooltip = "LARP — Reconnecting Cloudflare WARP...".to_string();
-    }
-    notify_ui(ctx);
-
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(12) {
-        if is_cancelled(ctx, my_gen) {
-            return;
-        }
-        let s = query_state(SVC_CF_WARP);
-        if s == SvcState::Stopped || s == SvcState::Missing {
-            break;
-        }
-        match query_warp_status() {
-            Ok(WarpCliState::Connected) | Ok(WarpCliState::Disconnected) => break,
-            _ => {}
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-}
-
-fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    let pool_snapshot = ctx.state.lock().unwrap().vpn_pool.clone();
-    if expected == Mode::Adaptive {
-        sync_killswitch(ctx, false);
-        let cfg = AdaptiveConfig::load();
-        let use_tun = cfg.tun_mode && is_singbox_ready();
-        let needs_warp = cfg.needs_lane(AdaptivePlane::Warp);
-        let needs_default_vpn = adaptive_needs_default_vpn(&cfg);
-        let pinned_targets = cfg.referenced_vpn_targets();
-        if use_tun {
-            let sb_state = query_state(SVC_SINGBOX);
-            let status = if sb_state != SvcState::Running {
-                Err("Per-App TUN router stopped")
-            } else if probe_trace().is_none() {
-                Err("Per-App TUN connectivity check failed")
-            } else {
-                let has_any_vpn = needs_default_vpn || !pinned_targets.is_empty();
-                Ok(match (needs_warp, has_any_vpn) {
-                    (true, true) => "WARP, VPN + Direct",
-                    (true, false) => "WARP + Direct",
-                    (false, true) => "VPN + Direct",
-                    (false, false) => "Direct",
-                })
-            };
-            if is_cancelled(ctx, my_gen) {
-                return;
-            }
-            let mut st = ctx.state.lock().unwrap();
-            st.active_mode = if sb_state == SvcState::Running {
-                Mode::Adaptive
-            } else {
-                detect_live_mode(&pool_snapshot).0
-            };
-            st.switching = false;
-            st.last_verified_ip = None;
-            st.ipv6_leak_warning = false;
-            match status {
-                Ok(lanes) => {
-                    ctx.self_heal_attempts.store(0, Ordering::Relaxed);
-                    st.icon_state = IconState::Adaptive;
-                    st.connected_since.get_or_insert_with(Instant::now);
-                    st.status_line = format!("Smart Routing (TUN) · {lanes}");
-                    st.tooltip = format!("LARP — Smart Routing (TUN) · {lanes}");
-                    log_line(&format!("Verified Adaptive TUN · {lanes}"));
-                }
-                Err(warning) => {
-                    st.icon_state = IconState::Error;
-                    st.connected_since = None;
-                    st.status_line = warning.to_string();
-                    st.tooltip = format!("LARP — {warning}");
-                    log_line(&format!("Adaptive TUN verification: {warning}"));
-                }
-            }
-            drop(st);
-            notify_ui(ctx);
-            return;
-        }
-        refresh_adaptive_adapters(ctx);
-        let routing = ctx.adaptive_router.lock().unwrap().as_ref()
-            .map(|router| (router.owns_system_pac(), router.interfaces()));
-        let vpn_selection = ctx.state.lock().unwrap().config.vpn_selection.clone();
-        let vpn_service = needs_default_vpn
-            .then(|| selected_adaptive_vpn(&pool_snapshot, &vpn_selection))
-            .flatten()
-            .map(|entry| format!("{}_sec", entry.service_name));
-        let pinned_servers: Vec<(String, Option<&VpnServer>)> = pinned_targets
-            .iter()
-            .map(|target| {
-                (
-                    target.clone(),
-                    resolve_pinned_adaptive_vpn(&pool_snapshot, target),
-                )
-            })
-            .collect();
-        let any_pinned_running = pinned_servers.iter().any(|(_, srv)| {
-            srv.is_some_and(|s| query_state(&format!("{}_sec", s.service_name)) == SvcState::Running)
-        });
-        let retryable = routing.as_ref().is_some_and(|(owns_pac, lanes)| {
-            *owns_pac
-                && (!needs_warp || lanes.warp_if.is_some() || query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running)
-                && (!needs_default_vpn
-                    || lanes.vpn_if.is_some()
-                    || vpn_service.as_deref().is_some_and(|svc| query_state(svc) == SvcState::Running))
-                && (pinned_targets.iter().all(|t| lanes.pinned_vpns.contains_key(t)) || any_pinned_running)
-                && (needs_warp || needs_default_vpn || !pinned_targets.is_empty())
-        });
-        let status = match routing {
-            None => Err("Adaptive router stopped"),
-            Some((false, _)) => Err("Windows proxy inactive"),
-            Some((true, lanes)) => {
-                let direct_ip = if needs_default_vpn || !pinned_targets.is_empty() {
-                    ctx.state.lock().unwrap().last_direct_ip.clone()
-                } else {
-                    None
-                };
-                let warp = if needs_warp { lanes.warp_if.and_then(adaptive::probe_lane) } else { None };
-                let vpn = if needs_default_vpn && !is_cancelled(ctx, my_gen) {
-                    lanes.vpn_if.and_then(adaptive::probe_lane)
-                } else {
-                    None
-                };
-                let missing_pinned_profile = pinned_servers.iter().any(|(_, srv)| srv.is_none());
-                let missing_pinned_binding = pinned_targets.iter().any(|t| !lanes.pinned_vpns.contains_key(t));
-                let mut probed_pinned: HashMap<u32, bool> = HashMap::new();
-                let mut pinned_probe_failed = false;
-                if !missing_pinned_binding {
-                    for t in &pinned_targets {
-                        if is_cancelled(ctx, my_gen) {
-                            break;
-                        }
-                        if let Some(binding) = lanes.pinned_vpns.get(t).copied() {
-                            if Some(binding) == lanes.vpn_if && vpn.is_some() {
-                                continue;
-                            }
-                            let key = binding
-                                .v4
-                                .map(|(idx, _)| idx)
-                                .or_else(|| binding.v6.map(|(idx, _)| idx))
-                                .unwrap_or(0);
-                            let ok = if let Some(&cached) = probed_pinned.get(&key) {
-                                cached
-                            } else {
-                                let res = adaptive::probe_lane(binding).is_some_and(|trace| {
-                                    check_vpn_trace_ok(direct_ip.as_deref(), &trace.ip, &trace.warp)
-                                        .is_ok()
-                                });
-                                probed_pinned.insert(key, res);
-                                res
-                            };
-                            if !ok {
-                                pinned_probe_failed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if needs_warp && lanes.warp_if.is_none() {
-                    Err("WARP lane offline")
-                } else if needs_default_vpn && lanes.vpn_if.is_none() {
-                    Err(if vpn_service.is_some() {
-                        "VPN lane offline"
-                    } else {
-                        "VPN lane needs a native profile"
-                    })
-                } else if missing_pinned_profile {
-                    Err("Pinned region needs matching VPN profile")
-                } else if missing_pinned_binding {
-                    Err("Pinned VPN lane offline")
-                } else if needs_warp && !warp.as_ref().is_some_and(|t| matches!(t.warp.as_str(), "on" | "plus")) {
-                    Err("WARP lane could not be verified")
-                } else if needs_default_vpn && !vpn.as_ref().is_some_and(|t| check_vpn_trace_ok(direct_ip.as_deref(), &t.ip, &t.warp).is_ok()) {
-                    Err("VPN lane could not be verified")
-                } else if pinned_probe_failed {
-                    Err("Pinned VPN lane could not be verified")
-                } else {
-                    let has_any_vpn = needs_default_vpn || !pinned_targets.is_empty();
-                    Ok(match (needs_warp, has_any_vpn) {
-                        (true, true) => "WARP, VPN + Direct",
-                        (true, false) => "WARP + Direct",
-                        (false, true) => "VPN + Direct",
-                        (false, false) => "Direct",
-                    })
-                }
-            }
-        };
-        if is_cancelled(ctx, my_gen) { return; }
-        let router_active = ctx.adaptive_router.lock().unwrap().is_some();
-        let mut st = ctx.state.lock().unwrap();
-        st.active_mode = if router_active { Mode::Adaptive } else { detect_live_mode(&pool_snapshot).0 };
-        st.switching = false;
-        st.last_verified_ip = None;
-        st.ipv6_leak_warning = false;
-        match status {
-            Ok(lanes) => {
-                ctx.self_heal_attempts.store(0, Ordering::Relaxed);
-                st.icon_state = IconState::Adaptive;
-                st.connected_since.get_or_insert_with(Instant::now);
-                st.status_line = format!("Smart Routing · {lanes}");
-                st.tooltip = format!("LARP — Smart Routing · {lanes}");
-                log_line(&format!("Verified Adaptive · {lanes}"));
-            }
-            Err(warning) => {
-                st.icon_state = IconState::Error;
-                st.connected_since = None;
-                st.status_line = warning.to_string();
-                st.tooltip = format!("LARP — {warning}");
-                log_line(&format!("Adaptive verification: {warning}"));
-            }
-        }
-        drop(st);
-        if retryable && status.is_err() {
-            arm_adaptive_retry(ctx, my_gen);
-        }
-        notify_ui(ctx);
-        return;
-    }
-
-    if expected == Mode::Warp {
-        match warp_backend_status() {
-            WarpBackendStatus::NotInstalled => {
-                sync_killswitch(ctx, false);
-                let mut st = ctx.state.lock().unwrap();
-                st.switching = false;
-                st.desired_mode = Mode::Normal;
-                st.active_mode = detect_live_mode(&pool_snapshot).0;
-                st.connected_since = None;
-                st.ipv6_leak_warning = false;
-                st.icon_state = IconState::Error;
-                st.status_line = "Cloudflare WARP not installed".to_string();
-                st.tooltip = "LARP — Cloudflare WARP not installed".to_string();
-                drop(st);
-                notify_ui(ctx);
-                return;
-            }
-            WarpBackendStatus::Locked => {
-                sync_killswitch(ctx, false);
-                let mut st = ctx.state.lock().unwrap();
-                st.switching = false;
-                st.desired_mode = Mode::Normal;
-                st.active_mode = detect_live_mode(&pool_snapshot).0;
-                st.connected_since = None;
-                st.ipv6_leak_warning = false;
-                st.icon_state = IconState::Error;
-                st.status_line = "WARP locked · Click Unlock".to_string();
-                st.tooltip = "LARP — WARP locked (click Unlock)".to_string();
-                drop(st);
-                notify_ui(ctx);
-                return;
-            }
-            WarpBackendStatus::Ready => {}
-        }
-    } else if expected == Mode::Vpn && installed_vpn_servers(&pool_snapshot).is_empty() {
-        sync_killswitch(ctx, false);
-        let live_now = detect_live_mode(&pool_snapshot).0;
-        let msg = if has_pool_with_missing_engine(&pool_snapshot) {
-            "VPN engine uninstalled"
-        } else {
-            "No VPN services installed"
-        };
-        let mut st = ctx.state.lock().unwrap();
-        st.switching = false;
-        st.desired_mode = Mode::Normal;
-        st.active_mode = live_now;
-        st.active_vpn_id = None;
-        st.connected_since = None;
-        st.ipv6_leak_warning = false;
-        st.icon_state = IconState::Error;
-        st.status_line = msg.to_string();
-        st.tooltip = format!("LARP — {msg}");
-        drop(st);
-        notify_ui(ctx);
-        return;
-    }
-
-    wait_for_warp_reconnect_if_needed(ctx, expected, my_gen);
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    let mut trace = None;
-    for attempt in 0..=retries {
-        if is_cancelled(ctx, my_gen) {
-            return;
-        }
-        if let Some(t) = probe_trace() {
-            trace = Some(t);
-            break;
-        }
-        if attempt < retries {
-            std::thread::sleep(Duration::from_millis(700));
-        }
-    }
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    let pool = ctx.state.lock().unwrap().vpn_pool.clone();
-    let (mut live, live_vpn_id) = detect_live_mode(&pool);
-    if expected == Mode::Warp
-        && (query_state(SVC_CF_WARP) == SvcState::Running
-            || query_state(SVC_NATIVE_WARP) == SvcState::Running
-            || query_state(SVC_MASQUE_WARP) == SvcState::Running)
-    {
-        if let Some(ref t) = trace {
-            if t.warp == "on" || t.warp == "plus" {
-                live = Mode::Warp;
-            }
-        }
-    }
-
-    let mut ipify_fallback = if trace.is_none() && expected == Mode::Vpn && live == Mode::Vpn {
-        probe_ipify()
-    } else {
-        None
-    };
-
-    if trace.is_none()
-        && ipify_fallback.is_none()
-        && expected == Mode::Vpn
-        && live == Mode::Vpn
-        && !ctx.vpn_stall_recovered.swap(true, Ordering::SeqCst)
-    {
-        if let Some(ref vid) = live_vpn_id {
-            if let Some(srv) = pool.iter().find(|s| &s.id == vid) {
-                log_line(&format!(
-                    "VPN {} running but HTTPS probes failed; attempting 1-shot stall restart",
-                    srv.id
-                ));
-                let _ = stop_service_and_wait(&srv.service_name, Duration::from_secs(8));
-                std::thread::sleep(Duration::from_millis(400));
-                if !is_cancelled(ctx, my_gen)
-                    && start_service_and_wait(&srv.service_name, Duration::from_secs(10)).is_ok()
-                {
-                    std::thread::sleep(Duration::from_millis(900));
-                    trace = probe_trace();
-                    if trace.is_none() {
-                        ipify_fallback = probe_ipify();
-                    }
-                }
-            }
-        }
-    }
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    let direct_ipv6_opt = if expected == Mode::Normal {
-        probe_ipify_v6()
-    } else {
-        None
-    };
-    let vpn_ipv6_opt = if expected == Mode::Vpn && live == Mode::Vpn {
-        let has_v6 = ctx.state.lock().unwrap().last_direct_ipv6.is_some();
-        if has_v6 {
-            probe_ipify_v6()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    sync_killswitch(ctx, matches!(expected, Mode::Warp | Mode::Vpn) && live == expected);
-
-    let now_hm = local_hhmm();
-    let mut st = ctx.state.lock().unwrap();
-    st.switching = false;
-    if live == Mode::Vpn {
-        st.active_vpn_id = live_vpn_id.clone();
-    } else {
-        st.active_vpn_id = None;
-    }
-
-    if live != expected {
-        st.active_mode = live;
-        st.connected_since = None;
-        st.ipv6_leak_warning = false;
-        st.icon_state = IconState::Error;
-        st.status_line = format!(
-            "Mismatch: wanted {}, live {}",
-            expected.short_label(),
-            live.short_label()
-        );
-        st.tooltip = format!("LARP — Mismatch ({})", live.short_label());
-        log_line(&format!("Service state mismatch: expected={expected:?}, live={live:?}"));
-        drop(st);
-        notify_ui(ctx);
-        arm_self_heal_if_eligible(ctx);
-        return;
-    }
-
-    match trace {
-        Some(t) => {
-            let check = match expected {
-                Mode::Normal => {
-                    if t.warp == "off" {
-                        st.last_direct_ip = Some(t.ip.clone());
-                        st.last_direct_loc = Some(t.loc.clone());
-                        if let Some(v6) = direct_ipv6_opt {
-                            st.last_direct_ipv6 = Some(v6);
-                        }
-                        st.ipv6_leak_warning = false;
-                        Ok(())
-                    } else {
-                        Err(format!("warp={}", t.warp))
-                    }
-                }
-                Mode::Warp => {
-                    if t.warp == "on" || t.warp == "plus" {
-                        st.ipv6_leak_warning = false;
-                        Ok(())
-                    } else {
-                        Err(format!("warp={} (tunnel bypassed?)", t.warp))
-                    }
-                }
-                Mode::Vpn => check_vpn_trace_ok(st.last_direct_ip.as_deref(), &t.ip, &t.warp),
-                Mode::Adaptive => Ok(()),
-            };
-
-            st.active_mode = expected;
-            st.last_verified_ip = Some(t.ip.clone());
-            match check {
-                Ok(()) => {
-                    ctx.self_heal_attempts.store(0, Ordering::SeqCst);
-                    ctx.vpn_stall_recovered.store(false, Ordering::SeqCst);
-                    unsafe {
-                        let _ = KillTimer(
-                            HWND(ctx.hwnd_raw as *mut core::ffi::c_void),
-                            ID_TIMER_SELF_HEAL,
-                        );
-                    }
-                    if expected == Mode::Normal {
-                        st.connected_since = None;
-                        st.icon_state = IconState::Normal;
-                        if let Some(rem) = st.paused_until.and_then(format_pause_remaining) {
-                            st.status_line = format!("Paused · {rem} left");
-                            st.tooltip = format!("LARP — Paused ({rem} remaining)");
-                        } else {
-                            let loc_str = format_location(&t.loc, &t.colo);
-                            st.status_line = format!("Direct · {loc_str} · {now_hm}");
-                            st.tooltip = format!("LARP — Normal Internet · {loc_str}");
-                        }
-                    } else {
-                        if st.connected_since.is_none() {
-                            st.connected_since = Some(Instant::now());
-                        }
-                        if expected == Mode::Warp {
-                            st.icon_state = IconState::Warp;
-                            let loc_str = format_location(&t.loc, &t.colo);
-                            st.status_line = format!("WARP · {loc_str} · {now_hm}");
-                            st.tooltip = format!("LARP — Cloudflare WARP · {loc_str}");
-                        } else {
-                            st.ipv6_leak_warning = check_ipv6_leak(
-                                st.last_direct_ipv6.as_deref(),
-                                vpn_ipv6_opt.as_deref(),
-                            );
-                            st.icon_state = if st.ipv6_leak_warning {
-                                IconState::Error
-                            } else {
-                                active_vpn_icon(&st.vpn_pool, st.active_vpn_id.as_deref())
-                            };
-                            let srv_label = st
-                                .active_vpn_id
-                                .as_ref()
-                                .and_then(|id| st.vpn_pool.iter().find(|s| &s.id == id))
-                                .map(|s| s.label.clone())
-                                .unwrap_or_else(|| "VPN".to_string());
-                            let rtt_part = st
-                                .active_vpn_id
-                                .as_ref()
-                                .and_then(|id| st.last_rtts.get(id).copied().flatten())
-                                .map(|ms| format!(" · {ms} ms"))
-                                .unwrap_or_default();
-                            st.status_line = format!("{srv_label}{rtt_part} · {now_hm}");
-                            st.tooltip = format!("LARP — VPN ({srv_label})");
-                        }
-                    }
-                    log_line(&format!(
-                        "Verified {:?} (vpn={:?}): ip={} loc={} colo={} warp={} ipv6_leak={}",
-                        expected, st.active_vpn_id, t.ip, t.loc, t.colo, t.warp, st.ipv6_leak_warning
-                    ));
-                }
-                Err(reason) => {
-                    st.connected_since = None;
-                    st.icon_state = IconState::Error;
-                    st.status_line = format!("Warning: {reason}");
-                    st.tooltip = format!("LARP — Warning ({reason})");
-                    if st.config.notifications {
-                        st.pending_balloon =
-                            Some(("LARP — Verification Warning".to_string(), reason.clone()));
-                    }
-                    log_line(&format!(
-                        "Verification warning for {:?}: {} (ip={} loc={})",
-                        expected, reason, t.ip, t.loc
-                    ));
-                    drop(st);
-                    notify_ui(ctx);
-                    arm_self_heal_if_eligible(ctx);
-                    return;
-                }
-            }
-        }
-        None => {
-            if expected == Mode::Vpn {
-                if let Some(ip) = ipify_fallback.or_else(probe_ipify) {
-                    let same_ip = st.last_direct_ip.as_deref() == Some(ip.as_str());
-                    st.active_mode = Mode::Vpn;
-                    st.last_verified_ip = Some(ip.clone());
-                    if !same_ip {
-                        ctx.self_heal_attempts.store(0, Ordering::SeqCst);
-                        ctx.vpn_stall_recovered.store(false, Ordering::SeqCst);
-                        unsafe {
-                            let _ = KillTimer(
-                                HWND(ctx.hwnd_raw as *mut core::ffi::c_void),
-                                ID_TIMER_SELF_HEAL,
-                            );
-                        }
-                        if st.connected_since.is_none() {
-                            st.connected_since = Some(Instant::now());
-                        }
-                        st.ipv6_leak_warning = check_ipv6_leak(
-                            st.last_direct_ipv6.as_deref(),
-                            vpn_ipv6_opt.as_deref(),
-                        );
-                        st.icon_state = if st.ipv6_leak_warning {
-                            IconState::Error
-                        } else {
-                            active_vpn_icon(&st.vpn_pool, st.active_vpn_id.as_deref())
-                        };
-                        let srv_label = st
-                            .active_vpn_id
-                            .as_ref()
-                            .and_then(|id| st.vpn_pool.iter().find(|s| &s.id == id))
-                            .map(|s| s.label.clone())
-                            .unwrap_or_else(|| "VPN".to_string());
-                        st.status_line = format!("{srv_label} · {now_hm}");
-                        st.tooltip = format!("LARP — VPN ({srv_label})");
-                        log_line(&format!("Verified Vpn via ipify fallback: ip={ip}"));
-                        drop(st);
-                        notify_ui(ctx);
-                        return;
-                    }
-                }
-            }
-            st.active_mode = live;
-            st.connected_since = None;
-            st.icon_state = IconState::Error;
-            st.status_line = format!("{}: offline or probe failed · {now_hm}", expected.short_label());
-            st.tooltip = format!("LARP — {} (offline/unverified)", expected.label());
-            log_line(&format!("Probe failed/timed out for {:?}", expected));
-            drop(st);
-            notify_ui(ctx);
-            arm_self_heal_if_eligible(ctx);
-            return;
-        }
-    }
-    drop(st);
-    notify_ui(ctx);
-}
-
-fn build_vpn_candidates(
-    available: &[VpnServer],
-    stats: &[ProbeStat],
-    pinned_id: Option<&str>,
-    exclude_id: Option<&str>,
-) -> Vec<VpnServer> {
-    let mut ordered = Vec::with_capacity(available.len());
-    if let Some(pid) = pinned_id {
-        if exclude_id != Some(pid) {
-            if let Some(p) = available.iter().find(|s| s.id == pid) {
-                ordered.push(p.clone());
-            }
-        }
-    }
-    for st in stats {
-        if !ordered.iter().any(|s| s.id == st.server.id) {
-            ordered.push(st.server.clone());
-        }
-    }
-    ordered
-}
-
-fn execute_vpn_smart_switch(ctx: &AppContext, rotate_next: bool, my_gen: u64) {
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    let (pool, vpn_sel, prev_vpn_id) = {
-        let mut st = ctx.state.lock().unwrap();
-        let prev = st.active_vpn_id.clone();
-        st.desired_mode = Mode::Vpn;
-        st.switching = true;
-        st.last_verified_ip = None;
-        st.connected_since = None;
-        st.ipv6_leak_warning = false;
-        st.icon_state = IconState::Switching;
-        st.status_line = if rotate_next {
-            "Rotating to next VPN server...".to_string()
-        } else {
-            "Probing VPN servers...".to_string()
-        };
-        st.tooltip = "LARP — Probing VPN servers...".to_string();
-        st.config.last_mode = Mode::Vpn;
-        st.config.save();
-        (st.vpn_pool.clone(), st.config.vpn_selection.clone(), prev)
-    };
-    notify_ui(ctx);
-
-    stop_adaptive_router_and_pac(ctx);
-    if let Err(e) = stop_all_tunnels(None, &pool) {
-        log_line(&format!("Failed stopping existing tunnels before VPN probe: {e}"));
-        let mut st = ctx.state.lock().unwrap();
-        st.switching = false;
-        st.active_mode = detect_live_mode(&pool).0;
-        st.icon_state = IconState::Error;
-        st.status_line = if e == "WARP_LOCKED" {
-            "WARP locked · Click Unlock".to_string()
-        } else {
-            format!("Error: {e}")
-        };
-        st.tooltip = "LARP — Switch failed".to_string();
-        if st.config.notifications {
-            st.pending_balloon = Some(("LARP — Switch Failed".to_string(), st.status_line.clone()));
-        }
-        drop(st);
-        notify_ui(ctx);
-        return;
-    }
-
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    let available = installed_vpn_servers(&pool);
-    if available.is_empty() {
-        sync_killswitch(ctx, false);
-        let msg = if has_pool_with_missing_engine(&pool) {
-            "VPN engine uninstalled — fix in Manager"
-        } else {
-            "No VPN configs installed — add configs"
-        };
-        let mut st = ctx.state.lock().unwrap();
-        st.switching = false;
-        st.desired_mode = Mode::Normal;
-        st.active_mode = Mode::Normal;
-        st.icon_state = IconState::Error;
-        st.status_line = msg.to_string();
-        st.tooltip = format!("LARP — {msg}");
-        drop(st);
-        notify_ui(ctx);
-        return;
-    }
-
-    let exclude = if rotate_next && available.len() > 1 {
-        prev_vpn_id.as_deref()
-    } else {
-        None
-    };
-    let pinned = if !rotate_next && vpn_sel != "auto" {
-        Some(vpn_sel.as_str())
-    } else {
-        None
-    };
-
-    let stats = probe_pool(&available, exclude, Some((&ctx.switch_gen, my_gen)));
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-    {
-        let mut st = ctx.state.lock().unwrap();
-        for s in &stats {
-            st.last_rtts.insert(s.server.id.clone(), s.avg_rtt_ms);
-        }
-    }
-    let summary: Vec<String> = stats
-        .iter()
-        .map(|s| match s.avg_rtt_ms {
-            Some(ms) => format!("{}={}ms({}/{})", s.server.id, ms, s.replies, 2),
-            None => format!("{}=down", s.server.id),
-        })
-        .collect();
-    log_line(&format!("Pool probe: {}", summary.join(", ")));
-
-    let candidates = build_vpn_candidates(&available, &stats, pinned, exclude);
-    let max_tries = candidates.len().min(3);
-    let mut last_err = String::from("All VPN servers failed verification");
-    let (direct_ip, direct_v6) = {
-        let st = ctx.state.lock().unwrap();
-        (st.last_direct_ip.clone(), st.last_direct_ipv6.clone())
-    };
-
-    for (idx, cand) in candidates.into_iter().take(max_tries).enumerate() {
-        if is_cancelled(ctx, my_gen) {
-            return;
-        }
-        {
-            let mut st = ctx.state.lock().unwrap();
-            st.active_vpn_id = Some(cand.id.clone());
-            st.status_line = format!("Connecting to {}...", cand.label);
-            st.tooltip = format!("LARP — Connecting to {}...", cand.label);
-        }
-        notify_ui(ctx);
-        log_line(&format!(
-            "Attempting VPN candidate #{}: {} ({})",
-            idx + 1,
-            cand.id,
-            cand.service_name
-        ));
-
-        if let Err(e) = start_service_and_wait(&cand.service_name, Duration::from_secs(14)) {
-            log_line(&format!("Failover: {} failed to start ({e})", cand.id));
-            let _ = stop_service_and_wait(&cand.service_name, Duration::from_secs(5));
-            last_err = e;
-            continue;
-        }
-        if is_cancelled(ctx, my_gen) {
-            let _ = stop_service_and_wait(&cand.service_name, Duration::from_secs(5));
-            return;
-        }
-
-        flush_windows_dns_cache();
-        std::thread::sleep(Duration::from_millis(if cand.engine == TunnelEngine::OpenVpn { 1800 } else { 750 }));
-
-        let mut trace = None;
-        for attempt in 0..2 {
-            if is_cancelled(ctx, my_gen) {
-                let _ = stop_service_and_wait(&cand.service_name, Duration::from_secs(5));
-                return;
-            }
-            if let Some(t) = probe_trace() {
-                trace = Some(t);
-                break;
-            }
-            if attempt == 0 {
-                std::thread::sleep(Duration::from_millis(800));
-            }
-        }
-
-        let verified_ip = match trace {
-            Some(t) => match check_vpn_trace_ok(direct_ip.as_deref(), &t.ip, &t.warp) {
-                Ok(()) => Some((t.ip, t.loc, t.colo)),
-                Err(reason) => {
-                    log_line(&format!("Failover: {} failed trace check ({reason})", cand.id));
-                    last_err = reason;
-                    None
-                }
-            },
-            None => {
-                if let Some(ip) = probe_ipify() {
-                    if direct_ip.as_deref() != Some(ip.as_str()) {
-                        Some((ip, cand.country.clone(), cand.country.clone()))
-                    } else {
-                        log_line(&format!("Failover: {} ipify matched direct IP", cand.id));
-                        last_err = "possible IP leak".to_string();
-                        None
-                    }
-                } else {
-                    log_line(&format!("Failover: {} probe timed out", cand.id));
-                    last_err = format!("{} timed out", cand.label);
-                    None
-                }
-            }
-        };
-
-        if let Some((ip, loc, colo)) = verified_ip {
-            if is_cancelled(ctx, my_gen) {
-                let _ = stop_service_and_wait(&cand.service_name, Duration::from_secs(5));
-                return;
-            }
-            sync_killswitch(ctx, true);
-            let ipv6_leak = if direct_v6.is_some() {
-                let v6_now = probe_ipify_v6();
-                check_ipv6_leak(direct_v6.as_deref(), v6_now.as_deref())
-            } else {
-                false
-            };
-
-            ctx.self_heal_attempts.store(0, Ordering::SeqCst);
-            ctx.vpn_stall_recovered.store(false, Ordering::SeqCst);
-            let now_hm = local_hhmm();
-            let mut st = ctx.state.lock().unwrap();
-            st.switching = false;
-            st.active_mode = Mode::Vpn;
-            st.active_vpn_id = Some(cand.id.clone());
-            st.last_verified_ip = Some(ip.clone());
-            st.ipv6_leak_warning = ipv6_leak;
-            st.connected_since = Some(Instant::now());
-            st.icon_state = if ipv6_leak {
-                IconState::Error
-            } else if cand.engine == TunnelEngine::AmneziaWg {
-                IconState::VpnAwg
-            } else {
-                IconState::Vpn
-            };
-            let rtt_part = st
-                .last_rtts
-                .get(&cand.id)
-                .copied()
-                .flatten()
-                .map(|ms| format!(" · {ms} ms"))
-                .unwrap_or_default();
-            st.status_line = format!("{}{} · {now_hm}", cand.label, rtt_part);
-            st.tooltip = format!("LARP — VPN ({})", cand.label);
-            if idx > 0 && st.config.notifications {
-                st.pending_balloon = Some((
-                    "LARP — VPN Failover".to_string(),
-                    format!("Switched to {} after earlier server failed.", cand.label),
-                ));
-            }
-            log_line(&format!(
-                "Verified Vpn ({}): ip={} loc={} colo={} ipv6_leak={ipv6_leak}",
-                cand.id, ip, loc, colo
-            ));
-            drop(st);
-            notify_ui(ctx);
-            return;
-        }
-
-        let _ = stop_service_and_wait(&cand.service_name, Duration::from_secs(6));
-    }
-
-    sync_killswitch(ctx, false);
-    let _ = stop_all_tunnels(None, &pool);
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-    let mut st = ctx.state.lock().unwrap();
-    st.switching = false;
-    st.desired_mode = Mode::Normal;
-    st.active_mode = Mode::Normal;
-    st.active_vpn_id = None;
-    st.connected_since = None;
-    st.icon_state = IconState::Error;
-    st.status_line = format!("VPN failed: {last_err}");
-    st.tooltip = "LARP — VPN failed".to_string();
-    if st.config.notifications {
-        st.pending_balloon = Some(("LARP — VPN Connection Failed".to_string(), last_err));
-    }
-    drop(st);
-    notify_ui(ctx);
-}
-
-pub(crate) fn adaptive_needs_default_vpn(cfg: &AdaptiveConfig) -> bool {
-    cfg.enabled
-        && (cfg.default_plane == AdaptivePlane::Vpn
-            || cfg.enabled_packs.iter().any(|id| {
-                BUILTIN_PACKS
-                    .iter()
-                    .any(|pack| pack.id == id && pack.plane == AdaptivePlane::Vpn)
-            })
-            || cfg
-                .custom_rules
-                .iter()
-                .any(|rule| rule.plane == AdaptivePlane::Vpn && rule.target_vpn.is_none()))
-}
-
-pub(crate) fn selected_adaptive_vpn<'a>(pool: &'a [VpnServer], selection: &str) -> Option<&'a VpnServer> {
-    pool.iter().find(|entry| {
-        (selection == "auto" || entry.id == selection)
-            && matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
-            && query_state(&format!("{}_sec", entry.service_name)) != SvcState::Missing
-    })
-}
-
-pub(crate) fn resolve_pinned_adaptive_vpn<'a>(
-    pool: &'a [VpnServer],
-    target: &str,
-) -> Option<&'a VpnServer> {
-    let needle = target.trim();
-    if needle.is_empty() {
-        return None;
-    }
-    let eligible = |entry: &&VpnServer| {
-        matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn)
-            && query_state(&format!("{}_sec", entry.service_name)) != SvcState::Missing
-    };
-    pool.iter()
-        .filter(eligible)
-        .find(|entry| entry.id.eq_ignore_ascii_case(needle))
-        .or_else(|| {
-            pool.iter()
-                .filter(eligible)
-                .find(|entry| entry.country.eq_ignore_ascii_case(needle))
-        })
-}
-
-fn adapter_binding_for_vpn_sec(entry: &VpnServer) -> Option<wgnt::AdapterBinding> {
-    match entry.engine {
-        TunnelEngine::NativeWg => {
-            wgnt::adapter_binding_by_name(&format!("LARP-larp_{}-sec", entry.id))
-        }
-        TunnelEngine::OpenVpn => wgnt::adapter_binding_by_description_prefix("OpenVPN"),
-        _ => None,
-    }
-}
-
-fn prepare_adaptive_adapters(
-    ctx: &AppContext,
-    cfg: &AdaptiveConfig,
-    pool: &[VpnServer],
-    vpn_selection: &str,
-    gen: u64,
-) -> adaptive::AdaptiveAdapters {
-    let warp_name = "LARP-larp_warp-sec";
-    let wants_warp = cfg.needs_lane(AdaptivePlane::Warp);
-    let picked_vpn = if adaptive_needs_default_vpn(cfg) {
-        selected_adaptive_vpn(pool, vpn_selection)
-    } else {
-        None
-    };
-
-    let mut needed_ids: HashSet<String> = HashSet::new();
-    let mut ovpn_active_id: Option<String> = picked_vpn
-        .filter(|e| e.engine == TunnelEngine::OpenVpn)
-        .map(|e| e.id.clone());
-    if let Some(picked) = picked_vpn {
-        needed_ids.insert(picked.id.clone());
-    }
-    let mut pinned_targets: Vec<(String, &VpnServer)> = Vec::new();
-    for target in cfg.referenced_vpn_targets() {
-        if let Some(srv) = resolve_pinned_adaptive_vpn(pool, &target) {
-            if srv.engine == TunnelEngine::OpenVpn {
-                if let Some(ref existing_ovpn) = ovpn_active_id {
-                    if existing_ovpn != &srv.id {
-                        log_line(&format!(
-                            "Adaptive pin '{target}' ({}) skipped: only one OpenVPN secondary tunnel may be active at once ({existing_ovpn} already active)",
-                            srv.id
-                        ));
-                        continue;
-                    }
-                } else {
-                    ovpn_active_id = Some(srv.id.clone());
-                }
-            }
-            needed_ids.insert(srv.id.clone());
-            pinned_targets.push((target, srv));
-        }
-    }
-
-    if !wants_warp && query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running {
-        if let Err(error) = stop_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8)) {
-            log_line(&format!("Adaptive WARP stop failed: {error}"));
-        }
-    }
-    for entry in pool
-        .iter()
-        .filter(|entry| matches!(entry.engine, TunnelEngine::NativeWg | TunnelEngine::OpenVpn))
-    {
-        if needed_ids.contains(&entry.id) {
-            continue;
-        }
-        let service = format!("{}_sec", entry.service_name);
-        if query_state(&service) == SvcState::Running {
-            if let Err(error) = stop_service_and_wait(&service, Duration::from_secs(8)) {
-                log_line(&format!("Adaptive VPN stop failed: {error}"));
-            }
-        }
-    }
-
-    let warp_if = if wants_warp && !is_cancelled(ctx, gen) && query_state(SVC_NATIVE_WARP_SEC) != SvcState::Missing {
-        if let Err(error) = start_service_and_wait(SVC_NATIVE_WARP_SEC, Duration::from_secs(8)) {
-            log_line(&format!("Adaptive start failed for {SVC_NATIVE_WARP_SEC}: {error}"));
-            None
-        } else {
-            let mut found = None;
-            for _ in 0..24 {
-                if is_cancelled(ctx, gen) {
-                    break;
-                }
-                if let Some(b) = wgnt::adapter_binding_by_name(warp_name) {
-                    found = Some(b);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            if found.is_none() {
-                log_line(&format!("Adaptive adapter {warp_name} has no usable tunnel address"));
-            }
-            found
-        }
-    } else {
-        None
-    };
-
-    let mut started_bindings: HashMap<String, Option<wgnt::AdapterBinding>> = HashMap::new();
-    let mut start_vpn = |entry: &VpnServer| -> Option<wgnt::AdapterBinding> {
-        if let Some(cached) = started_bindings.get(&entry.id) {
-            return *cached;
-        }
-        if is_cancelled(ctx, gen) {
-            return None;
-        }
-        let service = format!("{}_sec", entry.service_name);
-        if query_state(&service) == SvcState::Missing {
-            started_bindings.insert(entry.id.clone(), None);
-            return None;
-        }
-        let timeout = if entry.engine == TunnelEngine::OpenVpn {
-            Duration::from_secs(14)
-        } else {
-            Duration::from_secs(8)
-        };
-        if let Err(error) = start_service_and_wait(&service, timeout) {
-            log_line(&format!("Adaptive start failed for {service}: {error}"));
-            started_bindings.insert(entry.id.clone(), None);
-            return None;
-        }
-        let mut found = None;
-        for _ in 0..40 {
-            if is_cancelled(ctx, gen) {
-                break;
-            }
-            if let Some(b) = adapter_binding_for_vpn_sec(entry) {
-                found = Some(b);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        if found.is_none() {
-            log_line(&format!("Adaptive adapter {} has no usable tunnel address", entry.id));
-        }
-        started_bindings.insert(entry.id.clone(), found);
-        found
-    };
-
-    let vpn_if = picked_vpn.and_then(&mut start_vpn);
-    let mut pinned_vpns = HashMap::new();
-    for (target, srv) in pinned_targets {
-        if let Some(binding) = start_vpn(srv) {
-            pinned_vpns.insert(target, binding);
-        }
-    }
-
-    if !is_cancelled(ctx, gen) {
-        ctx.state.lock().unwrap().active_vpn_id = picked_vpn.map(|s| s.id.clone());
-    }
-    adaptive::AdaptiveAdapters {
-        warp_if,
-        vpn_if,
-        pinned_vpns,
-    }
-}
-
-fn connect_warp_transport(
-    ctx: &AppContext,
-    transport: WarpTransport,
-    pool: &[VpnServer],
-    gen: u64,
-) -> Result<(), String> {
-    let candidates: &[&str] = match transport {
-        WarpTransport::Auto => &[SVC_NATIVE_WARP, SVC_MASQUE_WARP, SVC_CF_WARP],
-        WarpTransport::OfficialSvc => &[SVC_CF_WARP],
-        WarpTransport::Masque443 => &[SVC_MASQUE_WARP],
-        _ => &[SVC_NATIVE_WARP],
-    };
-    let mut failure = "WARP engine unavailable".to_string();
-    for &service in candidates {
-        if is_cancelled(ctx, gen) { return Err("CANCELLED".into()); }
-        if query_state(service) == SvcState::Missing { continue; }
-        stop_all_tunnels(Some(service), pool)?;
-        let started = if service == SVC_CF_WARP {
-            connect_official_warp(&ctx.switch_gen, gen)
-        } else {
-            start_service_and_wait(service, Duration::from_secs(12))
-        };
-        if started.is_ok() && !is_cancelled(ctx, gen) {
-            flush_windows_dns_cache();
-            wait_for_warp_reconnect_if_needed(ctx, Mode::Warp, gen);
-            let verified = if service == SVC_CF_WARP {
-                probe_trace().is_some_and(|trace| matches!(trace.warp.as_str(), "on" | "plus"))
-            } else {
-                let deadline = Instant::now() + Duration::from_secs(6);
-                let mut ok = false;
-                for attempt in 0..5 {
-                    if is_cancelled(ctx, gen) {
-                        break;
-                    }
-                    let delay = Duration::from_millis(if attempt == 0 { 300 } else { 700 });
-                    std::thread::sleep(delay);
-                    if is_cancelled(ctx, gen) {
-                        break;
-                    }
-                    if probe_trace().is_some_and(|trace| matches!(trace.warp.as_str(), "on" | "plus")) {
-                        ok = true;
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                }
-                ok
-            };
-            if verified && !is_cancelled(ctx, gen) {
-                log_line(&format!("WARP egress verified via {service}"));
-                sync_killswitch(ctx, true);
-                return Ok(());
-            }
-        }
-        failure = started.err().unwrap_or_else(|| "WARP egress could not be verified".to_string());
-        log_line(&format!("Cloudflare WARP transport {service} failed: {failure}"));
-        if service == SVC_CF_WARP {
-            disconnect_and_stop_official_warp()?;
-        } else {
-            stop_service_and_wait(service, Duration::from_secs(8))?;
-        }
-    }
-    sync_killswitch(ctx, false);
-    if is_cancelled(ctx, gen) { Err("CANCELLED".to_string()) } else { Err(failure) }
-}
-
-fn adaptive_activation_error(rules: &AdaptiveConfig, pool: &[VpnServer], selection: &str) -> Option<&'static str> {
-    if !rules.enabled {
-        Some("Adaptive is turned off")
-    } else if adaptive_needs_default_vpn(rules) && selected_adaptive_vpn(pool, selection).is_none() {
-        Some("Adaptive VPN needs a native or OpenVPN profile")
-    } else if rules
-        .referenced_vpn_targets()
-        .iter()
-        .any(|target| resolve_pinned_adaptive_vpn(pool, target).is_none())
-    {
-        Some("Pinned Adaptive region needs matching VPN profile")
-    } else if rules.needs_lane(AdaptivePlane::Warp) && query_state(SVC_NATIVE_WARP_SEC) == SvcState::Missing {
-        Some("Adaptive WARP needs setup")
-    } else {
-        None
-    }
-}
-
-fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-    if target == Mode::Vpn {
-        execute_vpn_smart_switch(ctx, false, my_gen);
-        return;
-    }
-
-    let adaptive = (target == Mode::Adaptive).then(AdaptiveConfig::load);
-    if let Some(rules) = adaptive.as_ref() {
-        let mut st = ctx.state.lock().unwrap();
-        if let Some(message) = adaptive_activation_error(rules, &st.vpn_pool, &st.config.vpn_selection) {
-            st.desired_mode = st.active_mode;
-            st.switching = false;
-            st.icon_state = IconState::Error;
-            st.status_line = message.to_string();
-            st.tooltip = format!("LARP — {message}");
-            log_line(message);
-            drop(st);
-            notify_ui(ctx);
-            return;
-        }
-    }
-
-    let (pool, warp_transport, vpn_sel) = {
-        let mut st = ctx.state.lock().unwrap();
-        st.desired_mode = target;
-        st.switching = true;
-        st.last_verified_ip = None;
-        st.active_vpn_id = None;
-        st.connected_since = None;
-        st.ipv6_leak_warning = false;
-        st.icon_state = IconState::Switching;
-        st.status_line = format!("Switching to {}...", target.short_label());
-        st.tooltip = format!("LARP — Switching to {}...", target.label());
-        st.config.last_mode = target;
-        st.config.save();
-        (
-            st.vpn_pool.clone(),
-            st.config.warp_transport,
-            st.config.vpn_selection.clone(),
-        )
-    };
-    log_line(&format!("Switching to {target:?}"));
-    notify_ui(ctx);
-
-    stop_adaptive_router_and_pac(ctx);
-    if target == Mode::Normal || target == Mode::Adaptive {
-        sync_killswitch(ctx, false);
-    }
-
-    let mut error_msg = if target == Mode::Warp {
-        None
-    } else {
-        stop_all_tunnels(None, &pool).err()
-    };
-
-    if error_msg.is_none() && !is_cancelled(ctx, my_gen) {
-        match target {
-            Mode::Normal => {
-                flush_windows_dns_cache();
-                std::thread::sleep(Duration::from_millis(350));
-            }
-            Mode::Warp => {
-                error_msg = connect_warp_transport(ctx, warp_transport, &pool, my_gen).err();
-                if error_msg.as_deref() == Some("CANCELLED") {
-                    return;
-                }
-            }
-            Mode::Adaptive => {
-                let acfg = adaptive.expect("Adaptive settings loaded before switching");
-                if !acfg.enabled {
-                    error_msg = Some("Adaptive is turned off in Manager".to_string());
-                } else if acfg.tun_mode && is_singbox_ready() {
-                    let selected_vpn = selected_adaptive_vpn(&pool, &vpn_sel);
-                    let need_ovpn_bridge = adaptive_needs_default_vpn(&acfg)
-                        && selected_vpn
-                            .is_some_and(|s| s.engine == TunnelEngine::OpenVpn);
-                    let mut ovpn_port: Option<u16> = None;
-                    if need_ovpn_bridge {
-                        let bindings = prepare_adaptive_adapters(ctx, &acfg, &pool, &vpn_sel, my_gen);
-                        if is_cancelled(ctx, my_gen) {
-                            let _ = stop_all_tunnels(None, &pool);
-                            return;
-                        }
-                        if let Ok(router) = adaptive::AdaptiveRouter::start_with_bindings(acfg.clone(), bindings) {
-                            ovpn_port = Some(router.port);
-                            *ctx.adaptive_router.lock().unwrap() = Some(router);
-                        }
-                    }
-                    write_singbox_runtime_meta(&vpn_sel, ovpn_port);
-                    match start_service_and_wait(SVC_SINGBOX, Duration::from_secs(10)) {
-                        Ok(()) => {
-                            flush_windows_dns_cache();
-                            log_line(&format!(
-                                "Started LarpSingBox TUN router ({} app rules, {} site rules)",
-                                acfg.app_rules.len(),
-                                acfg.custom_rules.len()
-                            ));
-                        }
-                        Err(e) => {
-                            stop_adaptive_router_and_pac(ctx);
-                            error_msg = Some(format!("Per-App TUN failed to start: {e}"));
-                        }
-                    }
-                } else {
-                    let bindings = prepare_adaptive_adapters(ctx, &acfg, &pool, &vpn_sel, my_gen);
-                    if is_cancelled(ctx, my_gen) {
-                        let _ = stop_all_tunnels(None, &pool);
-                        return;
-                    }
-                    match adaptive::AdaptiveRouter::start_with_bindings(acfg, bindings) {
-                        Ok(router) => {
-                            let mut slot = ctx.adaptive_router.lock().unwrap();
-                            if is_cancelled(ctx, my_gen) || ctx.shutdown.load(Ordering::SeqCst) {
-                                router.stop();
-                                let _ = stop_all_tunnels(None, &pool);
-                                return;
-                            }
-                            match adaptive::enable_system_pac(router.port) {
-                                Ok(()) => {
-                                    let port = router.port;
-                                    *slot = Some(router);
-                                    flush_windows_dns_cache();
-                                    log_line(&format!(
-                                        "Adaptive HTTP+SOCKS5 proxy listening on 127.0.0.1:{port} and Windows PAC installed"
-                                    ));
-                                }
-                                Err(error) => {
-                                    router.stop();
-                                    error_msg = Some(format!("Could not install Windows proxy: {error}"));
-                                }
-                            }
-                        }
-                        Err(error) => error_msg = Some(format!("Adaptive router failed: {error}")),
-                    }
-                    if error_msg.is_some() {
-                        let _ = stop_all_tunnels(None, &pool);
-                    }
-                }
-            }
-            Mode::Vpn => unreachable!(),
-        }
-    }
-
-    if is_cancelled(ctx, my_gen) {
-        return;
-    }
-
-    if let Some(err) = error_msg {
-        log_line(&format!("Switch error: {err}"));
-        let friendly = if err == "WARP_LOCKED" {
-            "WARP locked · Click Unlock".to_string()
-        } else {
-            format!("Error: {err}")
-        };
-        let mut st = ctx.state.lock().unwrap();
-        st.switching = false;
-        st.desired_mode = Mode::Normal;
-        st.active_mode = detect_live_mode(&pool).0;
-        st.icon_state = IconState::Error;
-        st.status_line = friendly.clone();
-        st.tooltip = "LARP — Switch failed".to_string();
-        if st.config.notifications {
-            st.pending_balloon = Some(("LARP — Switch Failed".to_string(), friendly));
-        }
-        drop(st);
-        notify_ui(ctx);
-    } else {
-        verify_mode(ctx, target, 3, my_gen);
-    }
-}
-
-fn evaluate_and_maybe_autoprotect(ctx: &AppContext, is_portal_tick: bool) -> bool {
-    let ssid = current_wifi_ssid();
-    let (decision, my_gen) = {
-        let mut st = ctx.state.lock().unwrap();
-        if st.paused_until.is_some() {
-            return false;
-        }
-        st.current_ssid = ssid.clone();
-        let d = evaluate_wifi_autoprotect(
-            st.config.wifi_autoprotect,
-            st.config.wifi_protect_mode,
-            st.current_ssid.as_deref(),
-            &st.config.trusted_ssids,
-            st.manual_override_ssid.as_deref(),
-            st.active_mode,
-        );
-        if d == WifiDecision::ClearManualOverride {
-            st.manual_override_ssid = None;
-        }
-        (d, ctx.switch_gen.load(Ordering::SeqCst))
-    };
-
-    let WifiDecision::Engage(target) = decision else {
-        return false;
-    };
-
-    if is_portal_tick {
-        let checks = ctx.portal_checks.fetch_add(1, Ordering::SeqCst);
-        if checks >= 18 {
-            log_line("Captive portal watch timed out (3m); stopping retry");
-            return false;
-        }
-    } else {
-        ctx.portal_checks.store(0, Ordering::SeqCst);
-    }
-
-    match check_captive_portal() {
-        PortalStatus::Clear => {
-            log_line(&format!(
-                "Untrusted Wi-Fi clear of captive portal; auto-protecting with {target:?}"
-            ));
-            {
-                let mut st = ctx.state.lock().unwrap();
-                if st.config.notifications {
-                    st.pending_balloon = Some((
-                        "LARP — Untrusted Wi-Fi Protected".to_string(),
-                        format!("Engaged {} automatically.", target.label()),
-                    ));
-                }
-            }
-            execute_switch(ctx, target, my_gen);
-            true
-        }
-        PortalStatus::CaptivePortal => {
-            log_line("Captive portal detected on Wi-Fi; pausing auto-protect until login");
-            {
-                let mut st = ctx.state.lock().unwrap();
-                st.icon_state = IconState::Switching;
-                st.status_line = "Captive portal — sign in to protect".to_string();
-                st.tooltip = "LARP — Captive portal detected".to_string();
-            }
-            notify_ui(ctx);
-            unsafe {
-                let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
-                let _ = PostMessageW(hwnd, WM_ARM_PORTAL_POLL, WPARAM(0), LPARAM(0));
-            }
-            false
-        }
-        PortalStatus::Offline => {
-            if ctx.portal_checks.load(Ordering::SeqCst) < 3 {
-                unsafe {
-                    let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
-                    let _ = PostMessageW(hwnd, WM_ARM_PORTAL_POLL, WPARAM(0), LPARAM(0));
-                }
-            }
-            false
-        }
-    }
-}
-
-fn refresh_adaptive_adapters(ctx: &AppContext) {
-    let warp_if = (query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running)
-        .then(|| wgnt::adapter_binding_by_name("LARP-larp_warp-sec"))
-        .flatten();
-    let cfg = AdaptiveConfig::load();
-    let (vpn_if, pinned_vpns) = {
-        let state = ctx.state.lock().unwrap();
-        let default_vpn = state
-            .vpn_pool
-            .iter()
-            .find(|entry| state.active_vpn_id.as_ref() == Some(&entry.id))
-            .filter(|entry| query_state(&format!("{}_sec", entry.service_name)) == SvcState::Running)
-            .and_then(adapter_binding_for_vpn_sec);
-        let mut pinned = HashMap::new();
-        for target in cfg.referenced_vpn_targets() {
-            if let Some(entry) = resolve_pinned_adaptive_vpn(&state.vpn_pool, &target) {
-                if query_state(&format!("{}_sec", entry.service_name)) == SvcState::Running {
-                    if let Some(binding) = adapter_binding_for_vpn_sec(entry) {
-                        pinned.insert(target, binding);
-                    }
-                }
-            }
-        }
-        (default_vpn, pinned)
-    };
-    if let Some(router) = ctx.adaptive_router.lock().unwrap().as_ref() {
-        router.refresh_bindings(adaptive::AdaptiveAdapters {
-            warp_if,
-            vpn_if,
-            pinned_vpns,
-        });
-    }
-}
-
-fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) {
-    std::thread::spawn(move || {
-        let mut last_switch_done: Option<Instant> = None;
-        let mut last_net_verify: Option<Instant> = None;
-
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                WorkerCmd::Shutdown => break,
-                WorkerCmd::DisconnectAndExit => {
-                    stop_killswitch_on_exit(&ctx);
-                    stop_adaptive_router_and_pac(&ctx);
-                    let pool = ctx.state.lock().unwrap().vpn_pool.clone();
-                    let _ = stop_all_tunnels(None, &pool);
-                    unsafe {
-                        let hwnd = HWND(ctx.hwnd_raw as *mut core::ffi::c_void);
-                        let _ = PostMessageW(hwnd, WM_FINISH_EXIT, WPARAM(0), LPARAM(0));
-                    }
-                    break;
-                }
-                WorkerCmd::Switch(target, gen_id) => {
-                    execute_switch(&ctx, target, gen_id);
-                    last_switch_done = Some(Instant::now());
-                }
-                WorkerCmd::NextVpnServer(gen_id) => {
-                    execute_vpn_smart_switch(&ctx, true, gen_id);
-                    last_switch_done = Some(Instant::now());
-                }
-                WorkerCmd::SelectVpnServer(sel, gen_id) => {
-                    {
-                        let mut st = ctx.state.lock().unwrap();
-                        st.config.vpn_selection = sel.clone();
-                        st.config.save();
-                    }
-                    log_line(&format!("VPN server preference set to {sel}"));
-                    execute_vpn_smart_switch(&ctx, false, gen_id);
-                    last_switch_done = Some(Instant::now());
-                }
-                WorkerCmd::ProbePoolNow => {
-                    let pool = ctx.state.lock().unwrap().vpn_pool.clone();
-                    let available = installed_vpn_servers(&pool);
-                    if !available.is_empty() {
-                        let stats = probe_pool(&available, None, None);
-                        {
-                            let mut st = ctx.state.lock().unwrap();
-                            for s in &stats {
-                                st.last_rtts.insert(s.server.id.clone(), s.avg_rtt_ms);
-                            }
-                        }
-                        let summary: Vec<String> = stats
-                            .iter()
-                            .map(|s| match s.avg_rtt_ms {
-                                Some(ms) => format!("{}={}ms", s.server.id, ms),
-                                None => format!("{}=down", s.server.id),
-                            })
-                            .collect();
-                        log_line(&format!("Manual pool probe: {}", summary.join(", ")));
-                    }
-                    notify_ui(&ctx);
-                }
-                WorkerCmd::Verify(retries, gen_id) => {
-                    let target = ctx.state.lock().unwrap().desired_mode;
-                    verify_mode(&ctx, target, retries, gen_id);
-                }
-                WorkerCmd::UpdateAdaptive(gen) => {
-                    if is_cancelled(&ctx, gen) { continue; }
-                    sync_killswitch(&ctx, false);
-                    let (target, pool, selection) = {
-                        let st = ctx.state.lock().unwrap();
-                        (st.desired_mode, st.vpn_pool.clone(), st.config.vpn_selection.clone())
-                    };
-                    if target != Mode::Adaptive { continue; }
-                    let cfg = AdaptiveConfig::load();
-                    if !cfg.enabled { continue; }
-                    let use_tun = cfg.tun_mode && is_singbox_ready();
-                    let tun_running = query_state(SVC_SINGBOX) == SvcState::Running;
-                    let pac_running = ctx.adaptive_router.lock().unwrap().as_ref().is_some_and(|r| r.owns_system_pac());
-                    if use_tun || (tun_running && !use_tun) {
-                        // Cleanly switch between PAC and TUN, or restart LarpSingBox with fresh rules
-                        execute_switch(&ctx, Mode::Adaptive, gen);
-                        continue;
-                    }
-                    if !pac_running {
-                        execute_switch(&ctx, Mode::Adaptive, gen);
-                        continue;
-                    }
-                    let bindings = prepare_adaptive_adapters(&ctx, &cfg, &pool, &selection, gen);
-                    if is_cancelled(&ctx, gen) { continue; }
-                    let need_port_rebind = {
-                        let slot = ctx.adaptive_router.lock().unwrap();
-                        slot.as_ref().is_some_and(|r| {
-                            cfg.local_proxy_port >= 1024 && r.port != cfg.local_proxy_port
-                        })
-                    };
-                    if need_port_rebind {
-                        stop_adaptive_router_and_pac(&ctx);
-                        if let Ok(router) = adaptive::AdaptiveRouter::start_with_bindings(cfg, bindings) {
-                            let mut slot = ctx.adaptive_router.lock().unwrap();
-                            if adaptive::enable_system_pac(router.port).is_ok() {
-                                *slot = Some(router);
-                            } else {
-                                router.stop();
-                            }
-                        }
-                    } else if let Some(router) = ctx.adaptive_router.lock().unwrap().as_ref() {
-                        router.refresh_bindings(bindings);
-                    }
-                    verify_mode(&ctx, target, 1, gen);
-                }
-                WorkerCmd::ScmEvent(tag, new_state) => {
-                    if is_maintenance_active(&ctx) {
-                        continue;
-                    }
-                    let (desired, active_vpn_id, pool) = {
-                        let st = ctx.state.lock().unwrap();
-                        (st.desired_mode, st.active_vpn_id.clone(), st.vpn_pool.clone())
-                    };
-                    let expected_svc = expected_active_service(desired, active_vpn_id.as_deref(), &pool, query_state);
-                    let Some(svc) = service_for_tag(&ctx, tag) else {
-                        continue;
-                    };
-
-                    if desired == Mode::Adaptive && svc.ends_with("_sec")
-                        && (new_state == SVC_STATE_DELETED || new_state == SERVICE_STOPPED.0 || new_state == SERVICE_RUNNING.0)
-                    {
-                        let cfg = AdaptiveConfig::load();
-                        let relevant = svc == SVC_NATIVE_WARP_SEC
-                            || pool.iter().any(|entry| {
-                                active_vpn_id.as_ref() == Some(&entry.id)
-                                    && svc == format!("{}_sec", entry.service_name)
-                            })
-                            || cfg.referenced_vpn_targets().iter().any(|target| {
-                                resolve_pinned_adaptive_vpn(&pool, target).is_some_and(|entry| {
-                                    svc == format!("{}_sec", entry.service_name)
-                                })
-                            });
-                        // On a queued startup notification the mode may have
-                        // verified this adapter already. Recheck a recovery only
-                        // while the tray still reports an error.
-                        let recovering = new_state == SERVICE_RUNNING.0
-                            && ctx.state.lock().unwrap().icon_state == IconState::Error;
-                        if relevant && (new_state != SERVICE_RUNNING.0 || recovering) {
-                            let gen = ctx.switch_gen.load(Ordering::SeqCst);
-                            verify_mode(&ctx, desired, 1, gen);
-                        }
-                        continue;
-                    }
-
-                    let deleted = new_state == SVC_STATE_DELETED
-                        || (new_state == SERVICE_STOPPED.0 && query_state(&svc) == SvcState::Missing);
-
-                    if deleted {
-                        log_line(&format!("ENGINE UNINSTALLED: {svc}"));
-                        if expected_svc.as_deref() == Some(svc.as_str()) {
-                            sync_killswitch(&ctx, false);
-                            let live_now = detect_live_mode(&pool).0;
-                            let msg = if svc == SVC_CF_WARP {
-                                "Cloudflare WARP was uninstalled"
-                            } else {
-                                "VPN engine/service uninstalled"
-                            };
-                            {
-                                let mut st = ctx.state.lock().unwrap();
-                                st.active_mode = live_now;
-                                st.desired_mode = live_now;
-                                st.active_vpn_id = None;
-                                st.connected_since = None;
-                                st.ipv6_leak_warning = false;
-                                st.icon_state = IconState::Error;
-                                st.status_line = msg.to_string();
-                                st.tooltip = format!("LARP — {msg}");
-                                if st.config.notifications {
-                                    st.pending_balloon =
-                                        Some(("LARP — Engine Uninstalled".to_string(), msg.to_string()));
-                                }
-                            }
-                        }
-                        notify_ui(&ctx);
-                        continue;
-                    }
-
-                    if expected_svc.as_deref() != Some(svc.as_str()) {
-                        continue;
-                    }
-
-                    if new_state == SERVICE_STOPPED.0 {
-                        if query_state(&svc) != SvcState::Stopped {
-                            continue;
-                        }
-                        log_line(&format!("UNEXPECTED DROP: {svc} stopped"));
-                        {
-                            let mut st = ctx.state.lock().unwrap();
-                            st.active_mode = detect_live_mode(&pool).0;
-                            st.connected_since = None;
-                            st.icon_state = IconState::Error;
-                            st.status_line = format!("{} dropped unexpectedly!", desired.short_label());
-                            st.tooltip = format!("LARP — {} dropped!", desired.label());
-                            if st.config.notifications {
-                                st.pending_balloon = Some((
-                                    "VPN Tunnel Interrupted".to_string(),
-                                    format!("{} stopped unexpectedly.", desired.label()),
-                                ));
-                            }
-                        }
-                        notify_ui(&ctx);
-                    } else if new_state == SERVICE_RUNNING.0 {
-                        if let Some(t) = last_switch_done {
-                            if t.elapsed() < Duration::from_secs(5) {
-                                continue;
-                            }
-                        }
-                        let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
-                        log_line(&format!("Service {svc} entered Running; verifying"));
-                        std::thread::sleep(Duration::from_millis(1200));
-                        verify_mode(&ctx, desired, 2, cur_gen);
-                    }
-                }
-                WorkerCmd::WifiChanged => {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    if evaluate_and_maybe_autoprotect(&ctx, false) {
-                        last_switch_done = Some(Instant::now());
-                    }
-                }
-                WorkerCmd::PortalTick => {
-                    if evaluate_and_maybe_autoprotect(&ctx, true) {
-                        last_switch_done = Some(Instant::now());
-                    }
-                }
-                WorkerCmd::NetworkChanged => {
-                    if is_maintenance_active(&ctx) {
-                        continue;
-                    }
-                    if let Some(t) = last_switch_done {
-                        if t.elapsed() < Duration::from_secs(4) {
-                            continue;
-                        }
-                    }
-                    let is_error = ctx.state.lock().unwrap().icon_state == IconState::Error;
-                    if let Some(t) = last_net_verify {
-                        if should_skip_net_verify_cooldown(is_error, t.elapsed().as_secs()) {
-                            continue;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_secs(2));
-                    let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
-                    if let Some(t) = last_switch_done {
-                        if t.elapsed() < Duration::from_secs(5) {
-                            continue;
-                        }
-                    }
-                    let desired = ctx.state.lock().unwrap().desired_mode;
-                    log_line("Network change detected; re-verifying connection");
-                    verify_mode(&ctx, desired, 2, cur_gen);
-                    last_net_verify = Some(Instant::now());
-                }
-                WorkerCmd::PowerResume => {
-                    std::thread::sleep(Duration::from_millis(2500));
-                    let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
-                    let desired = ctx.state.lock().unwrap().desired_mode;
-                    log_line("System resumed from sleep; re-verifying connection");
-                    verify_mode(&ctx, desired, 2, cur_gen);
-                }
-            }
-        }
-    });
-}
-
-fn handle_add_configs(hwnd: HWND) {
-    let files = pick_conf_files(hwnd);
-    if files.is_empty() {
-        return;
-    }
-    let mut auth_tmp: Option<PathBuf> = None;
-    if staged_files_need_ovpn_auth(&files) {
-        let hint = files
-            .first()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "OpenVPN profile".to_string());
-        let Some((u, p)) = (unsafe { prompt_ovpn_credentials(hwnd, &hint) }) else {
-            return;
-        };
-        let tmp = std::env::temp_dir().join(format!("larp_ovpn_auth_{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, format!("{u}\n{p}\n")).is_err() {
-            return;
-        }
-        auth_tmp = Some(tmp);
-    }
-
-    let sid = match current_user_sid() {
-        Ok(s) => s,
-        Err(e) => {
-            log_line(&format!("Failed reading caller SID: {e}"));
-            return;
-        }
-    };
-    let pool_p = vpn_pool_path();
-    let mut parts = vec!["--import".to_string()];
-    for f in &files {
-        parts.push(quote_win_arg(&f.to_string_lossy()));
-    }
-    parts.push("--user-sid".to_string());
-    parts.push(sid);
-    parts.push("--pool-path".to_string());
-    parts.push(quote_win_arg(&pool_p.to_string_lossy()));
-    parts.push("--mtu-1280".to_string());
-    if let Some(ref ap) = auth_tmp {
-        parts.push("--ovpn-auth-file".to_string());
-        parts.push(quote_win_arg(&ap.to_string_lossy()));
-    }
-
-    let cmdline = parts.join(" ");
-    match launch_elevated_self(hwnd, &cmdline) {
-        Ok(()) => log_line(&format!("Launched elevated importer for {} file(s)", files.len())),
-        Err(e) => {
-            if let Some(ref ap) = auth_tmp {
-                let _ = std::fs::remove_file(ap);
-            }
-            log_line(&format!("Importer cancelled/failed: {e}"));
-        }
-    }
-}
-
-fn handle_enable_warp_admin(hwnd: HWND) {
-    let Ok(sid) = current_user_sid() else {
-        return;
-    };
-    let cmd = format!("--enable-warp --user-sid {sid}");
-    if let Err(e) = launch_elevated_self(hwnd, &cmd) {
-        log_line(&format!("Enable headless WARP cancelled/failed: {e}"));
-    }
-}
-
-fn is_dark_for_cfg(cfg: &AppConfig) -> bool {
-    match cfg.theme {
-        ThemeMode::Dark => true,
-        ThemeMode::Light => false,
-        ThemeMode::System => !is_system_apps_light_theme(),
-    }
-}
-
-pub(crate) fn snapshot_for_flyout() -> flyout::FlyoutSnapshot {
-    let acfg = AdaptiveConfig::load();
-    let adaptive_enabled = acfg.enabled;
-    let adaptive_summary = if !acfg.enabled {
-        "Off · Set up in Manager".to_string()
-    } else {
-        let base = match acfg.detected_preset() {
-            Some(AdaptivePreset::PrivacyFirst) => {
-                if acfg.custom_rules.is_empty() {
-                    "Balanced Privacy".to_string()
-                } else {
-                    format!("Balanced Privacy · {} sites", acfg.custom_rules.len())
-                }
-            }
-            Some(AdaptivePreset::SpeedFirst) => {
-                if acfg.custom_rules.is_empty() {
-                    "Speed First".to_string()
-                } else {
-                    format!("Speed First · {} sites", acfg.custom_rules.len())
-                }
-            }
-            _ => {
-                let p = acfg.enabled_packs.len();
-                let r = acfg.custom_rules.len();
-                let p_lbl = if p == 1 { "category" } else { "categories" };
-                let r_lbl = if r == 1 { "site" } else { "sites" };
-                format!("{p} {p_lbl} · {r} {r_lbl}")
-            }
-        };
-        if acfg.tun_mode && is_singbox_ready() {
-            let n = acfg.app_rules.len();
-            if n > 0 {
-                let a_lbl = if n == 1 { "app" } else { "apps" };
-                format!("TUN · {base} · {n} {a_lbl}")
-            } else {
-                format!("TUN · {base}")
-            }
-        } else {
-            base
-        }
-    };
-    let Some(ctx) = APP.get() else {
-        return flyout::FlyoutSnapshot {
-            dark: !is_system_apps_light_theme(),
-            active_mode: Mode::Normal,
-            desired_mode: Mode::Normal,
-            icon_state: IconState::Normal,
-            switching: false,
-            status_line: "Starting...".to_string(),
-            verified_ip: None,
-            uptime: None,
-            current_ssid: None,
-            warp_status: warp_backend_status(),
-            missing_vpn_engine: false,
-            installed_vpn_count: 0,
-            vpn_selection: "auto".to_string(),
-            active_vpn_id: None,
-            active_vpn_label: None,
-            active_vpn_rtt: None,
-            active_vpn_is_awg: false,
-            pause_remaining: None,
-            kill_switch_on: false,
-            ipv6_leak_warning: false,
-            adaptive_enabled,
-            adaptive_summary,
-            warp_transport_tag: "Auto".to_string(),
-        };
-    };
-
-    let st = ctx.state.lock().unwrap();
-    let dark = is_dark_for_cfg(&st.config);
-    let installed_vpn_count = installed_vpn_servers(&st.vpn_pool).len();
-    let missing_vpn_engine = has_pool_with_missing_engine(&st.vpn_pool);
-    let uptime = st.connected_since.map(|t| format_uptime(t.elapsed()));
-    let active_srv = st
-        .active_vpn_id
-        .as_ref()
-        .and_then(|id| st.vpn_pool.iter().find(|s| &s.id == id));
-    let active_vpn_label = active_srv.map(|s| s.label.clone());
-    let active_vpn_is_awg = active_srv.is_some_and(|s| s.engine == TunnelEngine::AmneziaWg);
-    let active_vpn_rtt = st
-        .active_vpn_id
-        .as_ref()
-        .and_then(|id| st.last_rtts.get(id).copied().flatten());
-    let pause_remaining = st.paused_until.and_then(format_pause_remaining);
-    let kill_switch_on =
-        st.config.kill_switch && query_state(SVC_KILLSWITCH) == SvcState::Running;
-    let warp_transport_tag = if query_state(SVC_MASQUE_WARP) == SvcState::Running {
-        "Connected via HTTPS".to_string()
-    } else if query_state(SVC_CF_WARP) == SvcState::Running {
-        "Official Cloudflare app".to_string()
-    } else {
-        "Fast everyday privacy".to_string()
-    };
-
-    flyout::FlyoutSnapshot {
-        dark,
-        active_mode: st.active_mode,
-        desired_mode: st.desired_mode,
-        icon_state: st.icon_state,
-        switching: st.switching,
-        status_line: st.status_line.clone(),
-        verified_ip: if st.switching || st.icon_state == IconState::Error || st.active_mode == Mode::Adaptive {
-            None
-        } else {
-            st.last_verified_ip.clone()
-        },
-        uptime,
-        current_ssid: st.current_ssid.clone(),
-        warp_status: warp_backend_status(),
-        missing_vpn_engine,
-        installed_vpn_count,
-        vpn_selection: st.config.vpn_selection.clone(),
-        active_vpn_id: st.active_vpn_id.clone(),
-        active_vpn_label,
-        active_vpn_rtt,
-        active_vpn_is_awg,
-        pause_remaining,
-        kill_switch_on,
-        ipv6_leak_warning: st.ipv6_leak_warning,
-        adaptive_enabled,
-        adaptive_summary,
-        warp_transport_tag,
-    }
-}
-
-unsafe fn add_menu_item(
-    m: HMENU,
-    id: usize,
-    text: &str,
-    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
-) {
-    let w = to_wide(text);
-    let _ = AppendMenuW(m, flags, id, PCWSTR(w.as_ptr()));
-}
-
-unsafe fn build_vpn_server_submenu(ctx: &AppContext) -> Option<HMENU> {
-    let (switching, cfg, pool, last_rtts) = {
-        let st = ctx.state.lock().unwrap();
-        (
-            st.switching,
-            st.config.clone(),
-            st.vpn_pool.clone(),
-            st.last_rtts.clone(),
-        )
-    };
-    let installed_count = installed_vpn_servers(&pool).len();
-    let mf = if switching { MF_STRING | MF_GRAYED } else { MF_STRING };
-
-    let Ok(srv_menu) = CreatePopupMenu() else {
-        return None;
-    };
-    add_menu_item(srv_menu, ID_VPN_AUTO, "Auto (Fastest Healthy)", mf);
-    if !pool.is_empty() {
-        let _ = AppendMenuW(srv_menu, MF_SEPARATOR, 0, PCWSTR::null());
-    }
-    for (i, s) in pool.iter().enumerate() {
-        let svc_ok = query_state(&s.service_name) != SvcState::Missing;
-        let eng_ok = engine_exe_installed(s.engine);
-        let rtt_txt = match last_rtts.get(&s.id).copied().flatten() {
-            Some(ms) => format!(" · {ms} ms"),
-            None => String::new(),
-        };
-        let eng_tag = format!(" [{}]", s.engine.short_tag());
-        let text = if !eng_ok {
-            format!("{}{eng_tag} (engine missing)", s.label)
-        } else if !svc_ok {
-            format!("{}{eng_tag} (service missing)", s.label)
-        } else {
-            format!("{}{eng_tag}{rtt_txt}", s.label)
-        };
-        let flags = if svc_ok && eng_ok && !switching {
-            MF_STRING
-        } else {
-            MF_STRING | MF_GRAYED
-        };
-        add_menu_item(srv_menu, ID_VPN_SERVER_BASE + i, &text, flags);
-    }
-    let _ = AppendMenuW(srv_menu, MF_SEPARATOR, 0, PCWSTR::null());
-    if installed_count > 0 {
-        add_menu_item(srv_menu, ID_PROBE_POOL_NOW, "Probe Servers Now", mf);
-    }
-    add_menu_item(srv_menu, ID_ADD_CONFIGS, "Add VPN Config(s)...", mf);
-
-    let sel_id = if cfg.vpn_selection == "auto" {
-        ID_VPN_AUTO
-    } else {
-        pool.iter()
-            .position(|s| s.id == cfg.vpn_selection)
-            .map(|i| ID_VPN_SERVER_BASE + i)
-            .unwrap_or(ID_VPN_AUTO)
-    };
-    let max_id = ID_VPN_SERVER_BASE + pool.len().saturating_sub(1);
-    let _ = CheckMenuRadioItem(
-        srv_menu,
-        ID_VPN_AUTO as u32,
-        max_id.max(ID_VPN_AUTO) as u32,
-        sel_id as u32,
-        MF_BYCOMMAND.0,
-    );
-    Some(srv_menu)
-}
-
-unsafe fn build_preferences_submenu(
-    ctx: &AppContext,
-    include_disconnect_exit: bool,
-) -> Option<HMENU> {
-    let live_ssid = current_wifi_ssid();
-    let (active, switching, cfg, ssid_opt) = {
-        let mut st = ctx.state.lock().unwrap();
-        if live_ssid.is_some() {
-            st.current_ssid = live_ssid;
-        }
-        (
-            st.active_mode,
-            st.switching,
-            st.config.clone(),
-            st.current_ssid.clone(),
-        )
-    };
-    let autostart = is_autostart_enabled();
-    let warp_st = warp_backend_status();
-    let ks_installed = query_state(SVC_KILLSWITCH) != SvcState::Missing;
-    let mf = if switching { MF_STRING | MF_GRAYED } else { MF_STRING };
-
-    let Ok(prefs) = CreatePopupMenu() else {
-        return None;
-    };
-    add_menu_item(
-        prefs,
-        ID_AUTOSTART,
-        "Start with Windows",
-        if autostart { MF_STRING | MF_CHECKED } else { MF_STRING },
-    );
-
-    if let Ok(sub) = CreatePopupMenu() {
-        add_menu_item(sub, ID_STARTUP_NORMAL, "Normal Internet (Default)", MF_STRING);
-        add_menu_item(sub, ID_STARTUP_WARP, "Cloudflare WARP", MF_STRING);
-        add_menu_item(sub, ID_STARTUP_VPN, "VPN (Auto Fastest)", MF_STRING);
-        add_menu_item(sub, ID_STARTUP_LAST, "Last Used Mode", MF_STRING);
-        add_menu_item(sub, ID_STARTUP_ADAPTIVE, "Smart Routing", MF_STRING);
-        let sub_id = match cfg.startup_mode {
-            StartupMode::Normal => ID_STARTUP_NORMAL,
-            StartupMode::Warp => ID_STARTUP_WARP,
-            StartupMode::Vpn => ID_STARTUP_VPN,
-            StartupMode::Adaptive => ID_STARTUP_ADAPTIVE,
-            StartupMode::Last => ID_STARTUP_LAST,
-        };
-        let _ = CheckMenuRadioItem(
-            sub,
-            ID_STARTUP_NORMAL as u32,
-            ID_STARTUP_ADAPTIVE as u32,
-            sub_id as u32,
-            MF_BYCOMMAND.0,
-        );
-        let w = to_wide("Startup Mode");
-        let _ = AppendMenuW(prefs, MF_POPUP, sub.0 as usize, PCWSTR(w.as_ptr()));
-    }
-
-    if warp_st != WarpBackendStatus::NotInstalled {
-        let lbl = if warp_st == WarpBackendStatus::Locked {
-            "Enable 1-click WARP switching (Admin)..."
-        } else {
-            "Repair WARP permissions (Admin)..."
-        };
-        add_menu_item(prefs, ID_ENABLE_WARP_ADMIN, lbl, MF_STRING);
-    }
-
-    let ks_lbl = if ks_installed {
-        "Internet Kill Switch"
-    } else {
-        "Internet Kill Switch (Admin)..."
-    };
-    add_menu_item(
-        prefs,
-        ID_KILL_SWITCH_TOGGLE,
-        ks_lbl,
-        if cfg.kill_switch && ks_installed {
-            MF_STRING | MF_CHECKED
-        } else {
-            MF_STRING
-        },
-    );
-
-    if let Ok(wmenu) = CreatePopupMenu() {
-        add_menu_item(
-            wmenu,
-            ID_WIFI_AUTOPROTECT,
-            "Auto-Protect Untrusted Wi-Fi",
-            if cfg.wifi_autoprotect { MF_STRING | MF_CHECKED } else { MF_STRING },
-        );
-        add_menu_item(wmenu, ID_WIFI_TARGET_WARP, "Protect Using: Cloudflare WARP", MF_STRING);
-        add_menu_item(wmenu, ID_WIFI_TARGET_VPN, "Protect Using: VPN", MF_STRING);
-        let tgt_id = if cfg.wifi_protect_mode == Mode::Vpn {
-            ID_WIFI_TARGET_VPN
-        } else {
-            ID_WIFI_TARGET_WARP
-        };
-        let _ = CheckMenuRadioItem(
-            wmenu,
-            ID_WIFI_TARGET_WARP as u32,
-            ID_WIFI_TARGET_VPN as u32,
-            tgt_id as u32,
-            MF_BYCOMMAND.0,
-        );
-        let _ = AppendMenuW(wmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        if let Some(ref ssid) = ssid_opt {
-            let trusted = cfg.trusted_ssids.iter().any(|t| t == ssid);
-            let lbl = if trusted {
-                format!("Untrust Current Wi-Fi (\"{ssid}\")")
-            } else {
-                format!("Trust Current Wi-Fi (\"{ssid}\")")
-            };
-            add_menu_item(wmenu, ID_WIFI_TRUST_CURRENT, &lbl, MF_STRING);
-        } else {
-            add_menu_item(wmenu, 0, "No Wi-Fi Connected", MF_STRING | MF_GRAYED);
-        }
-        let w = to_wide("Wi-Fi Auto-Protect");
-        let _ = AppendMenuW(prefs, MF_POPUP, wmenu.0 as usize, PCWSTR(w.as_ptr()));
-    }
-
-    if let Ok(thm) = CreatePopupMenu() {
-        add_menu_item(thm, ID_THEME_SYSTEM, "Follow Windows", MF_STRING);
-        add_menu_item(thm, ID_THEME_DARK, "Dark", MF_STRING);
-        add_menu_item(thm, ID_THEME_LIGHT, "Light", MF_STRING);
-        let thm_id = match cfg.theme {
-            ThemeMode::System => ID_THEME_SYSTEM,
-            ThemeMode::Dark => ID_THEME_DARK,
-            ThemeMode::Light => ID_THEME_LIGHT,
-        };
-        let _ = CheckMenuRadioItem(
-            thm,
-            ID_THEME_SYSTEM as u32,
-            ID_THEME_LIGHT as u32,
-            thm_id as u32,
-            MF_BYCOMMAND.0,
-        );
-        let w = to_wide("Theme");
-        let _ = AppendMenuW(prefs, MF_POPUP, thm.0 as usize, PCWSTR(w.as_ptr()));
-    }
-
-    add_menu_item(
-        prefs,
-        ID_HOTKEY_SETTING,
-        "Global Hotkey (Ctrl+Alt+Shift+V)",
-        if cfg.hotkey_enabled { MF_STRING | MF_CHECKED } else { MF_STRING },
-    );
-    add_menu_item(
-        prefs,
-        ID_NOTIFICATIONS,
-        "Failure Notifications",
-        if cfg.notifications { MF_STRING | MF_CHECKED } else { MF_STRING },
-    );
-    let _ = AppendMenuW(prefs, MF_SEPARATOR, 0, PCWSTR::null());
-    add_menu_item(prefs, ID_SETUP_WIZARD, "LARP Manager...", MF_STRING);
-    add_menu_item(prefs, ID_ADD_CONFIGS, "Import VPN Profiles...", mf);
-    add_menu_item(prefs, ID_COPY_DIAGNOSTICS, "Copy Diagnostics (Sanitized)", MF_STRING);
-    add_menu_item(prefs, ID_OPEN_LOG, "Open Log File", MF_STRING);
-
-    if include_disconnect_exit && active != Mode::Normal {
-        let _ = AppendMenuW(prefs, MF_SEPARATOR, 0, PCWSTR::null());
-        add_menu_item(prefs, ID_DISCONNECT_EXIT, "Disconnect && Exit", mf);
-    }
-
-    Some(prefs)
-}
-
-pub(crate) fn show_pause_submenu_at(owner: HWND, x: i32, y: i32) -> usize {
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return 0 };
-        add_menu_item(m, ID_PAUSE_5, "Pause for 5 minutes", MF_STRING);
-        add_menu_item(m, ID_PAUSE_15, "Pause for 15 minutes", MF_STRING);
-        add_menu_item(m, ID_PAUSE_30, "Pause for 30 minutes", MF_STRING);
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(
-            m,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            x,
-            y,
-            0,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(m);
-        cmd.0 as usize
-    }
-}
-
-pub(crate) fn show_vpn_submenu_at(owner: HWND, x: i32, y: i32) -> usize {
-    let Some(ctx) = APP.get() else { return 0 };
-    unsafe {
-        let Some(menu) = build_vpn_server_submenu(ctx) else {
-            return 0;
-        };
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            x,
-            y,
-            0,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        cmd.0 as usize
-    }
-}
-
-pub(crate) fn show_prefs_submenu_at(owner: HWND, x: i32, y: i32) -> usize {
-    let Some(ctx) = APP.get() else { return 0 };
-    unsafe {
-        let Some(menu) = build_preferences_submenu(ctx, true) else {
-            return 0;
-        };
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            x,
-            y,
-            0,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        cmd.0 as usize
-    }
-}
-
-fn show_context_menu(hwnd: HWND, ctx: &AppContext) {
-    let (active, status_line, switching, cfg, ip_opt, pool, active_vpn_id, uptime_opt) = {
-        let st = ctx.state.lock().unwrap();
-        let up = st.connected_since.map(|t| format_uptime(t.elapsed()));
-        (
-            st.active_mode,
-            st.status_line.clone(),
-            st.switching,
-            st.config.clone(),
-            st.last_verified_ip.clone(),
-            st.vpn_pool.clone(),
-            st.active_vpn_id.clone(),
-            up,
-        )
-    };
-    let installed_count = installed_vpn_servers(&pool).len();
-    let warp_st = warp_backend_status();
-
-    let display_status = if let Some(up) = uptime_opt {
-        format!("{status_line} · up {up}")
-    } else {
-        status_line
-    };
-
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-
-        add_menu_item(menu, 0, &format!("LARP v{APP_VERSION}"), MF_STRING | MF_GRAYED);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let mf = if switching { MF_STRING | MF_GRAYED } else { MF_STRING };
-        let warp_label = match warp_st {
-            WarpBackendStatus::Ready => "Cloudflare WARP",
-            WarpBackendStatus::Locked => "Cloudflare WARP (Unlock...)",
-            WarpBackendStatus::NotInstalled => "Cloudflare WARP (Set up...)",
-        };
-        let vpn_label = if has_pool_with_missing_engine(&pool) && installed_count == 0 {
-            "VPN (Engine missing...)".to_string()
-        } else if installed_count == 0 {
-            "VPN (Import profiles...)".to_string()
-        } else if let Some(ref aid) = active_vpn_id {
-            if let Some(s) = pool.iter().find(|x| &x.id == aid) {
-                format!("VPN ({})", s.label)
-            } else {
-                "VPN (Auto Fastest)".to_string()
-            }
-        } else if cfg.vpn_selection != "auto" {
-            if let Some(s) = pool.iter().find(|x| x.id == cfg.vpn_selection) {
-                format!("VPN ({})", s.label)
-            } else {
-                "VPN (Auto Fastest)".to_string()
-            }
-        } else {
-            "VPN (Auto Fastest)".to_string()
-        };
-
-        add_menu_item(menu, ID_MODE_NORMAL, Mode::Normal.label(), mf);
-        add_menu_item(menu, ID_MODE_WARP, warp_label, mf);
-        add_menu_item(menu, ID_MODE_VPN, &vpn_label, mf);
-        let acfg = AdaptiveConfig::load();
-        let adaptive_label = if acfg.enabled {
-            "Smart Routing"
-        } else {
-            "Smart Routing (Set up...)"
-        };
-        add_menu_item(menu, ID_MODE_ADAPTIVE, adaptive_label, mf);
-
-        let active_id = match active {
-            Mode::Normal => ID_MODE_NORMAL,
-            Mode::Warp => ID_MODE_WARP,
-            Mode::Vpn => ID_MODE_VPN,
-            Mode::Adaptive => ID_MODE_ADAPTIVE,
-        };
-        let _ = CheckMenuRadioItem(
-            menu,
-            ID_MODE_NORMAL as u32,
-            ID_MODE_ADAPTIVE as u32,
-            active_id as u32,
-            MF_BYCOMMAND.0,
-        );
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add_menu_item(menu, 0, &display_status, MF_STRING | MF_GRAYED);
-        if active == Mode::Vpn && installed_count > 1 {
-            add_menu_item(menu, ID_NEXT_VPN_SERVER, "Switch to Next VPN Server", mf);
-        }
-        if active != Mode::Normal && !switching {
-            add_menu_item(menu, ID_PAUSE_15, "Pause for 15 minutes", MF_STRING);
-        }
-        if let Some(ref ip) = ip_opt {
-            add_menu_item(menu, ID_COPY_IP, &format!("Copy IP: {ip}"), MF_STRING);
-        }
-        add_menu_item(
-            menu,
-            ID_VERIFY_NOW,
-            "Verify Connection",
-            if switching { MF_STRING | MF_GRAYED } else { MF_STRING },
-        );
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        if let Some(srv_menu) = build_vpn_server_submenu(ctx) {
-            let w = to_wide("VPN Server");
-            let _ = AppendMenuW(menu, MF_POPUP, srv_menu.0 as usize, PCWSTR(w.as_ptr()));
-        }
-
-        if let Some(prefs) = build_preferences_submenu(ctx, false) {
-            let w = to_wide("Preferences");
-            let _ = AppendMenuW(menu, MF_POPUP, prefs.0 as usize, PCWSTR(w.as_ptr()));
-        }
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        if active != Mode::Normal {
-            add_menu_item(menu, ID_DISCONNECT_EXIT, "Disconnect && Exit", mf);
-        }
-        add_menu_item(menu, ID_EXIT, "Exit", MF_STRING);
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-    }
-}
-
-fn begin_pause(hwnd: HWND, ctx: &AppContext, mins: u64) {
-    let prev_mode = {
-        let mut st = ctx.state.lock().unwrap();
-        let m = if st.active_mode != Mode::Normal {
-            st.active_mode
-        } else {
-            st.desired_mode
-        };
-        if m == Mode::Normal {
-            return;
-        }
-        st.paused_until = Some(Instant::now() + Duration::from_secs(mins * 60));
-        st.paused_resume_mode = Some(m);
-        st.manual_override_ssid = st.current_ssid.clone();
-        st.desired_mode = Mode::Normal;
-        st.switching = true;
-        st.last_verified_ip = None;
-        st.icon_state = IconState::Switching;
-        st.status_line = format!("Pausing for {mins}m...");
-        st.tooltip = format!("LARP — Pausing ({mins}m)...");
-        m
-    };
-    log_line(&format!("Quick Pause started: {mins}m (will resume {prev_mode:?})"));
-    let _ = prev_mode;
-    unsafe {
-        let _ = KillTimer(hwnd, ID_TIMER_PORTAL_CHECK);
-        let _ = SetTimer(hwnd, ID_TIMER_PAUSE_RESUME, 15000, None);
-    }
-    ensure_tray_icon(ctx, false);
-    flyout::refresh_if_open();
-    ctx.self_heal_attempts.store(0, Ordering::SeqCst);
-    let gen_id = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = ctx.tx.send(WorkerCmd::Switch(Mode::Normal, gen_id));
-}
-
 fn trigger_mode_switch(hwnd: HWND, ctx: &AppContext, target: Mode) {
     unsafe {
         let _ = KillTimer(hwnd, ID_TIMER_ADAPTIVE_RETRY);
@@ -3349,7 +553,7 @@ fn trigger_mode_switch(hwnd: HWND, ctx: &AppContext, target: Mode) {
     }
     let gen_id = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = lock_or_recover(&ctx.state);
         st.paused_until = None;
         st.paused_resume_mode = None;
         if target == Mode::Normal {
@@ -3389,33 +593,55 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let new_cfg = AppConfig::load();
             let count = new_pool.len();
             let hotkey_en = new_cfg.hotkey_enabled;
-            let was_adaptive = {
-                let mut st = ctx.state.lock().unwrap();
+            let (was_adaptive, wifi_changed, warp_retrigger) = {
+                let mut st = lock_or_recover(&ctx.state);
+                let prev_cfg = st.config.clone();
+                let wifi_changed = new_cfg.wifi_autoprotect
+                    && (!prev_cfg.wifi_autoprotect
+                        || prev_cfg.wifi_protect_mode != new_cfg.wifi_protect_mode);
+                if wifi_changed {
+                    st.manual_override_ssid = None;
+                }
+                let warp_retrigger = prev_cfg.warp_transport != new_cfg.warp_transport
+                    && st.active_mode == Mode::Warp
+                    && !st.switching;
                 st.vpn_pool = new_pool.clone();
                 st.config = new_cfg;
-                st.active_mode == Mode::Adaptive || st.desired_mode == Mode::Adaptive
+                (
+                    st.active_mode == Mode::Adaptive || st.desired_mode == Mode::Adaptive,
+                    wifi_changed,
+                    warp_retrigger,
+                )
             };
             let acfg = AdaptiveConfig::load();
-            if let Some(ref router) = *ctx.adaptive_router.lock().unwrap() {
+            if let Some(ref router) = *lock_or_recover(&ctx.adaptive_router) {
                 if router.update_rules(acfg.clone()) {
                     let _ = SetTimer(hwnd, ID_TIMER_PAC_REFRESH, 900, None);
                 }
             }
-            if was_adaptive && !acfg.enabled {
+            let switched_off_adaptive = was_adaptive && !acfg.enabled;
+            if switched_off_adaptive {
                 trigger_mode_switch(hwnd, ctx, Mode::Normal);
+            } else if warp_retrigger {
+                trigger_mode_switch(hwnd, ctx, Mode::Warp);
             }
             sync_hotkey(hwnd, hotkey_en);
             ensure_watchers_for_pool(ctx, &new_pool);
             log_line(&format!("Reloaded VPN pool & config: {count} server(s)"));
             flyout::refresh_if_open();
             wizard::refresh_theme_if_open();
-            let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
-            let command = if was_adaptive && acfg.enabled {
-                WorkerCmd::UpdateAdaptive(cur_gen)
-            } else {
-                WorkerCmd::Verify(1, cur_gen)
-            };
-            let _ = ctx.tx.send(command);
+            if wifi_changed {
+                let _ = ctx.tx.send(WorkerCmd::WifiChanged);
+            }
+            if !switched_off_adaptive && !warp_retrigger {
+                let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
+                let command = if was_adaptive && acfg.enabled {
+                    WorkerCmd::UpdateAdaptive(cur_gen)
+                } else {
+                    WorkerCmd::Verify(1, cur_gen)
+                };
+                let _ = ctx.tx.send(command);
+            }
         }
         return LRESULT(0);
     }
@@ -3423,7 +649,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     let wiz_msg = WM_SHOW_WIZARD.load(Ordering::Relaxed);
     if wiz_msg != 0 && msg == wiz_msg {
         if let Some(ctx) = APP.get() {
-            let cfg = ctx.state.lock().unwrap().config.clone();
+            let cfg = lock_or_recover(&ctx.state).config.clone();
             show_setup_wizard(&cfg, ctx.hwnd_raw, WM_RELOAD_POOL.load(Ordering::Relaxed));
         }
         return LRESULT(0);
@@ -3475,7 +701,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     .map(PathBuf::from)
                     .collect();
                 if let Some(ctx) = APP.get() {
-                    let cfg = ctx.state.lock().unwrap().config.clone();
+                    let cfg = lock_or_recover(&ctx.state).config.clone();
                     show_manager_tab(
                         &cfg,
                         WizardStep::Configure,
@@ -3493,7 +719,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if ev == WM_LBUTTONUP {
                 if let Some(ctx) = APP.get() {
                     if let Some(ssid) = current_wifi_ssid() {
-                        ctx.state.lock().unwrap().current_ssid = Some(ssid);
+                        lock_or_recover(&ctx.state).current_ssid = Some(ssid);
                     }
                 }
                 flyout::toggle_flyout(hwnd);
@@ -3517,7 +743,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if wparam.0 as i32 == ID_HOTKEY_TOGGLE {
                 if let Some(ctx) = APP.get() {
                     let target = {
-                        let st = ctx.state.lock().unwrap();
+                        let st = lock_or_recover(&ctx.state);
                         if st.active_mode == Mode::Normal {
                             if st.config.last_mode != Mode::Normal {
                                 st.config.last_mode
@@ -3543,7 +769,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let slice = std::slice::from_raw_parts(ptr, len);
                 if String::from_utf16_lossy(slice) == "ImmersiveColorSet" {
                     if let Some(ctx) = APP.get() {
-                        let theme = ctx.state.lock().unwrap().config.theme;
+                        let theme = lock_or_recover(&ctx.state).config.theme;
                         let _ = apply_theme(theme);
                         rebuild_icons(ctx, 0);
                         ensure_tray_icon(ctx, false);
@@ -3576,7 +802,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = KillTimer(hwnd, ID_TIMER_ADAPTIVE_RETRY);
                     let generation = ctx.switch_gen.load(Ordering::SeqCst);
                     let still_unverified = {
-                        let state = ctx.state.lock().unwrap();
+                        let state = lock_or_recover(&ctx.state);
                         state.desired_mode == Mode::Adaptive && !state.switching
                             && state.icon_state == IconState::Error
                     };
@@ -3585,7 +811,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                 } else if wparam.0 == ID_TIMER_PAC_REFRESH {
                     let _ = KillTimer(hwnd, ID_TIMER_PAC_REFRESH);
-                    if let Some(router) = ctx.adaptive_router.lock().unwrap().as_ref() {
+                    if let Some(router) = lock_or_recover(&ctx.adaptive_router).as_ref() {
                         if let Err(error) = router.refresh_pac() {
                             log_line(&format!("Could not refresh Windows proxy: {error}"));
                         }
@@ -3595,7 +821,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = ctx.tx.send(WorkerCmd::PortalTick);
                 } else if wparam.0 == ID_TIMER_PAUSE_RESUME {
                     let resume_target = {
-                        let mut st = ctx.state.lock().unwrap();
+                        let mut st = lock_or_recover(&ctx.state);
                         if let Some(until) = st.paused_until {
                             if let Some(rem) = format_pause_remaining(until) {
                                 if !st.switching {
@@ -3683,7 +909,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_MODE_NORMAL => trigger_mode_switch(hwnd, ctx, Mode::Normal),
                     ID_MODE_WARP => match warp_backend_status() {
                         WarpBackendStatus::NotInstalled => {
-                            let cfg = ctx.state.lock().unwrap().config.clone();
+                            let cfg = lock_or_recover(&ctx.state).config.clone();
                             show_manager_tab(
                                 &cfg,
                                 WizardStep::Engines,
@@ -3697,7 +923,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     },
                     ID_MODE_VPN => {
                         let (has_servers, missing_eng) = {
-                            let pool = ctx.state.lock().unwrap().vpn_pool.clone();
+                            let pool = lock_or_recover(&ctx.state).vpn_pool.clone();
                             (
                                 !installed_vpn_servers(&pool).is_empty(),
                                 has_pool_with_missing_engine(&pool),
@@ -3706,7 +932,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         if has_servers {
                             trigger_mode_switch(hwnd, ctx, Mode::Vpn);
                         } else if missing_eng {
-                            let cfg = ctx.state.lock().unwrap().config.clone();
+                            let cfg = lock_or_recover(&ctx.state).config.clone();
                             show_manager_tab(
                                 &cfg,
                                 WizardStep::Engines,
@@ -3715,7 +941,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                 WM_RELOAD_POOL.load(Ordering::Relaxed),
                             );
                         } else {
-                            let cfg = ctx.state.lock().unwrap().config.clone();
+                            let cfg = lock_or_recover(&ctx.state).config.clone();
                             show_manager_tab(
                                 &cfg,
                                 WizardStep::Configure,
@@ -3728,11 +954,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_MODE_ADAPTIVE => {
                         let rules = AdaptiveConfig::load();
                         let needs_setup = {
-                            let st = ctx.state.lock().unwrap();
+                            let st = lock_or_recover(&ctx.state);
                             adaptive_activation_error(&rules, &st.vpn_pool, &st.config.vpn_selection).is_some()
                         };
                         if needs_setup {
-                            let cfg = ctx.state.lock().unwrap().config.clone();
+                            let cfg = lock_or_recover(&ctx.state).config.clone();
                             show_manager_tab(
                                 &cfg,
                                 WizardStep::Adaptive,
@@ -3745,7 +971,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                     }
                     ID_OPEN_ADAPTIVE_TAB => {
-                        let cfg = ctx.state.lock().unwrap().config.clone();
+                        let cfg = lock_or_recover(&ctx.state).config.clone();
                         show_manager_tab(
                             &cfg,
                             WizardStep::Adaptive,
@@ -3758,10 +984,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_PAUSE_15 => begin_pause(hwnd, ctx, 15),
                     ID_PAUSE_30 => begin_pause(hwnd, ctx, 30),
                     ID_RESUME_PAUSE => {
-                        let target = ctx
-                            .state
-                            .lock()
-                            .unwrap()
+                        let target = lock_or_recover(&ctx.state)
                             .paused_resume_mode
                             .unwrap_or(Mode::Warp);
                         trigger_mode_switch(hwnd, ctx, target);
@@ -3770,7 +993,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = KillTimer(hwnd, ID_TIMER_PAUSE_RESUME);
                         let gen_id = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         {
-                            let mut st = ctx.state.lock().unwrap();
+                            let mut st = lock_or_recover(&ctx.state);
                             st.paused_until = None;
                             st.paused_resume_mode = None;
                             st.desired_mode = Mode::Vpn;
@@ -3791,7 +1014,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = KillTimer(hwnd, ID_TIMER_PAUSE_RESUME);
                         let gen_id = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         {
-                            let mut st = ctx.state.lock().unwrap();
+                            let mut st = lock_or_recover(&ctx.state);
                             st.paused_until = None;
                             st.paused_resume_mode = None;
                             st.desired_mode = Mode::Vpn;
@@ -3807,15 +1030,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     ID_ADD_CONFIGS => handle_add_configs(hwnd),
                     ID_SETUP_WIZARD => {
-                        let cfg = ctx.state.lock().unwrap().config.clone();
+                        let cfg = lock_or_recover(&ctx.state).config.clone();
                         show_setup_wizard(&cfg, ctx.hwnd_raw, WM_RELOAD_POOL.load(Ordering::Relaxed));
                     }
                     x if x >= ID_VPN_SERVER_BASE => {
                         let idx = x - ID_VPN_SERVER_BASE;
-                        let sel = ctx
-                            .state
-                            .lock()
-                            .unwrap()
+                        let sel = lock_or_recover(&ctx.state)
                             .vpn_pool
                             .get(idx)
                             .map(|s| (s.id.clone(), s.label.clone()));
@@ -3823,7 +1043,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             let _ = KillTimer(hwnd, ID_TIMER_PAUSE_RESUME);
                             let gen_id = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
                             {
-                                let mut st = ctx.state.lock().unwrap();
+                                let mut st = lock_or_recover(&ctx.state);
                                 st.paused_until = None;
                                 st.paused_resume_mode = None;
                                 st.desired_mode = Mode::Vpn;
@@ -3839,7 +1059,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                     }
                     ID_COPY_IP => {
-                        let ip = ctx.state.lock().unwrap().last_verified_ip.clone();
+                        let ip = lock_or_recover(&ctx.state).last_verified_ip.clone();
                         if let Some(ip) = ip {
                             copy_text_to_clipboard(hwnd, &ip);
                             log_line(&format!("Copied IP to clipboard: {ip}"));
@@ -3847,7 +1067,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     ID_VERIFY_NOW => {
                         {
-                            let mut st = ctx.state.lock().unwrap();
+                            let mut st = lock_or_recover(&ctx.state);
                             st.switching = true;
                             st.status_line = "Verifying connection...".to_string();
                         }
@@ -3871,30 +1091,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                                     sid
                                 );
                                 if launch_elevated_self(hwnd, &args).is_ok() {
-                                    let mut st = ctx.state.lock().unwrap();
+                                    let mut st = lock_or_recover(&ctx.state);
                                     st.config.kill_switch = true;
                                     st.config.save();
                                 }
                             }
                         } else {
                             {
-                                let mut st = ctx.state.lock().unwrap();
+                                let mut st = lock_or_recover(&ctx.state);
                                 st.config.kill_switch = !st.config.kill_switch;
                                 st.config.save();
                             }
-                            let active = ctx.state.lock().unwrap().active_mode;
+                            let active = lock_or_recover(&ctx.state).active_mode;
                             sync_killswitch(ctx, active == Mode::Warp || active == Mode::Vpn);
                             flyout::refresh_if_open();
                         }
                     }
                     ID_NOTIFICATIONS => {
-                        let mut st = ctx.state.lock().unwrap();
+                        let mut st = lock_or_recover(&ctx.state);
                         st.config.notifications = !st.config.notifications;
                         st.config.save();
                     }
                     ID_WIFI_AUTOPROTECT => {
                         let enabled = {
-                            let mut st = ctx.state.lock().unwrap();
+                            let mut st = lock_or_recover(&ctx.state);
                             st.config.wifi_autoprotect = !st.config.wifi_autoprotect;
                             st.manual_override_ssid = None;
                             st.config.save();
@@ -3907,14 +1127,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     ID_WIFI_TARGET_WARP | ID_WIFI_TARGET_VPN => {
                         let mode = if id == ID_WIFI_TARGET_VPN { Mode::Vpn } else { Mode::Warp };
-                        let mut st = ctx.state.lock().unwrap();
+                        let mut st = lock_or_recover(&ctx.state);
                         st.config.wifi_protect_mode = mode;
                         st.config.save();
                     }
                     ID_WIFI_TRUST_CURRENT => {
+                        let live_ssid = current_wifi_ssid();
                         let (ssid_opt, now_trusted) = {
-                            let mut st = ctx.state.lock().unwrap();
-                            let ssid_opt = st.current_ssid.clone();
+                            let mut st = lock_or_recover(&ctx.state);
+                            if let Some(ref s) = live_ssid {
+                                st.current_ssid = Some(s.clone());
+                            }
+                            let ssid_opt = live_ssid.or_else(|| st.current_ssid.clone());
                             let mut now_trusted = false;
                             if let Some(ref ssid) = ssid_opt {
                                 if let Some(pos) = st.config.trusted_ssids.iter().position(|x| x == ssid) {
@@ -3937,7 +1161,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     ID_HOTKEY_SETTING => {
                         let enabled = {
-                            let mut st = ctx.state.lock().unwrap();
+                            let mut st = lock_or_recover(&ctx.state);
                             st.config.hotkey_enabled = !st.config.hotkey_enabled;
                             st.config.save();
                             st.config.hotkey_enabled
@@ -3946,7 +1170,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     ID_COPY_DIAGNOSTICS => {
                         let report = {
-                            let st = ctx.state.lock().unwrap();
+                            let st = lock_or_recover(&ctx.state);
                             build_diagnostics_report(
                                 &st.config,
                                 &st.vpn_pool,
@@ -3971,7 +1195,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             ID_STARTUP_LAST => StartupMode::Last,
                             _ => StartupMode::Normal,
                         };
-                        let mut st = ctx.state.lock().unwrap();
+                        let mut st = lock_or_recover(&ctx.state);
                         st.config.startup_mode = mode;
                         st.config.save();
                         log_line(&format!("Startup mode set to {}", mode.as_str()));
@@ -3984,7 +1208,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             _ => ThemeMode::System,
                         };
                         {
-                            let mut st = ctx.state.lock().unwrap();
+                            let mut st = lock_or_recover(&ctx.state);
                             st.config.theme = mode;
                             st.config.save();
                         }
@@ -4009,7 +1233,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_DISCONNECT_EXIT => {
                         let _ = UnregisterHotKey(hwnd, ID_HOTKEY_TOGGLE);
                         {
-                            let mut st = ctx.state.lock().unwrap();
+                            let mut st = lock_or_recover(&ctx.state);
                             st.switching = true;
                             st.icon_state = IconState::Switching;
                             st.status_line = "Disconnecting before exit...".to_string();
@@ -4130,7 +1354,7 @@ fn main() {
         sync_hotkey(hwnd, cfg.hotkey_enabled);
 
         let vpn_pool = load_vpn_pool();
-        let startup_target = cfg.startup_mode.resolve(cfg.last_mode);
+        let startup_target = resolve_startup_target(&cfg, AdaptiveConfig::load().enabled);
         let (live, live_vpn_id) = enforce_startup_cleanliness(startup_target, &vpn_pool);
         let initial_icon = match live {
             Mode::Normal => IconState::Normal,
@@ -4240,7 +1464,7 @@ fn main() {
         drop(_wifi_watcher);
         drop(_net_watcher);
 
-        for raw in *ctx.icons.lock().unwrap() {
+        for raw in *lock_or_recover(&ctx.icons) {
             let h = HICON(raw as *mut core::ffi::c_void);
             if !h.is_invalid() {
                 let _ = DestroyIcon(h);
@@ -4249,6 +1473,7 @@ fn main() {
         if let Ok(h) = mutex_handle {
             let _ = CloseHandle(h);
         }
+        CoUninitialize();
     }
 }
 
@@ -4395,5 +1620,21 @@ mod tests {
         assert_eq!(format_location("CH", "ZRH"), "CH (ZRH)");
         assert_eq!(format_location("", ""), "Verified");
         assert_eq!(expected_active_service(Mode::Vpn, Some("missing"), &[], |_| SvcState::Stopped), None);
+    }
+
+    #[test]
+    fn startup_target_falls_back_when_adaptive_disabled_and_pause_skips_last_mode() {
+        let mut cfg = AppConfig {
+            startup_mode: StartupMode::Adaptive,
+            last_mode: Mode::Adaptive,
+            ..Default::default()
+        };
+        assert_eq!(resolve_startup_target(&cfg, false), Mode::Normal);
+        assert_eq!(resolve_startup_target(&cfg, true), Mode::Adaptive);
+        cfg.startup_mode = StartupMode::Last;
+        assert_eq!(resolve_startup_target(&cfg, false), Mode::Normal);
+        assert_eq!(resolve_startup_target(&cfg, true), Mode::Adaptive);
+        assert!(!should_persist_last_mode(true));
+        assert!(should_persist_last_mode(false));
     }
 }

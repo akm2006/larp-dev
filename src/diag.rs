@@ -49,7 +49,7 @@ fn looks_like_redactable_ipv4(tok: &str) -> bool {
 }
 
 /// Redacts IPv4 addresses, IPv6 addresses, and Wi-Fi SSIDs while preserving timestamps & versions.
-pub fn redact_sensitive(text: &str, known_ssids: &[String]) -> String {
+fn redact_sensitive(text: &str, known_ssids: &[String]) -> String {
     let mut s = text.to_string();
     for ssid in known_ssids {
         if !ssid.is_empty() {
@@ -69,7 +69,7 @@ pub fn redact_sensitive(text: &str, known_ssids: &[String]) -> String {
             }
             let raw_tok: String = chars[start..i].iter().collect();
             let prev_char = start.checked_sub(1).map(|idx| chars[idx]);
-            let trimmed_tok = raw_tok.trim_end_matches(|c| c == '.' || c == ':');
+            let trimmed_tok = raw_tok.trim_end_matches(['.', ':']);
             let suffix_len = raw_tok.len() - trimmed_tok.len();
 
             if looks_like_ipv6(trimmed_tok) {
@@ -83,7 +83,7 @@ pub fn redact_sensitive(text: &str, known_ssids: &[String]) -> String {
                 if suffix_len > 0 {
                     out.push_str(&raw_tok[trimmed_tok.len()..]);
                 }
-            } else if let Ok(_) = Ipv4Addr::from_str(trimmed_tok) {
+            } else if Ipv4Addr::from_str(trimmed_tok).is_ok() {
                 // loopback/zero kept intact
                 out.push_str(&raw_tok);
             } else {

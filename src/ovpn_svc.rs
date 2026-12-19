@@ -1,4 +1,5 @@
 use crate::config::{local_timestamp, openvpn_exe_path, to_wide, PROGRAMDATA_DIR};
+use crate::netutil::lock_or_recover;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
@@ -93,7 +94,7 @@ unsafe extern "system" fn ovpn_service_main(
     _argc: u32,
     _argv: *mut windows::core::PWSTR,
 ) {
-    let tunnel_name = OVPN_TUNNEL_NAME.lock().unwrap().clone();
+    let tunnel_name = lock_or_recover(&OVPN_TUNNEL_NAME).clone();
     let secondary = OVPN_SECONDARY.load(Ordering::SeqCst);
     let svc_name = if secondary {
         format!("LarpOvpnTunnel${tunnel_name}_sec")
@@ -243,7 +244,7 @@ pub fn run_ovpn_service(tunnel_name: &str, secondary: bool) -> i32 {
         append_svc_log(&format!("Rejected invalid tunnel name: {tunnel_name}"));
         return 1;
     }
-    *OVPN_TUNNEL_NAME.lock().unwrap() = tunnel_name.to_string();
+    *lock_or_recover(&OVPN_TUNNEL_NAME) = tunnel_name.to_string();
     OVPN_SECONDARY.store(secondary, Ordering::SeqCst);
     OVPN_STOP_REQ.store(false, Ordering::SeqCst);
     OVPN_STOP_EVENT.store(0, Ordering::SeqCst);

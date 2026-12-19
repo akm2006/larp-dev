@@ -20,7 +20,7 @@ pub const SVC_SINGBOX: &str = "LarpSingBox";
 pub const SVC_OPENVPN_LEGACY: &str = "OpenVPNService";
 pub const SVC_OPENVPN_INTERACTIVE: &str = "OpenVPNServiceInteractive";
 pub const SVC_AMNEZIAWG_MANAGER: &str = "AmneziaWGManager";
-pub const SVC_WIREGUARD_MANAGER: &str = "WireGuardManager";
+const SVC_WIREGUARD_MANAGER: &str = "WireGuardManager";
 const OVPN_GUI_RUN_VALUE: &str = "OpenVPN-GUI";
 pub const PROGRAMDATA_DIR: &str = r"C:\ProgramData\LARP";
 pub const PROGRAMDATA_SVC_EXE: &str = r"C:\ProgramData\LARP\larp-svc.exe";
@@ -296,7 +296,7 @@ pub fn openvpn_exe_path() -> Option<PathBuf> {
     None
 }
 
-pub fn openvpn_gui_exe_path() -> Option<PathBuf> {
+fn openvpn_gui_exe_path() -> Option<PathBuf> {
     for candidate in [
         r"C:\Program Files\OpenVPN\bin\openvpn-gui.exe",
         r"C:\Program Files (x86)\OpenVPN\bin\openvpn-gui.exe",
@@ -323,7 +323,7 @@ pub enum AwgEngineState {
     HeadlessReady,
 }
 
-pub fn classify_ovpn_state(
+fn classify_ovpn_state(
     exe_present: bool,
     gui_exe_present: bool,
     ovpn_svc_present: bool,
@@ -339,7 +339,7 @@ pub fn classify_ovpn_state(
     }
 }
 
-pub fn classify_awg_state(exe_present: bool, manager_svc_present: bool) -> AwgEngineState {
+fn classify_awg_state(exe_present: bool, manager_svc_present: bool) -> AwgEngineState {
     if !exe_present {
         AwgEngineState::NotInstalled
     } else if manager_svc_present {
@@ -349,7 +349,7 @@ pub fn classify_awg_state(exe_present: bool, manager_svc_present: bool) -> AwgEn
     }
 }
 
-pub fn is_openvpn_gui_autorun_present() -> bool {
+fn is_openvpn_gui_autorun_present() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         let subkey = to_wide(RUN_KEY);

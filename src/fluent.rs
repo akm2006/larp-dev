@@ -62,7 +62,7 @@ fn rel_luminance(r: u8, g: u8, b: u8) -> f32 {
     0.2126 * (r as f32 / 255.0) + 0.7152 * (g as f32 / 255.0) + 0.0722 * (b as f32 / 255.0)
 }
 
-pub fn read_windows_accent_rgb() -> Option<(u8, u8, u8)> {
+fn read_windows_accent_rgb() -> Option<(u8, u8, u8)> {
     unsafe {
         let mut hkey = HKEY::default();
         let subkey = to_wide(r"Software\Microsoft\Windows\DWM");
@@ -103,7 +103,7 @@ pub fn read_windows_accent_rgb() -> Option<(u8, u8, u8)> {
     }
 }
 
-pub fn accent_for_theme(raw: Option<(u8, u8, u8)>, dark: bool) -> (u8, u8, u8) {
+fn accent_for_theme(raw: Option<(u8, u8, u8)>, dark: bool) -> (u8, u8, u8) {
     let Some((mut r, mut g, mut b)) = raw else {
         return if dark { (96, 205, 255) } else { (0, 95, 184) };
     };
@@ -129,7 +129,7 @@ pub fn accent_for_theme(raw: Option<(u8, u8, u8)>, dark: bool) -> (u8, u8, u8) {
     (r, g, b)
 }
 
-pub fn contrast_fg_for_rgb(r: u8, g: u8, b: u8) -> u32 {
+fn contrast_fg_for_rgb(r: u8, g: u8, b: u8) -> u32 {
     if rel_luminance(r, g, b) > 0.42 {
         rgb(12, 12, 12)
     } else {
@@ -137,7 +137,7 @@ pub fn contrast_fg_for_rgb(r: u8, g: u8, b: u8) -> u32 {
     }
 }
 
-pub fn shift_rgb(r: u8, g: u8, b: u8, delta: i16) -> u32 {
+fn shift_rgb(r: u8, g: u8, b: u8, delta: i16) -> u32 {
     let clamp_c = |v: u8| -> u8 { ((v as i16) + delta).clamp(0, 255) as u8 };
     rgb(clamp_c(r), clamp_c(g), clamp_c(b))
 }
@@ -257,14 +257,16 @@ impl DibCanvas {
         if mem_dc.is_invalid() {
             return None;
         }
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut bits_void: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -664,18 +666,30 @@ pub enum ButtonKind {
     Subtle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiState {
+    pub hovered: bool,
+    pub pressed: bool,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct ButtonStyle {
+    pub kind: ButtonKind,
+    pub dpi: u32,
+    pub font: HFONT,
+    pub pal: FluentPalette,
+}
+
 pub unsafe fn draw_fluent_button(
     cv: &mut DibCanvas,
     rc: RECT,
     label: &str,
-    kind: ButtonKind,
-    hovered: bool,
-    pressed: bool,
-    disabled: bool,
-    dpi: u32,
-    font: HFONT,
-    pal: FluentPalette,
+    state: UiState,
+    style: ButtonStyle,
 ) {
+    let UiState { hovered, pressed, disabled } = state;
+    let ButtonStyle { kind, dpi, font, pal } = style;
     let r = s(4, dpi) as f32;
     match kind {
         ButtonKind::Accent => {
@@ -809,12 +823,10 @@ pub unsafe fn draw_toggle_switch(
     cv: &mut DibCanvas,
     rc: RECT,
     on: bool,
-    disabled: bool,
-    hovered: bool,
-    pressed: bool,
-    _dpi: u32,
+    state: UiState,
     pal: FluentPalette,
 ) {
+    let UiState { hovered, pressed, disabled } = state;
     let h = (rc.bottom - rc.top).max(12);
     let r = h as f32 * 0.5;
 

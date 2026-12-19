@@ -1,5 +1,6 @@
 use crate::config::{local_timestamp, to_wide, PROGRAMDATA_DIR, PROGRAMDATA_WG_DLL};
 use crate::ovpn_svc::is_valid_tunnel_name;
+use crate::netutil::{format_guid, ipv4_to_in_addr, ipv6_to_in6_addr, lock_or_recover};
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -191,7 +192,7 @@ pub struct NativeWgConfig {
     pub persistent_keepalive: u16,
 }
 
-pub fn decode_base64_32(input: &str) -> Result<[u8; 32], String> {
+fn decode_base64_32(input: &str) -> Result<[u8; 32], String> {
     let raw = decode_base64(input.trim())?;
     if raw.len() != 32 {
         return Err(format!("Expected 32-byte key, got {} bytes", raw.len()));
@@ -213,7 +214,7 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.len() % 4 != 0 || clean.is_empty() {
+    if !clean.len().is_multiple_of(4) || clean.is_empty() {
         return Err("Invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
@@ -235,7 +236,7 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
 
 pub fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0];
         let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
@@ -256,7 +257,7 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-pub fn parse_cidr(token: &str) -> Result<CidrIp, String> {
+fn parse_cidr(token: &str) -> Result<CidrIp, String> {
     let t = token.trim();
     if let Some((ip_s, pfx_s)) = t.split_once('/') {
         let addr: IpAddr = ip_s
@@ -364,19 +365,6 @@ pub fn parse_wg_conf(text: &str) -> Result<NativeWgConfig, String> {
     })
 }
 
-fn ipv4_to_in_addr(v4: Ipv4Addr) -> IN_ADDR {
-    let o = v4.octets();
-    let mut addr = IN_ADDR::default();
-    addr.S_un.S_addr = u32::from_ne_bytes(o);
-    addr
-}
-
-fn ipv6_to_in6_addr(v6: Ipv6Addr) -> IN6_ADDR {
-    let mut addr = IN6_ADDR::default();
-    addr.u.Byte = v6.octets();
-    addr
-}
-
 fn socket_addr_to_sockaddr_inet(sa: SocketAddr) -> SOCKADDR_INET {
     let mut out = SOCKADDR_INET::default();
     match sa {
@@ -475,23 +463,6 @@ fn build_config_blob(cfg: &NativeWgConfig, endpoint: SocketAddr) -> Vec<u8> {
         }
     }
     buf
-}
-
-fn format_guid(g: &GUID) -> String {
-    format!(
-        "{{{0:08X}-{1:04X}-{2:04X}-{3:02X}{4:02X}-{5:02X}{6:02X}{7:02X}{8:02X}{9:02X}{10:02X}}}",
-        g.data1,
-        g.data2,
-        g.data3,
-        g.data4[0],
-        g.data4[1],
-        g.data4[2],
-        g.data4[3],
-        g.data4[4],
-        g.data4[5],
-        g.data4[6],
-        g.data4[7],
-    )
 }
 
 fn set_adapter_dns(guid: &GUID, dns: &[IpAddr]) {
@@ -924,7 +895,7 @@ unsafe extern "system" fn wg_ctrl_handler(
 }
 
 unsafe extern "system" fn wg_service_main(_argc: u32, _argv: *mut PWSTR) {
-    let (tunnel_name, secondary) = WG_SERVICE_PARAMS.lock().unwrap().clone();
+    let (tunnel_name, secondary) = lock_or_recover(&WG_SERVICE_PARAMS).clone();
     let svc_name = if secondary {
         format!("LarpWgTunnel${tunnel_name}_sec")
     } else {
@@ -1008,6 +979,7 @@ unsafe extern "system" fn wg_service_main(_argc: u32, _argv: *mut PWSTR) {
     let adapter = (api.create_adapter)(PCWSTR(w_name.as_ptr()), PCWSTR(w_type.as_ptr()), std::ptr::null());
     if adapter.is_null() {
         append_wg_log(&format!("WireGuardCreateAdapter({adapter_name}) failed"));
+        WG_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(ev);
         set_wg_status(SERVICE_STOPPED, 0, 5);
         return;
@@ -1022,6 +994,7 @@ unsafe extern "system" fn wg_service_main(_argc: u32, _argv: *mut PWSTR) {
     if !ok_up {
         append_wg_log(&format!("WireGuard configuration/up failed for {adapter_name}"));
         (api.close_adapter)(adapter);
+        WG_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(ev);
         set_wg_status(SERVICE_STOPPED, 0, 5);
         return;
@@ -1033,6 +1006,7 @@ unsafe extern "system" fn wg_service_main(_argc: u32, _argv: *mut PWSTR) {
             append_wg_log(&format!("IP/route setup failed: {e}"));
             let _ = (api.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
             (api.close_adapter)(adapter);
+            WG_STOP_EVENT.store(0, Ordering::SeqCst);
             let _ = CloseHandle(ev);
             set_wg_status(SERVICE_STOPPED, 0, 5);
             return;
@@ -1059,8 +1033,8 @@ unsafe extern "system" fn wg_service_main(_argc: u32, _argv: *mut PWSTR) {
     }
     let _ = (api.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
     (api.close_adapter)(adapter);
-    let _ = CloseHandle(ev);
     WG_STOP_EVENT.store(0, Ordering::SeqCst);
+    let _ = CloseHandle(ev);
     set_wg_status(SERVICE_STOPPED, 0, 0);
 }
 
@@ -1070,7 +1044,7 @@ pub fn run_wg_service(tunnel_name: &str, secondary: bool) -> i32 {
         append_wg_log(&format!("Rejected invalid tunnel name: {tunnel_name}"));
         return 1;
     }
-    *WG_SERVICE_PARAMS.lock().unwrap() = (tunnel_name.to_string(), secondary);
+    *lock_or_recover(&WG_SERVICE_PARAMS) = (tunnel_name.to_string(), secondary);
     unsafe {
         let svc_name = if secondary {
             format!("LarpWgTunnel${tunnel_name}_sec")

@@ -1,4 +1,5 @@
 use crate::config::{local_timestamp, to_wide, PROGRAMDATA_DIR};
+use crate::netutil::json_escape_inner as json_escape;
 use crate::pool::ping_ipv4;
 use crate::wgnt::{decode_base64, encode_base64};
 use p256::ecdsa::SigningKey;
@@ -40,7 +41,7 @@ pub struct WarpAccount {
     pub license: String,
 }
 
-pub fn warp_account_path() -> PathBuf {
+fn warp_account_path() -> PathBuf {
     PathBuf::from(PROGRAMDATA_DIR).join("warp_account.ini")
 }
 
@@ -183,22 +184,8 @@ fn cf_api_call(
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 /// Minimal strict JSON string parser supporting escaped chars (`\n`, `\"`, `\\`) scoped inside a subtree marker if given.
-pub fn extract_json_str(json: &str, scope_after: Option<&str>, key: &str) -> Option<String> {
+fn extract_json_str(json: &str, scope_after: Option<&str>, key: &str) -> Option<String> {
     let hay = if let Some(anchor) = scope_after {
         let idx = json.find(anchor)?;
         &json[idx + anchor.len()..]
@@ -266,7 +253,7 @@ fn generate_serial_hex() -> String {
     raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn pem_spki_to_der_b64(pem: &str) -> Result<String, String> {
+fn pem_spki_to_der_b64(pem: &str) -> Result<String, String> {
     let mut b64 = String::new();
     let mut inside = false;
     for line in pem.lines() {
@@ -311,12 +298,22 @@ fn wireguard_endpoint(json: &str) -> String {
     DEFAULT_ENDPOINT.to_owned()
 }
 
+struct WarpRegistrationData {
+    id: String,
+    token: String,
+    peer_pub: String,
+    endpoint: String,
+    addr_v4: String,
+    addr_v6: String,
+    license: String,
+}
+
 fn enroll_single_device(
     pub_key_b64: &str,
     key_type: &str,
     tunnel_type: &str,
     license: Option<&str>,
-) -> Result<(String, String, String, String, String, String, String), String> {
+) -> Result<WarpRegistrationData, String> {
     // Cloudflare registration always starts with curve25519 + wireguard, then PATCHes for masque if needed
     let init_wg_key = if key_type == "curve25519" {
         pub_key_b64.to_string()
@@ -375,7 +372,15 @@ fn enroll_single_device(
     let lic_out = extract_json_str(&resp, Some("\"account\""), "license")
         .unwrap_or_else(|| license.unwrap_or("").to_string());
 
-    Ok((id, token, peer_pub, endpoint, addr_v4, addr_v6, lic_out))
+    Ok(WarpRegistrationData {
+        id,
+        token,
+        peer_pub,
+        endpoint,
+        addr_v4,
+        addr_v6,
+        license: lic_out,
+    })
 }
 
 fn strip_port_from_ep(ep: &str) -> &str {
@@ -388,7 +393,7 @@ fn strip_port_from_ep(ep: &str) -> &str {
 }
 
 /// Computes median RTT (ms) when at least 2 of 3 samples succeed; drops single-packet blips.
-pub fn median_rtt(samples: &[u32]) -> Option<u32> {
+fn median_rtt(samples: &[u32]) -> Option<u32> {
     if samples.len() < 2 {
         return None;
     }
@@ -502,7 +507,7 @@ pub fn select_diverse_warp_candidates(
     out
 }
 
-pub fn serialize_warp_account(acc: &WarpAccount) -> String {
+fn serialize_warp_account(acc: &WarpAccount) -> String {
     format!(
         "wg_device_id={}\nwg_token={}\nwg_private_key={}\nwg_peer_public_key={}\nwg_addr_v4={}\nwg_addr_v6={}\nwg_endpoint={}\nmasque_device_id={}\nmasque_priv_pkcs8_b64={}\nmasque_endpoint_pub_spki_b64={}\nmasque_endpoint_v4={}\nmasque_addr_v4={}\nmasque_addr_v6={}\nlicense={}\n",
         acc.wg_device_id,
@@ -522,7 +527,7 @@ pub fn serialize_warp_account(acc: &WarpAccount) -> String {
     )
 }
 
-pub fn parse_warp_account(text: &str) -> WarpAccount {
+fn parse_warp_account(text: &str) -> WarpAccount {
     let mut a = WarpAccount::default();
     for line in text.lines() {
         let t = line.trim();
@@ -564,7 +569,7 @@ pub fn load_warp_account() -> Option<WarpAccount> {
     }
 }
 
-pub fn build_warp_wg_conf(acc: &WarpAccount) -> String {
+fn build_warp_wg_conf(acc: &WarpAccount) -> String {
     let mut addr_line = if acc.wg_addr_v4.contains('/') {
         acc.wg_addr_v4.clone()
     } else {
@@ -605,8 +610,15 @@ pub fn provision_native_warp(license_key: Option<&str>) -> Result<WarpAccount, S
     let wg_priv_b64 = encode_base64(&wg_sec.to_bytes());
     let wg_pub_b64 = encode_base64(X25519Public::from(&wg_sec).as_bytes());
 
-    let (wg_id, wg_tok, wg_peer_pub, api_ep_v4, wg_v4, wg_v6, lic_out) =
-        enroll_single_device(&wg_pub_b64, "curve25519", "wireguard", license_key)?;
+    let WarpRegistrationData {
+        id: wg_id,
+        token: wg_tok,
+        peer_pub: wg_peer_pub,
+        endpoint: api_ep_v4,
+        addr_v4: wg_v4,
+        addr_v6: wg_v6,
+        license: lic_out,
+    } = enroll_single_device(&wg_pub_b64, "curve25519", "wireguard", license_key)?;
 
     // Prefer the endpoint assigned with the WireGuard credentials. ICMP
     // latency to an arbitrary anycast IP cannot verify WireGuard reachability.
@@ -624,22 +636,28 @@ pub fn provision_native_warp(license_key: Option<&str>) -> Result<WarpAccount, S
         .map_err(|e| format!("P-256 SPKI encode failed: {e}"))?;
     let masque_pub_b64 = encode_base64(spki_der.as_bytes());
 
-    let (mq_id, _mq_tok, mq_peer_pem, mq_ep_v4, mq_v4, mq_v6, _) =
-        match enroll_single_device(&masque_pub_b64, "secp256r1", "masque", license_key) {
-            Ok(ok) => ok,
-            Err(e) => {
-                append_warp_log(&format!("MASQUE enrollment skipped: {e}"));
-                (
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    "162.159.198.2".to_string(),
-                    "172.16.0.2".to_string(),
-                    String::new(),
-                    String::new(),
-                )
+    let WarpRegistrationData {
+        id: mq_id,
+        peer_pub: mq_peer_pem,
+        endpoint: mq_ep_v4,
+        addr_v4: mq_v4,
+        addr_v6: mq_v6,
+        ..
+    } = match enroll_single_device(&masque_pub_b64, "secp256r1", "masque", license_key) {
+        Ok(ok) => ok,
+        Err(e) => {
+            append_warp_log(&format!("MASQUE enrollment skipped: {e}"));
+            WarpRegistrationData {
+                id: String::new(),
+                token: String::new(),
+                peer_pub: String::new(),
+                endpoint: "162.159.198.2".to_string(),
+                addr_v4: "172.16.0.2".to_string(),
+                addr_v6: String::new(),
+                license: String::new(),
             }
-        };
+        }
+    };
 
     let mq_ep_spki_b64 = if mq_peer_pem.contains("BEGIN PUBLIC KEY") {
         pem_spki_to_der_b64(&mq_peer_pem).unwrap_or_default()

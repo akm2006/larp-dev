@@ -157,7 +157,7 @@ fn winhttp_get_with_proxy(
     }
 }
 
-pub fn parse_trace(text: &str) -> Option<TraceResult> {
+fn parse_trace(text: &str) -> Option<TraceResult> {
     let mut res = TraceResult::default();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
@@ -177,7 +177,7 @@ pub fn parse_trace(text: &str) -> Option<TraceResult> {
     }
 }
 
-pub fn parse_plain_ip(text: &str) -> Option<String> {
+fn parse_plain_ip(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if IpAddr::from_str(trimmed).is_ok() {
         Some(trimmed.to_string())
@@ -202,7 +202,7 @@ pub fn check_vpn_trace_ok(
     Ok(())
 }
 
-pub fn classify_portal_response(resp: Option<(u32, &str)>) -> PortalStatus {
+fn classify_portal_response(resp: Option<(u32, &str)>) -> PortalStatus {
     match resp {
         Some((200, body)) if body.trim() == "Microsoft Connect Test" => PortalStatus::Clear,
         Some((200, _)) | Some((300..=399, _)) | Some((511, _)) => PortalStatus::CaptivePortal,
@@ -227,8 +227,8 @@ pub fn flush_windows_dns_cache() {
         let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
             return None;
         };
-        let proc = GetProcAddress(hmod, PCSTR(b"DnsFlushResolverCache\0".as_ptr()))?;
-        Some(std::mem::transmute::<_, FlushFn>(proc))
+        let proc = GetProcAddress(hmod, PCSTR(c"DnsFlushResolverCache".as_ptr().cast()))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushFn>(proc))
     });
     if let Some(flush) = f {
         unsafe {

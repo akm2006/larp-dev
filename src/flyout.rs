@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
-pub const WM_FLYOUT_REFRESH: u32 = WM_APP + 51;
+const WM_FLYOUT_REFRESH: u32 = WM_APP + 51;
 
 const ID_TIMER_ANIM: usize = 201;
 const ID_TIMER_COPY_FEEDBACK: usize = 202;
@@ -697,18 +697,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
                 0,
             );
             let res_rc = pt(pad + lbl_w, bar_y, s(112, dpi), bar_h);
-            draw_fluent_button(
-                &mut cv,
-                res_rc,
-                "Resume now",
-                ButtonKind::Accent,
-                d.hovered == Some(HitFly::ResumeNow),
-                d.pressed == Some(HitFly::ResumeNow),
-                false,
-                dpi,
-                f_body,
-                pal,
-            );
+            draw_fluent_button(&mut cv, res_rc, "Resume now", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::ResumeNow), pressed: d.pressed == Some(HitFly::ResumeNow), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Accent, dpi, font: f_body, pal });
             d.hits.push((res_rc, HitFly::ResumeNow));
         } else if d.snap.active_mode == Mode::Adaptive && !d.snap.switching {
             let cfg_w = s(106, dpi);
@@ -723,18 +712,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
                 0,
             );
             let cfg_rc = pt(info_rc.right + s(6, dpi), bar_y, cfg_w, bar_h);
-            draw_fluent_button(
-                &mut cv,
-                cfg_rc,
-                if d.snap.icon_state == IconState::Error { "Open Manager" } else { "Edit Rules" },
-                ButtonKind::Standard,
-                d.hovered == Some(HitFly::OpenAdaptive),
-                d.pressed == Some(HitFly::OpenAdaptive),
-                false,
-                dpi,
-                f_small,
-                pal,
-            );
+            draw_fluent_button(&mut cv, cfg_rc, if d.snap.icon_state == IconState::Error { "Open Manager" } else { "Edit Rules" }, crate::fluent::UiState { hovered: d.hovered == Some(HitFly::OpenAdaptive), pressed: d.pressed == Some(HitFly::OpenAdaptive), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi, font: f_small, pal });
             d.hits.push((cfg_rc, HitFly::OpenAdaptive));
         } else if d.snap.active_mode == Mode::Warp && !d.snap.switching {
             let pause_w = s(96, dpi);
@@ -750,18 +728,7 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             );
             let pause_rc = pt(info_rc.right + s(6, dpi), bar_y, pause_w, bar_h);
             d.pause_btn_anchor = pause_rc;
-            draw_fluent_button(
-                &mut cv,
-                pause_rc,
-                "Pause ▾",
-                ButtonKind::Standard,
-                d.hovered == Some(HitFly::PauseMenu),
-                d.pressed == Some(HitFly::PauseMenu),
-                false,
-                dpi,
-                f_body,
-                pal,
-            );
+            draw_fluent_button(&mut cv, pause_rc, "Pause ▾", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::PauseMenu), pressed: d.pressed == Some(HitFly::PauseMenu), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi, font: f_body, pal });
             d.hits.push((pause_rc, HitFly::PauseMenu));
         } else if d.snap.installed_vpn_count > 0 {
             let show_pause = d.snap.active_mode == Mode::Vpn && !d.snap.switching;
@@ -813,36 +780,14 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
             let mut cur_x = srv_rc.right + gap;
             if show_next {
                 let next_rc = pt(cur_x, bar_y, next_w, bar_h);
-                draw_fluent_button(
-                    &mut cv,
-                    next_rc,
-                    "Next",
-                    ButtonKind::Standard,
-                    d.hovered == Some(HitFly::NextServer),
-                    d.pressed == Some(HitFly::NextServer),
-                    false,
-                    dpi,
-                    f_body,
-                    pal,
-                );
+                draw_fluent_button(&mut cv, next_rc, "Next", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::NextServer), pressed: d.pressed == Some(HitFly::NextServer), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi, font: f_body, pal });
                 d.hits.push((next_rc, HitFly::NextServer));
                 cur_x = next_rc.right + gap;
             }
             if show_pause {
                 let pause_rc = pt(cur_x, bar_y, pause_w, bar_h);
                 d.pause_btn_anchor = pause_rc;
-                draw_fluent_button(
-                    &mut cv,
-                    pause_rc,
-                    "Pause ▾",
-                    ButtonKind::Standard,
-                    d.hovered == Some(HitFly::PauseMenu),
-                    d.pressed == Some(HitFly::PauseMenu),
-                    false,
-                    dpi,
-                    f_body,
-                    pal,
-                );
+                draw_fluent_button(&mut cv, pause_rc, "Pause ▾", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::PauseMenu), pressed: d.pressed == Some(HitFly::PauseMenu), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi, font: f_body, pal });
                 d.hits.push((pause_rc, HitFly::PauseMenu));
             }
         }
@@ -856,33 +801,11 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
 
     let pref_rc = pt(pad, foot_y + s(6, dpi), s(90, dpi), s(28, dpi));
     d.prefs_btn_anchor = pref_rc;
-    draw_fluent_button(
-        &mut cv,
-        pref_rc,
-        "Preferences",
-        ButtonKind::Subtle,
-        d.hovered == Some(HitFly::Preferences),
-        d.pressed == Some(HitFly::Preferences),
-        false,
-        dpi,
-        f_body,
-        pal,
-    );
+    draw_fluent_button(&mut cv, pref_rc, "Preferences", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::Preferences), pressed: d.pressed == Some(HitFly::Preferences), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Subtle, dpi, font: f_body, pal });
     d.hits.push((pref_rc, HitFly::Preferences));
 
     let setup_rc = pt(pref_rc.right + s(4, dpi), foot_y + s(6, dpi), s(72, dpi), s(28, dpi));
-    draw_fluent_button(
-        &mut cv,
-        setup_rc,
-        "Manager",
-        ButtonKind::Subtle,
-        d.hovered == Some(HitFly::Wizard),
-        d.pressed == Some(HitFly::Wizard),
-        false,
-        dpi,
-        f_body,
-        pal,
-    );
+    draw_fluent_button(&mut cv, setup_rc, "Manager", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::Wizard), pressed: d.pressed == Some(HitFly::Wizard), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Subtle, dpi, font: f_body, pal });
     d.hits.push((setup_rc, HitFly::Wizard));
 
     if d.snap.kill_switch_on {
@@ -895,34 +818,12 @@ unsafe fn paint_flyout(hwnd: HWND, d: &mut FlyoutWindowData) {
         );
     } else if !d.snap.adaptive_enabled {
         let ad_rc = pt(setup_rc.right + s(4, dpi), foot_y + s(6, dpi), s(88, dpi), s(28, dpi));
-        draw_fluent_button(
-            &mut cv,
-            ad_rc,
-            "Smart: Off",
-            ButtonKind::Subtle,
-            d.hovered == Some(HitFly::OpenAdaptive),
-            d.pressed == Some(HitFly::OpenAdaptive),
-            false,
-            dpi,
-            f_small,
-            pal,
-        );
+        draw_fluent_button(&mut cv, ad_rc, "Smart: Off", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::OpenAdaptive), pressed: d.pressed == Some(HitFly::OpenAdaptive), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Subtle, dpi, font: f_small, pal });
         d.hits.push((ad_rc, HitFly::OpenAdaptive));
     }
 
     let exit_rc = pt(cw - pad - s(52, dpi), foot_y + s(6, dpi), s(52, dpi), s(28, dpi));
-    draw_fluent_button(
-        &mut cv,
-        exit_rc,
-        "Exit",
-        ButtonKind::Subtle,
-        d.hovered == Some(HitFly::Exit),
-        d.pressed == Some(HitFly::Exit),
-        false,
-        dpi,
-        f_body,
-        pal,
-    );
+    draw_fluent_button(&mut cv, exit_rc, "Exit", crate::fluent::UiState { hovered: d.hovered == Some(HitFly::Exit), pressed: d.pressed == Some(HitFly::Exit), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Subtle, dpi, font: f_body, pal });
     d.hits.push((exit_rc, HitFly::Exit));
 
     cv.present_and_drop(hdc);

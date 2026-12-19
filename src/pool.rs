@@ -72,7 +72,7 @@ pub fn vpn_pool_path() -> PathBuf {
     app_data_dir().join("vpn_pool.ini")
 }
 
-pub fn default_vpn_pool() -> Vec<VpnServer> {
+fn default_vpn_pool() -> Vec<VpnServer> {
     Vec::new()
 }
 
@@ -132,7 +132,7 @@ pub fn parse_vpn_pool(text: &str) -> Vec<VpnServer> {
     out
 }
 
-pub fn serialize_vpn_pool(servers: &[VpnServer]) -> String {
+fn serialize_vpn_pool(servers: &[VpnServer]) -> String {
     let mut out =
         String::from("# id|service_name|display_label|country|endpoint_ip|engine|port:proto\n");
     for s in servers {
@@ -174,7 +174,7 @@ pub fn save_vpn_pool_to(path: &Path, servers: &[VpnServer]) -> Result<(), String
     Ok(())
 }
 
-pub fn ipv4_to_win32_addr(ip: Ipv4Addr) -> u32 {
+fn ipv4_to_win32_addr(ip: Ipv4Addr) -> u32 {
     // Win32 IPAddr is network-byte-order u32 matching memory order of octets
     u32::from_ne_bytes(ip.octets())
 }
@@ -223,7 +223,7 @@ pub fn ping_ipv4(ip: Ipv4Addr, timeout_ms: u32) -> Option<u32> {
 }
 
 /// Computes `(avg_rtt_ms, jitter_ms, score)` with packet-loss penalty so unstable nodes lose to healthy ones.
-pub fn compute_score(rtts: &[u32]) -> (Option<u32>, u32, u32) {
+fn compute_score(rtts: &[u32]) -> (Option<u32>, u32, u32) {
     match rtts.len() {
         0 => (None, 0, u32::MAX),
         1 => (Some(rtts[0]), 0, rtts[0].saturating_add(350)),
@@ -237,7 +237,7 @@ pub fn compute_score(rtts: &[u32]) -> (Option<u32>, u32, u32) {
     }
 }
 
-pub fn rank_probe_results(mut stats: Vec<ProbeStat>, exclude_id: Option<&str>) -> Vec<ProbeStat> {
+fn rank_probe_results(mut stats: Vec<ProbeStat>, exclude_id: Option<&str>) -> Vec<ProbeStat> {
     stats.sort_by_key(|s| {
         let is_excluded = exclude_id.is_some_and(|ex| ex == s.server.id);
         (is_excluded, s.avg_rtt_ms.is_none(), s.score)
@@ -245,7 +245,7 @@ pub fn rank_probe_results(mut stats: Vec<ProbeStat>, exclude_id: Option<&str>) -
     stats
 }
 
-pub fn resolve_endpoint_ipv4(host: &str) -> Option<Ipv4Addr> {
+fn resolve_endpoint_ipv4(host: &str) -> Option<Ipv4Addr> {
     if let Ok(ip) = Ipv4Addr::from_str(host.trim()) {
         return Some(ip);
     }
@@ -270,7 +270,7 @@ pub fn resolve_endpoint_addrs(host: &str, port: u16) -> Vec<SocketAddr> {
     Vec::new()
 }
 
-pub fn probe_tcp_rtt(host: &str, port: u16, timeout_ms: u32) -> Option<u32> {
+fn probe_tcp_rtt(host: &str, port: u16, timeout_ms: u32) -> Option<u32> {
     let addrs = resolve_endpoint_addrs(host, port);
     let timeout = Duration::from_millis(timeout_ms as u64);
     for addr in addrs {
@@ -290,8 +290,8 @@ pub fn probe_pool(
 ) -> Vec<ProbeStat> {
     let handles: Vec<_> = servers
         .iter()
-        .cloned()
         .map(|srv| {
+            let srv = srv.clone();
             std::thread::spawn(move || {
                 let mut rtts = Vec::with_capacity(2);
                 if srv.proto_tcp {

@@ -84,7 +84,7 @@ pub fn serialize_killswitch_state(rules: &KillSwitchRules) -> String {
     out
 }
 
-pub fn parse_killswitch_state(raw: &str) -> KillSwitchRules {
+fn parse_killswitch_state(raw: &str) -> KillSwitchRules {
     let mut rules = KillSwitchRules::default();
     for line in raw.lines() {
         let t = line.trim();

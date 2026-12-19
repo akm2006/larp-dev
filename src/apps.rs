@@ -170,7 +170,7 @@ pub fn normalize_slashes(raw: &str) -> String {
     out
 }
 
-pub fn expand_env_vars(input: &str) -> String {
+fn expand_env_vars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -195,7 +195,7 @@ pub fn expand_env_vars(input: &str) -> String {
 }
 
 /// Cleans a Registry `DisplayIcon` or `App Paths` value into a normalized `.exe` path.
-pub fn clean_icon_exe_path(raw: &str) -> Option<String> {
+fn clean_icon_exe_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -237,7 +237,7 @@ pub fn clean_icon_exe_path(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
-pub fn is_excluded_app_exe(exe_path: &str) -> bool {
+fn is_excluded_app_exe(exe_path: &str) -> bool {
     let norm = normalize_slashes(exe_path);
     let lower = norm.to_ascii_lowercase();
 
@@ -407,11 +407,10 @@ fn pick_exe_from_install_dir(dir: &str, display_name: &str) -> Option<String> {
         let name_hits = !stem_low.is_empty()
             && (stem_low == display_name.to_ascii_lowercase().replace(' ', "")
                 || words.iter().any(|w| stem_low.contains(w)));
-        if name_hits {
-            if best_match.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
+        if name_hits
+            && best_match.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
                 best_match = Some((size, ep_str.clone()));
             }
-        }
         if largest.as_ref().map(|(s, _)| size > *s).unwrap_or(true) {
             largest = Some((size, ep_str));
         }
@@ -745,7 +744,7 @@ fn collect_start_menu_shortcuts(out: &mut HashMap<String, CandidateApp>) {
     }
     for lnk in lnk_files {
         let meta_len = fs::metadata(&lnk).map(|m| m.len()).unwrap_or(0);
-        if meta_len < 76 || meta_len > 256 * 1024 {
+        if !(76..=256 * 1024).contains(&meta_len) {
             continue;
         }
         let Ok(bytes) = fs::read(&lnk) else {

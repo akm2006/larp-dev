@@ -9,6 +9,7 @@ use rustls::pki_types::{
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
+use crate::netutil::{format_guid, ipv4_to_in_addr, ipv6_to_in6_addr};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::windows::io::AsRawSocket;
@@ -28,8 +29,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
-    WSAEventSelect, IpDadStatePreferred, AF_INET, AF_INET6, FD_CLOSE, FD_READ, FD_WRITE, IN6_ADDR,
-    IN_ADDR, SOCKADDR_INET, SOCKET, WSAEVENT,
+    WSAEventSelect, IpDadStatePreferred, AF_INET, AF_INET6, FD_CLOSE, FD_READ, FD_WRITE,
+    SOCKADDR_INET, SOCKET, WSAEVENT,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
@@ -146,7 +147,7 @@ impl WintunApi {
 // RFC 9000 Varint + RFC 9484 H2 Datagram Capsule + IPv4/IPv6 Packet Handling
 // ============================================================================
 
-pub fn encode_varint(v: u64, out: &mut Vec<u8>) {
+fn encode_varint(v: u64, out: &mut Vec<u8>) {
     if v < 64 {
         out.push(v as u8);
     } else if v < 16384 {
@@ -161,7 +162,7 @@ pub fn encode_varint(v: u64, out: &mut Vec<u8>) {
     }
 }
 
-pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
+fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;
     let n = 1usize << (first >> 6);
     if buf.len() < n {
@@ -174,13 +175,13 @@ pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     Some((v, n))
 }
 
-pub fn encode_datagram_capsule(pkt: &[u8], out: &mut Vec<u8>) {
+fn encode_datagram_capsule(pkt: &[u8], out: &mut Vec<u8>) {
     encode_varint(0, out); // Capsule type = DATAGRAM (0x00)
     encode_varint(pkt.len() as u64, out);
     out.extend_from_slice(pkt);
 }
 
-pub fn decode_datagram_capsule(buf: &[u8]) -> Option<(u64, &[u8], usize)> {
+fn decode_datagram_capsule(buf: &[u8]) -> Option<(u64, &[u8], usize)> {
     let (ctype, c_len) = decode_varint(buf)?;
     let (plen, p_len) = decode_varint(&buf[c_len..])?;
     let hdr = c_len + p_len;
@@ -191,7 +192,7 @@ pub fn decode_datagram_capsule(buf: &[u8]) -> Option<(u64, &[u8], usize)> {
     Some((ctype, &buf[hdr..total], total))
 }
 
-pub fn prepare_outgoing_ip(pkt: &mut [u8]) -> Result<u8, ()> {
+fn prepare_outgoing_ip(pkt: &mut [u8]) -> Result<u8, ()> {
     if pkt.is_empty() {
         return Err(());
     }
@@ -216,7 +217,7 @@ pub fn prepare_outgoing_ip(pkt: &mut [u8]) -> Result<u8, ()> {
     }
 }
 
-pub fn validate_incoming_ip(pkt: &[u8]) -> bool {
+fn validate_incoming_ip(pkt: &[u8]) -> bool {
     if pkt.is_empty() {
         return false;
     }
@@ -278,7 +279,7 @@ fn read_asn1_tlv(buf: &[u8]) -> Option<(u8, &[u8], usize)> {
 }
 
 /// Extracts raw SubjectPublicKeyInfo TLV bytes from an X.509 certificate DER.
-pub fn extract_x509_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
+fn extract_x509_spki_der(cert_der: &[u8]) -> Option<&[u8]> {
     let (t_cert, cert_body, _) = read_asn1_tlv(cert_der)?;
     if t_cert != 0x30 {
         return None;
@@ -442,7 +443,7 @@ fn masque_connect_accepted(flags: u8, block: &[u8]) -> bool {
     )
 }
 
-pub fn try_pop_h2_frame(buf: &[u8]) -> Option<(u8, u8, u32, Vec<u8>, usize)> {
+fn try_pop_h2_frame(buf: &[u8]) -> Option<(u8, u8, u32, Vec<u8>, usize)> {
     if buf.len() < 9 {
         return None;
     }
@@ -461,25 +462,6 @@ pub fn try_pop_h2_frame(buf: &[u8]) -> Option<(u8, u8, u32, Vec<u8>, usize)> {
 // ============================================================================
 // IP & Routing Helpers for LARP-MASQUE Wintun Adapter
 // ============================================================================
-
-fn ipv4_to_in_addr(v4: Ipv4Addr) -> IN_ADDR {
-    let mut addr = IN_ADDR::default();
-    addr.S_un.S_addr = u32::from_ne_bytes(v4.octets());
-    addr
-}
-
-fn ipv6_to_in6_addr(v6: Ipv6Addr) -> IN6_ADDR {
-    let mut addr = IN6_ADDR::default();
-    addr.u.Byte = v6.octets();
-    addr
-}
-
-fn format_guid(g: &GUID) -> String {
-    format!(
-        "{{{0:08X}-{1:04X}-{2:04X}-{3:02X}{4:02X}-{5:02X}{6:02X}{7:02X}{8:02X}{9:02X}{10:02X}}}",
-        g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4], g.data4[5], g.data4[6], g.data4[7],
-    )
-}
 
 fn setup_masque_adapter_net(
     luid: NET_LUID_LH,
@@ -827,6 +809,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         Ok(s) => s,
         Err(e) => {
             append_masque_log(&format!("TCP {ep_ip}:443 connect failed: {e}"));
+            MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
             let _ = CloseHandle(sock_ev);
             let _ = CloseHandle(stop_ev);
             set_masque_status(SERVICE_STOPPED, 0, 10060);
@@ -838,6 +821,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         .and_then(|()| tcp.set_write_timeout(Some(Duration::from_secs(3))))
     {
         append_masque_log(&format!("Could not bound MASQUE startup I/O: {error}"));
+        MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
         set_masque_status(SERVICE_STOPPED, 0, 10060);
@@ -848,6 +832,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         Ok(c) => c,
         Err(e) => {
             append_masque_log(&format!("TLS ClientConnection init failed: {e}"));
+            MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
             let _ = CloseHandle(sock_ev);
             let _ = CloseHandle(stop_ev);
             set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
@@ -861,6 +846,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
     let preface_frames = build_h2_client_preface_frames();
     if let Err(e) = tls.write_all(&preface_frames).and_then(|_| tls.flush()) {
         append_masque_log(&format!("HTTP/2 preface send failed: {e}"));
+        MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
         set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
@@ -922,6 +908,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
         if !connect_sent {
             append_masque_log("HTTP/2 server SETTINGS did not arrive before deadline");
         }
+        MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
         set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
@@ -933,6 +920,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
     let adapter = (wt.create_adapter)(PCWSTR(w_name.as_ptr()), PCWSTR(w_type.as_ptr()), std::ptr::null());
     if adapter.is_null() {
         append_masque_log("WintunCreateAdapter failed");
+        MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
         set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
@@ -941,6 +929,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
     let session = (wt.start_session)(adapter, WINTUN_RING_CAPACITY);
     if session.is_null() {
         (wt.close_adapter)(adapter);
+        MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(sock_ev);
         let _ = CloseHandle(stop_ev);
         set_masque_status(SERVICE_STOPPED, 0, ERROR_PROCESS_ABORTED_CODE);
@@ -967,6 +956,7 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
     set_masque_status(SERVICE_RUNNING, 0, 0);
 
     let mut capsule_rx_buf = Vec::<u8>::with_capacity(8192);
+    let mut cap_buf = Vec::<u8>::with_capacity(2048);
     let mut tx_frame_buf = Vec::<u8>::with_capacity(4096);
     let mut unacked_win_bytes: u32 = 0;
 
@@ -997,16 +987,16 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
                 break;
             }
             let slice = std::slice::from_raw_parts_mut(pkt_ptr, pkt_sz as usize);
-            let mut cap = Vec::with_capacity(slice.len() + 6);
+            cap_buf.clear();
             let ok_ip = prepare_outgoing_ip(slice).is_ok();
             if ok_ip {
-                encode_datagram_capsule(slice, &mut cap);
+                encode_datagram_capsule(slice, &mut cap_buf);
             }
             (wt.release_receive_packet)(session, pkt_ptr);
 
             if ok_ip {
                 tx_frame_buf.clear();
-                push_h2_frame(&mut tx_frame_buf, 0x00, 0x00, 1, &cap);
+                push_h2_frame(&mut tx_frame_buf, 0x00, 0x00, 1, &cap_buf);
                 if conn.writer().write_all(&tx_frame_buf).is_err()
                     || flush_tls_nonblocking(&mut conn, &mut sock).is_err()
                 {
@@ -1105,9 +1095,9 @@ unsafe extern "system" fn masque_service_main(_argc: u32, _argv: *mut PWSTR) {
     cleanup_masque_dns(luid);
     (wt.end_session)(session);
     (wt.close_adapter)(adapter);
+    MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
     let _ = CloseHandle(sock_ev);
     let _ = CloseHandle(stop_ev);
-    MASQUE_STOP_EVENT.store(0, Ordering::SeqCst);
     set_masque_status(SERVICE_STOPPED, 0, 0);
 }
 

@@ -75,22 +75,13 @@ fn sample_mask_alpha(mask: &[u8], mask_size: i32, size: i32, x: i32, y: i32) -> 
     (a0 * (1.0 - ty) + a1 * ty).clamp(0.0, 1.0)
 }
 
-fn blend_premul(
-    bg_r: f32,
-    bg_g: f32,
-    bg_b: f32,
-    bg_a: f32,
-    fg_r: f32,
-    fg_g: f32,
-    fg_b: f32,
-    fg_a: f32,
-) -> (f32, f32, f32, f32) {
-    let inv = 1.0 - fg_a;
+fn blend_premul(bg: (f32, f32, f32, f32), fg: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let inv = 1.0 - fg.3;
     (
-        fg_r * fg_a + bg_r * inv,
-        fg_g * fg_a + bg_g * inv,
-        fg_b * fg_a + bg_b * inv,
-        (fg_a + bg_a * inv).clamp(0.0, 1.0),
+        fg.0 * fg.3 + bg.0 * inv,
+        fg.1 * fg.3 + bg.1 * inv,
+        fg.2 * fg.3 + bg.2 * inv,
+        (fg.3 + bg.3 * inv).clamp(0.0, 1.0),
     )
 }
 
@@ -176,7 +167,7 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
                             if d <= 9.4 {
                                 let in_rim = d > 7.8;
                                 let in_bar =
-                                    (sx - 52.0).abs() <= 1.45 && sy >= 44.4 && sy <= 50.6;
+                                    (sx - 52.0).abs() <= 1.45 && (44.4..=50.6).contains(&sy);
                                 let in_dot =
                                     ((sx - 52.0).powi(2) + (sy - 53.6).powi(2)).sqrt() <= 1.65;
                                 if in_rim || in_bar || in_dot {
@@ -206,7 +197,7 @@ pub fn render_icon_rgba(state: IconState, size: i32, light_taskbar: bool) -> Vec
                     let fr = ov_r / ov_a;
                     let fg = ov_g / ov_a;
                     let fb = ov_b / ov_a;
-                    (pr, pg, pb, pa) = blend_premul(pr, pg, pb, pa, fr, fg, fb, fa);
+                    (pr, pg, pb, pa) = blend_premul((pr, pg, pb, pa), (fr, fg, fb, fa));
                 }
             }
 
@@ -270,7 +261,7 @@ pub fn render_brand_rgba(size: i32) -> Vec<u32> {
                 }
             }
             if eye_cov > 0.0 {
-                (pr, pg, pb, pa) = blend_premul(pr, pg, pb, pa, 255.0, 255.0, 255.0, eye_cov);
+                (pr, pg, pb, pa) = blend_premul((pr, pg, pb, pa), (255.0, 255.0, 255.0, eye_cov));
             }
 
             let a = (pa.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -289,14 +280,16 @@ pub fn create_tray_icon(state: IconState, size: i32, light_taskbar: bool) -> HIC
     let rendered = render_icon_rgba(state, size, light_taskbar);
 
     unsafe {
-        let mut bmi = BITMAPINFO::default();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
 
@@ -314,7 +307,7 @@ pub fn create_tray_icon(state: IconState, size: i32, light_taskbar: bool) -> HIC
         let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
         pixels.copy_from_slice(&rendered);
 
-        let row_bytes = ((size as usize) + 15) / 16 * 2;
+        let row_bytes = (size as usize).div_ceil(16) * 2;
         let mask_bits = vec![0u8; row_bytes * (size as usize)];
         let mask_bmp = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr() as *const _));
         let info = ICONINFO {

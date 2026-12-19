@@ -2,10 +2,11 @@ use crate::apps::normalize_slashes;
 use crate::config::{
     local_timestamp, to_wide, PROGRAMDATA_DIR, PROGRAMDATA_SINGBOX_EXE, SVC_SINGBOX,
 };
+use crate::netutil::{json_quote as json_escape, parse_host_port};
 use crate::pool::{load_vpn_pool_from, TunnelEngine, VpnServer};
 use crate::rules::{AdaptiveConfig, AdaptivePlane, BUILTIN_PACKS};
 use crate::wgnt::{encode_base64, parse_wg_conf, NativeWgConfig};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -28,10 +29,10 @@ use windows::Win32::System::Threading::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-pub const SINGBOX_USERDIR_FILE: &str = "singbox_userdir.txt";
+const SINGBOX_USERDIR_FILE: &str = "singbox_userdir.txt";
 pub const SINGBOX_RUNTIME_FILE: &str = "singbox_runtime.ini";
-pub const SINGBOX_CONFIG_FILE: &str = "singbox.json";
-pub const SINGBOX_LOG_FILE: &str = "singbox.log";
+const SINGBOX_CONFIG_FILE: &str = "singbox.json";
+const SINGBOX_LOG_FILE: &str = "singbox.log";
 
 static SB_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static SB_STOP_EVENT: AtomicIsize = AtomicIsize::new(0);
@@ -41,11 +42,11 @@ pub fn singbox_userdir_path() -> PathBuf {
     PathBuf::from(PROGRAMDATA_DIR).join(SINGBOX_USERDIR_FILE)
 }
 
-pub fn singbox_config_path() -> PathBuf {
+fn singbox_config_path() -> PathBuf {
     PathBuf::from(PROGRAMDATA_DIR).join(SINGBOX_CONFIG_FILE)
 }
 
-pub fn singbox_log_path() -> PathBuf {
+fn singbox_log_path() -> PathBuf {
     PathBuf::from(PROGRAMDATA_DIR).join(SINGBOX_LOG_FILE)
 }
 
@@ -61,55 +62,13 @@ fn append_sb_log(msg: &str) {
     }
 }
 
-pub fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn json_str_array(items: &[String]) -> String {
     let parts: Vec<String> = items.iter().map(|s| json_escape(s)).collect();
     format!("[{}]", parts.join(", "))
 }
 
-pub fn parse_endpoint_host_port(raw: &str) -> Result<(String, u16), String> {
-    let s = raw.trim();
-    if let Some(rest) = s.strip_prefix('[') {
-        let (host, after) = rest
-            .split_once("]:")
-            .ok_or_else(|| format!("Invalid IPv6 endpoint: {s}"))?;
-        let port: u16 = after
-            .parse()
-            .map_err(|_| format!("Invalid port in endpoint: {s}"))?;
-        if host.is_empty() || port == 0 {
-            return Err(format!("Invalid IPv6 endpoint: {s}"));
-        }
-        return Ok((host.to_string(), port));
-    }
-    let (host, port_s) = s
-        .rsplit_once(':')
-        .ok_or_else(|| format!("Missing port in endpoint: {s}"))?;
-    let port: u16 = port_s
-        .parse()
-        .map_err(|_| format!("Invalid port in endpoint: {s}"))?;
-    if host.trim().is_empty() || port == 0 {
-        return Err(format!("Invalid endpoint: {s}"));
-    }
-    Ok((host.trim().to_string(), port))
+fn parse_endpoint_host_port(raw: &str) -> Result<(String, u16), String> {
+    parse_host_port(raw)
 }
 
 fn as_ip_cidr(pattern: &str) -> Option<String> {
@@ -194,7 +153,7 @@ fn render_wg_endpoint(tag: &str, wg: &NativeWgConfig) -> Result<String, String> 
 
 /// Generates a strict `sing-box` v1.12–v1.14 compliant JSON config combining LARP's
 /// Websites (domains/CIDRs/packs), Apps (`process_path`), WARP, VPN, and Direct lanes.
-pub fn generate_singbox_config(
+fn generate_singbox_config(
     acfg: &AdaptiveConfig,
     warp_conf: Option<&NativeWgConfig>,
     vpn_confs: &[(&str, &NativeWgConfig)],
@@ -270,18 +229,18 @@ pub fn generate_singbox_config(
         );
     }
 
-    let mut dns_domain_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut route_domain_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut custom_domain_entries: Vec<(String, String, String)> = Vec::new();
+    let mut custom_domains_lower: HashSet<String> = HashSet::new();
     let mut route_cidr_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut pack_domain_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pack_dns_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut app_path_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    for local_dom in ["localhost", "local", "lan", "home.arpa"] {
-        dns_domain_groups
-            .entry("dns_local".to_string())
-            .or_default()
-            .push(local_dom.to_string());
-    }
+    let local_domains: Vec<String> = ["localhost", "local", "lan", "home.arpa"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let local_set: HashSet<String> = local_domains.iter().cloned().collect();
 
     // Per-app rules (highest user routing priority after anti-loop + private LAN)
     for ar in &acfg.app_rules {
@@ -299,7 +258,7 @@ pub fn generate_singbox_config(
         }
     }
 
-    // Custom site / IP / CIDR rules
+    // Custom site / IP / CIDR rules (sorted longest-suffix first so specific overrides win!)
     for r in &acfg.custom_rules {
         let Some(tag) = resolve_outbound_tag(r.plane, r.target_vpn.as_deref(), &available_tags)
         else {
@@ -311,12 +270,13 @@ pub fn generate_singbox_config(
                 list.push(cidr);
             }
         } else {
-            let dom = r.pattern.trim().trim_start_matches("*.").trim_start_matches('.').to_string();
-            if !dom.is_empty() {
-                let rlist = route_domain_groups.entry(tag.clone()).or_default();
-                if !rlist.contains(&dom) {
-                    rlist.push(dom.clone());
-                }
+            let dom = r
+                .pattern
+                .trim()
+                .trim_start_matches("*.")
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if !dom.is_empty() && custom_domains_lower.insert(dom.clone()) {
                 let dns_tag = if tag == "warp" && has_warp {
                     "dns_warp"
                 } else if (tag == "vpn" || tag.starts_with("vpn_")) && has_vpn {
@@ -324,15 +284,13 @@ pub fn generate_singbox_config(
                 } else {
                     "dns_local"
                 };
-                let dlist = dns_domain_groups.entry(dns_tag.to_string()).or_default();
-                if !dlist.contains(&dom) {
-                    dlist.push(dom);
-                }
+                custom_domain_entries.push((dom, tag, dns_tag.to_string()));
             }
         }
     }
+    custom_domain_entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
-    // Curated domain packs
+    // Curated domain packs (skip domains overridden by explicit custom rules)
     for pack in BUILTIN_PACKS {
         if !acfg.is_pack_enabled(pack.id) {
             continue;
@@ -348,20 +306,51 @@ pub fn generate_singbox_config(
             "dns_local"
         };
         let plist = pack_domain_groups.entry(tag).or_default();
-        let dlist = dns_domain_groups.entry(dns_tag.to_string()).or_default();
+        let dlist = pack_dns_groups.entry(dns_tag.to_string()).or_default();
         for dom in pack.domains {
-            let ds = (*dom).to_string();
+            let ds = dom.to_ascii_lowercase();
+            if custom_domains_lower.contains(&ds) {
+                continue;
+            }
             if !plist.contains(&ds) {
                 plist.push(ds.clone());
             }
-            if !dlist.contains(&ds) {
+            if !local_set.contains(&ds) && !dlist.contains(&ds) {
                 dlist.push(ds);
             }
         }
     }
 
-    let mut dns_rules = Vec::new();
-    for (srv_tag, domains) in &dns_domain_groups {
+    // DNS rule precedence: local domains -> custom rules (most specific first) -> packs
+    let mut dns_rules = vec![format!(
+        "      {{ \"domain_suffix\": {}, \"server\": \"dns_local\" }}",
+        json_str_array(&local_domains)
+    )];
+    let mut cur_dns_tag: Option<&str> = None;
+    let mut cur_dns_batch: Vec<String> = Vec::new();
+    for (dom, _out_tag, dns_tag) in &custom_domain_entries {
+        if cur_dns_tag == Some(dns_tag.as_str()) {
+            cur_dns_batch.push(dom.clone());
+        } else {
+            if let Some(prev_tag) = cur_dns_tag {
+                dns_rules.push(format!(
+                    "      {{ \"domain_suffix\": {}, \"server\": {} }}",
+                    json_str_array(&cur_dns_batch),
+                    json_escape(prev_tag)
+                ));
+            }
+            cur_dns_tag = Some(dns_tag.as_str());
+            cur_dns_batch = vec![dom.clone()];
+        }
+    }
+    if let Some(prev_tag) = cur_dns_tag {
+        dns_rules.push(format!(
+            "      {{ \"domain_suffix\": {}, \"server\": {} }}",
+            json_str_array(&cur_dns_batch),
+            json_escape(prev_tag)
+        ));
+    }
+    for (srv_tag, domains) in &pack_dns_groups {
         if domains.is_empty() {
             continue;
         }
@@ -411,14 +400,30 @@ pub fn generate_singbox_config(
             ));
         }
     }
-    for (tag, domains) in &route_domain_groups {
-        if !domains.is_empty() {
-            route_rules.push(format!(
-                "      {{ \"domain_suffix\": {}, \"outbound\": {} }}",
-                json_str_array(domains),
-                json_escape(tag)
-            ));
+    // Emit custom domain rules in descending specificity order, batching contiguous same-tag runs.
+    let mut cur_rt_tag: Option<&str> = None;
+    let mut cur_rt_batch: Vec<String> = Vec::new();
+    for (dom, out_tag, _dns_tag) in &custom_domain_entries {
+        if cur_rt_tag == Some(out_tag.as_str()) {
+            cur_rt_batch.push(dom.clone());
+        } else {
+            if let Some(prev_tag) = cur_rt_tag {
+                route_rules.push(format!(
+                    "      {{ \"domain_suffix\": {}, \"outbound\": {} }}",
+                    json_str_array(&cur_rt_batch),
+                    json_escape(prev_tag)
+                ));
+            }
+            cur_rt_tag = Some(out_tag.as_str());
+            cur_rt_batch = vec![dom.clone()];
         }
+    }
+    if let Some(prev_tag) = cur_rt_tag {
+        route_rules.push(format!(
+            "      {{ \"domain_suffix\": {}, \"outbound\": {} }}",
+            json_str_array(&cur_rt_batch),
+            json_escape(prev_tag)
+        ));
     }
     for (tag, domains) in &pack_domain_groups {
         if !domains.is_empty() {
@@ -694,6 +699,7 @@ unsafe extern "system" fn singbox_service_main(
         Ok(c) => c,
         Err(e) => {
             append_sb_log(&format!("Failed spawning sing-box.exe: {e}"));
+            SB_STOP_EVENT.store(0, Ordering::SeqCst);
             let _ = CloseHandle(stop_ev);
             let _ = fs::remove_file(&cfg_path);
             set_sb_status(SERVICE_STOPPED, 0, 2);
@@ -706,6 +712,7 @@ unsafe extern "system" fn singbox_service_main(
     if let Ok(Some(exit)) = child.try_wait() {
         let code = exit.code().unwrap_or(1) as u32;
         append_sb_log(&format!("sing-box exited immediately (code={code}); see singbox.log"));
+        SB_STOP_EVENT.store(0, Ordering::SeqCst);
         let _ = CloseHandle(stop_ev);
         let _ = fs::remove_file(&cfg_path);
         set_sb_status(SERVICE_STOPPED, 0, if code == 0 { 1 } else { code });
@@ -720,7 +727,7 @@ unsafe extern "system" fn singbox_service_main(
     ));
     set_sb_status(SERVICE_RUNNING, 0, 0);
 
-    let child_handle = HANDLE(child.as_raw_handle() as *mut core::ffi::c_void);
+    let child_handle = HANDLE(child.as_raw_handle());
     let wait_handles = [stop_ev, child_handle];
     let _ = WaitForMultipleObjects(&wait_handles, false, INFINITE);
 
@@ -729,8 +736,8 @@ unsafe extern "system" fn singbox_service_main(
         let _ = child.wait();
     }
     let _ = WaitForSingleObject(stop_ev, 0);
-    let _ = CloseHandle(stop_ev);
     SB_STOP_EVENT.store(0, Ordering::SeqCst);
+    let _ = CloseHandle(stop_ev);
     // Remove generated config with tunnel private keys on stop
     let _ = fs::remove_file(&cfg_path);
     append_sb_log("LarpSingBox TUN stopped");
@@ -739,6 +746,8 @@ unsafe extern "system" fn singbox_service_main(
 
 /// Hosts the optional headless `sing-box` TUN router under Windows SCM.
 pub fn run_singbox_service() -> i32 {
+    SB_STOP_REQ.store(false, Ordering::SeqCst);
+    SB_STOP_EVENT.store(0, Ordering::SeqCst);
     unsafe {
         let mut svc_buf = to_wide(SVC_SINGBOX);
         let table = [
@@ -810,10 +819,12 @@ mod tests {
 
     #[test]
     fn generates_valid_singbox_1_14_config_with_apps_domains_and_endpoints() {
-        let mut cfg = AdaptiveConfig::default();
-        cfg.enabled = true;
-        cfg.tun_mode = true;
-        cfg.default_plane = AdaptivePlane::Warp;
+        let mut cfg = AdaptiveConfig {
+            enabled: true,
+            tun_mode: true,
+            default_plane: AdaptivePlane::Warp,
+            ..Default::default()
+        };
         cfg.set_app_rule(
             r"C:\Program Files\qBittorrent\qbittorrent.exe",
             Some(AdaptivePlane::Vpn),
@@ -862,10 +873,12 @@ mod tests {
     #[test]
     #[ignore = "writes generated singbox.json for external sing-box.exe check validation"]
     fn dump_sample_singbox_config_for_check() {
-        let mut cfg = AdaptiveConfig::default();
-        cfg.enabled = true;
-        cfg.tun_mode = true;
-        cfg.default_plane = AdaptivePlane::Warp;
+        let mut cfg = AdaptiveConfig {
+            enabled: true,
+            tun_mode: true,
+            default_plane: AdaptivePlane::Warp,
+            ..Default::default()
+        };
         cfg.set_app_rule(
             r"C:\Program Files\qBittorrent\qbittorrent.exe",
             Some(AdaptivePlane::Vpn),
@@ -894,5 +907,59 @@ mod tests {
         let out_path = std::env::var("LARP_SINGBOX_CHECK_OUT")
             .unwrap_or_else(|_| std::env::temp_dir().join("larp_singbox_check.json").to_string_lossy().into_owned());
         fs::write(out_path, json).expect("write check json");
+    }
+
+    #[test]
+    fn custom_domain_overrides_pack_dns_and_orders_specific_subdomain_first() {
+        let cfg = AdaptiveConfig {
+            enabled: true,
+            tun_mode: true,
+            default_plane: AdaptivePlane::Direct,
+            enabled_packs: vec!["in_bank".to_string()],
+            custom_rules: vec![
+                DomainRule {
+                    pattern: "hdfcbank.com".to_string(),
+                    plane: AdaptivePlane::Vpn,
+                    target_vpn: None,
+                },
+                DomainRule {
+                    pattern: "google.com".to_string(),
+                    plane: AdaptivePlane::Warp,
+                    target_vpn: None,
+                },
+                DomainRule {
+                    pattern: "mail.google.com".to_string(),
+                    plane: AdaptivePlane::Vpn,
+                    target_vpn: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let warp = sample_wg("162.159.192.1:2408", true);
+        let vpn = sample_wg("149.50.211.156:51820", false);
+        let json = generate_singbox_config(&cfg, Some(&warp), &[("vpn", &vpn)], None)
+            .expect("config should generate");
+
+        // hdfcbank.com must appear ONLY once in dns rules (under dns_vpn, NOT dns_local)
+        let dns_section = json
+            .split("\"inbounds\"")
+            .next()
+            .expect("dns section");
+        assert_eq!(
+            dns_section.matches("\"hdfcbank.com\"").count(),
+            1,
+            "hdfcbank.com should not be duplicated in pack dns_local: {dns_section}"
+        );
+        assert!(dns_section.contains("\"server\": \"dns_vpn\""));
+
+        // mail.google.com (more specific) must precede google.com in both DNS and route rules
+        let dns_mail = dns_section.find("\"mail.google.com\"").expect("dns mail");
+        let dns_google = dns_section.find("\"google.com\"").expect("dns google");
+        assert!(dns_mail < dns_google);
+
+        let route_section = json.split("\"route\":").nth(1).expect("route section");
+        let rt_mail = route_section.find("\"mail.google.com\"").expect("route mail");
+        let rt_google = route_section.find("\"google.com\"").expect("route google");
+        assert!(rt_mail < rt_google);
     }
 }

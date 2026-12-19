@@ -92,7 +92,8 @@ begin
     LarpServiceExists('LarpWgTunnel$larp_warp') or
     LarpServiceExists('LarpWgTunnel$larp_warp_sec') or
     LarpServiceExists('LarpMasqueTunnel$warp') or
-    LarpServiceExists('LarpKillSwitch');
+    LarpServiceExists('LarpKillSwitch') or
+    LarpServiceExists('LarpSingBox');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

@@ -64,7 +64,7 @@ fn run_warp_cli(args: &[&str], timeout: Duration) -> Result<String, String> {
     }
 }
 
-pub fn parse_warp_status(output: &str) -> WarpCliState {
+fn parse_warp_status(output: &str) -> WarpCliState {
     for line in output.lines() {
         let lower = line.trim().to_ascii_lowercase();
         if lower.starts_with("status update:") {
@@ -87,7 +87,7 @@ pub fn query_warp_status() -> Result<WarpCliState, String> {
     Ok(parse_warp_status(&out))
 }
 
-pub fn needs_warp_registration(output: &str) -> bool {
+fn needs_warp_registration(output: &str) -> bool {
     let low = output.to_ascii_lowercase();
     low.contains("registration missing")
         || low.contains("not registered")

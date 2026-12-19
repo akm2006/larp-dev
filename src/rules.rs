@@ -208,7 +208,7 @@ pub fn normalize_vpn_target(raw: &str) -> Option<String> {
     }
 }
 
-pub fn parse_plane_spec(raw: &str) -> (AdaptivePlane, Option<String>) {
+fn parse_plane_spec(raw: &str) -> (AdaptivePlane, Option<String>) {
     let trimmed = raw.trim();
     if let Some(target) = trimmed
         .strip_prefix("vpn:")
@@ -219,7 +219,7 @@ pub fn parse_plane_spec(raw: &str) -> (AdaptivePlane, Option<String>) {
     (AdaptivePlane::from_str(trimmed), None)
 }
 
-pub fn serialize_plane_spec(plane: AdaptivePlane, target_vpn: Option<&str>) -> String {
+fn serialize_plane_spec(plane: AdaptivePlane, target_vpn: Option<&str>) -> String {
     if plane == AdaptivePlane::Vpn {
         if let Some(t) = target_vpn.and_then(normalize_vpn_target) {
             return format!("vpn:{t}");
@@ -766,7 +766,7 @@ impl AdaptiveConfig {
     }
 }
 
-pub fn is_local_or_private_host(host: &str) -> bool {
+fn is_local_or_private_host(host: &str) -> bool {
     let h = host.trim().trim_matches('[').trim_matches(']').to_ascii_lowercase();
     if h.is_empty()
         || (!h.contains('.') && !h.contains(':'))
@@ -848,7 +848,7 @@ pub fn resolve_route(host: &str, cfg: &AdaptiveConfig) -> RouteDecision {
     let mut best_custom: Option<(usize, AdaptivePlane, Option<String>)> = None;
     for r in &cfg.custom_rules {
         if let Some(score) = custom_rule_specificity(&clean, host_ip, &r.pattern) {
-            if best_custom.as_ref().map_or(true, |(len, _, _)| score > *len) {
+            if best_custom.as_ref().is_none_or(|(len, _, _)| score > *len) {
                 best_custom = Some((score, r.plane, r.target_vpn.clone()));
             }
         }
@@ -868,11 +868,10 @@ pub fn resolve_route(host: &str, cfg: &AdaptiveConfig) -> RouteDecision {
             continue;
         }
         for &dom in pack.domains {
-            if domain_matches(&clean, dom) {
-                if best_pack.map_or(true, |(len, _)| dom.len() > len) {
+            if domain_matches(&clean, dom)
+                && best_pack.is_none_or(|(len, _)| dom.len() > len) {
                     best_pack = Some((dom.len(), pack.plane));
                 }
-            }
         }
     }
     if let Some((_, plane)) = best_pack {
@@ -897,7 +896,7 @@ pub fn resolve_route(host: &str, cfg: &AdaptiveConfig) -> RouteDecision {
 
 /// Resolves which Adaptive Plane handles `host` (Local/Private -> Custom rules -> Enabled Packs -> Default).
 #[cfg(test)]
-pub fn resolve_domain_plane(host: &str, cfg: &AdaptiveConfig) -> AdaptivePlane {
+fn resolve_domain_plane(host: &str, cfg: &AdaptiveConfig) -> AdaptivePlane {
     resolve_route(host, cfg).plane
 }
 
@@ -1008,9 +1007,11 @@ mod tests {
 
     #[test]
     fn roundtrips_adaptive_config_and_generates_pac() {
-        let mut cfg = AdaptiveConfig::default();
-        cfg.enabled = true;
-        cfg.dpi_shield_on_direct = true;
+        let mut cfg = AdaptiveConfig {
+            enabled: true,
+            dpi_shield_on_direct: true,
+            ..Default::default()
+        };
         cfg.custom_rules.push(DomainRule {
             pattern: "openai.com".into(),
             plane: AdaptivePlane::Vpn,
@@ -1030,9 +1031,11 @@ mod tests {
 
     #[test]
     fn supports_cidr_pinned_vpn_port_locked_apps_and_rulelist_import() {
-        let mut cfg = AdaptiveConfig::default();
-        cfg.enabled = true;
-        cfg.local_proxy_port = 10808;
+        let mut cfg = AdaptiveConfig {
+            enabled: true,
+            local_proxy_port: 10808,
+            ..Default::default()
+        };
         cfg.locked_apps.push(r"C:\Program Files\qBittorrent\qbittorrent.exe".into());
         let added = cfg.import_plain_rulelist(
             "# comment\nnicovideo.jp|vpn:jp\n198.51.100.0/24|vpn:sg\n2001:db8::/32|warp\nexample.org\n",
@@ -1067,10 +1070,12 @@ mod tests {
 
     #[test]
     fn roundtrips_tun_mode_and_per_app_rules() {
-        let mut cfg = AdaptiveConfig::default();
-        cfg.enabled = true;
-        cfg.tun_mode = true;
-        cfg.default_plane = AdaptivePlane::Direct;
+        let mut cfg = AdaptiveConfig {
+            enabled: true,
+            tun_mode: true,
+            default_plane: AdaptivePlane::Direct,
+            ..Default::default()
+        };
         cfg.enabled_packs.clear();
         cfg.set_app_rule(
             r"C:/Program Files/qBittorrent/qbittorrent.exe",
