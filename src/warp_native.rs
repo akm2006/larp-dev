@@ -16,6 +16,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::System::SystemInformation::GetSystemTime;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
 const CF_API_HOST: &str = "api.cloudflareclient.com";
@@ -308,13 +309,32 @@ struct WarpRegistrationData {
     license: String,
 }
 
+fn utc_iso_timestamp() -> String {
+    let st = unsafe { GetSystemTime() };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+fn build_warp_enable_patch_body(tunnel_type: &str, pub_key_b64: &str) -> String {
+    if tunnel_type == "masque" {
+        format!(
+            "{{\"key\":\"{}\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\",\"name\":\"LARP-PC\",\"warp_enabled\":true}}",
+            json_escape(pub_key_b64)
+        )
+    } else {
+        "{\"warp_enabled\":true}".to_string()
+    }
+}
+
 fn enroll_single_device(
     pub_key_b64: &str,
     key_type: &str,
     tunnel_type: &str,
     license: Option<&str>,
 ) -> Result<WarpRegistrationData, String> {
-    // Cloudflare registration always starts with curve25519 + wireguard, then PATCHes for masque if needed
+    // Cloudflare registration always starts with curve25519 + wireguard, then PATCHes warp_enabled=true (and masque if needed)
     let init_wg_key = if key_type == "curve25519" {
         pub_key_b64.to_string()
     } else {
@@ -322,9 +342,11 @@ fn enroll_single_device(
         encode_base64(X25519Public::from(&sec).as_bytes())
     };
     let serial = generate_serial_hex();
+    let tos = utc_iso_timestamp();
     let reg_body = format!(
-        "{{\"key\":\"{}\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"2026-01-01T00:00:00.000Z\",\"model\":\"PC\",\"serial_number\":\"{}\",\"os_version\":\"\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"locale\":\"en_US\"}}",
+        "{{\"key\":\"{}\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"{}\",\"model\":\"PC\",\"serial_number\":\"{}\",\"os_version\":\"\",\"key_type\":\"curve25519\",\"tunnel_type\":\"wireguard\",\"locale\":\"en_US\"}}",
         json_escape(&init_wg_key),
+        tos,
         serial
     );
     let mut resp = cf_api_call("POST", CF_API_REG_PATH, &reg_body, None)?;
@@ -345,15 +367,18 @@ fn enroll_single_device(
         }
     }
 
-    if tunnel_type == "masque" {
-        let patch_body = format!(
-            "{{\"key\":\"{}\",\"key_type\":\"secp256r1\",\"tunnel_type\":\"masque\",\"name\":\"LARP-PC\"}}",
-            json_escape(pub_key_b64)
-        );
+    let patch_body = build_warp_enable_patch_body(tunnel_type, pub_key_b64);
+    resp = cf_api_call(
+        "PATCH",
+        &format!("{CF_API_REG_PATH}/{id}"),
+        &patch_body,
+        Some(&token),
+    )?;
+    if tunnel_type == "masque" && !resp.contains("\"warp_enabled\":true") {
         resp = cf_api_call(
             "PATCH",
             &format!("{CF_API_REG_PATH}/{id}"),
-            &patch_body,
+            "{\"warp_enabled\":true}",
             Some(&token),
         )?;
     }
@@ -843,5 +868,25 @@ mod tests {
         assert!(eps.contains(&"188.114.96.1:500"));
         assert!(!eps.contains(&"162.159.193.5:2408"));
         assert_eq!(*eps.last().unwrap(), "162.159.192.1:2408");
+    }
+
+    #[test]
+    fn builds_warp_enable_patch_and_utc_iso_timestamp() {
+        let ts = utc_iso_timestamp();
+        assert_eq!(ts.len(), 24);
+        assert!(ts.ends_with(".000Z"));
+        assert_eq!(ts.as_bytes()[4], b'-');
+        assert_eq!(ts.as_bytes()[7], b'-');
+        assert_eq!(ts.as_bytes()[10], b'T');
+
+        assert_eq!(
+            build_warp_enable_patch_body("wireguard", "PUB="),
+            "{\"warp_enabled\":true}"
+        );
+        let mq = build_warp_enable_patch_body("masque", "MQPUB=");
+        assert!(mq.contains("\"tunnel_type\":\"masque\""));
+        assert!(mq.contains("\"key_type\":\"secp256r1\""));
+        assert!(mq.contains("\"key\":\"MQPUB=\""));
+        assert!(mq.contains("\"warp_enabled\":true"));
     }
 }
