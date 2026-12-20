@@ -115,8 +115,7 @@ pub(super) unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
 
     // --- Right Content Pane ---
     let pad_x = s(26, dpi);
-    let pane_x = rail_w + 1 + pad_x;
-    let pane_w = cw - pane_x - pad_x;
+    let (pane_x, pane_w) = compute_pane_bounds(cw, rail_w, pad_x, s(MAX_PANE_W_DIP, dpi));
     let top_y = s(20, dpi);
     let foot_h = s(54, dpi);
     let r_card = s(6, dpi) as f32;
@@ -128,7 +127,6 @@ pub(super) unsafe fn paint_wizard(hwnd: HWND, data: &mut WizardWindowData) {
         cw,
         ch,
         rail_w,
-        pad_x,
         pane_x,
         pane_w,
         top_y,
@@ -172,7 +170,6 @@ pub(super) struct PaintCtx {
     pub(super) cw: i32,
     pub(super) ch: i32,
     pub(super) rail_w: i32,
-    pub(super) pad_x: i32,
     pub(super) pane_x: i32,
     pub(super) pane_w: i32,
     pub(super) top_y: i32,
@@ -709,7 +706,7 @@ cv.text_line(
 }
 
 if data.state.svc_host_outdated {
-    let hy = ctx.top_y + s(390, ctx.dpi);
+    let hy = ctx.top_y + s(392, ctx.dpi);
     let hrc = pt(ctx.pane_x, hy, ctx.pane_w, s(36, ctx.dpi));
     cv.round_box(hrc, ctx.r_card, ctx.pal.card, ctx.pal.stroke, 1.0, ctx.card_sheen);
     draw_status_dot(cv, hrc.left + s(16, ctx.dpi), hy + s(18, ctx.dpi), s(6, ctx.dpi), ctx.pal.status_warn);
@@ -727,7 +724,7 @@ if data.state.svc_host_outdated {
 } else if data.state.pool.iter().any(|s| s.engine == crate::pool::TunnelEngine::WireGuard)
     && data.state.wg_dll_bundled
 {
-    let hy = ctx.top_y + s(390, ctx.dpi);
+    let hy = ctx.top_y + s(392, ctx.dpi);
     let hrc = pt(ctx.pane_x, hy, ctx.pane_w, s(36, ctx.dpi));
     cv.round_box(hrc, ctx.r_card, ctx.pal.card, ctx.pal.stroke, 1.0, ctx.card_sheen);
     draw_status_dot(cv, hrc.left + s(16, ctx.dpi), hy + s(18, ctx.dpi), s(6, ctx.dpi), ctx.pal.status_warn);
@@ -735,7 +732,7 @@ if data.state.svc_host_outdated {
     let brc = pt(hrc.right - s(12, ctx.dpi) - bw, hy + s(5, ctx.dpi), bw, s(26, ctx.dpi));
     cv.text_line(
         pt(hrc.left + s(28, ctx.dpi), hy + s(9, ctx.dpi), ctx.pane_w - bw - s(48, ctx.dpi), s(18, ctx.dpi)),
-        "Legacy WireGuard profiles found — upgrade for Smart Routing & lower RAM.",
+        "Legacy WireGuard — upgrade for Smart Routing & lower RAM.",
         ctx.pal.text_sec,
         ctx.f_small,
         0,
@@ -743,7 +740,7 @@ if data.state.svc_host_outdated {
     draw_fluent_button(cv, brc, "Upgrade Profiles", crate::fluent::UiState { hovered: data.hovered == Some(HitId::UpgradeNativePool), pressed: data.pressed == Some(HitId::UpgradeNativePool), disabled: data.native_setup.is_some() }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi: ctx.dpi, font: ctx.f_small, pal: ctx.pal });
     data.hits.push((brc, HitId::UpgradeNativePool));
 } else if !data.state.legacy_idle_services.is_empty() {
-    let hy = ctx.top_y + s(390, ctx.dpi);
+    let hy = ctx.top_y + s(392, ctx.dpi);
     let hrc = pt(ctx.pane_x, hy, ctx.pane_w, s(36, ctx.dpi));
     cv.round_box(hrc, ctx.r_card, ctx.pal.card, ctx.pal.stroke, 1.0, ctx.card_sheen);
     draw_status_dot(cv, hrc.left + s(16, ctx.dpi), hy + s(18, ctx.dpi), s(6, ctx.dpi), ctx.pal.status_warn);
@@ -759,7 +756,7 @@ if data.state.svc_host_outdated {
 }
 
 // Diagnostics & Reset utility row (merged from former System tab)
-let util_y = ctx.top_y + s(424, ctx.dpi);
+let util_y = ctx.top_y + s(436, ctx.dpi);
 let u_w = (ctx.pane_w - s(16, ctx.dpi)) / 3;
 for (idx, (lbl, hit)) in [
     ("Copy Diagnostics", HitId::BtnCopyDiag),
@@ -926,9 +923,13 @@ match data.state.smart_view {
             data.hits.push((trc, HitId::TogglePack(idx)));
         }
 
-        // 3. Custom Sites Card (clean, spacious)
+        // 3. Custom Sites Card (clean, spacious, grows vertically when taller)
         let cust_y = pack_y0 + BUILTIN_PACKS.len().div_ceil(2) as i32 * (p_row_h + s(6, ctx.dpi)) + s(10, ctx.dpi);
-        let cust_h = s(108, ctx.dpi);
+        let cust_avail = ctx.ch - ctx.foot_h - s(14, ctx.dpi) - cust_y;
+        let cust_hdr_pad = s(44, ctx.dpi);
+        let cust_row_h = s(32, ctx.dpi);
+        let cust_page_size = dynamic_rows_for_space(cust_avail - cust_hdr_pad, cust_row_h, 2);
+        let cust_h = cust_hdr_pad + (cust_page_size as i32) * cust_row_h;
         let cust_rc = pt(ctx.pane_x, cust_y, ctx.pane_w, cust_h);
         cv.round_box(cust_rc, ctx.r_card, ctx.pal.card, ctx.pal.stroke, 1.0, ctx.card_sheen);
         cv.text_line(
@@ -946,7 +947,10 @@ match data.state.smart_view {
         draw_fluent_button(cv, rec_rc, "Recent Sites →", crate::fluent::UiState { hovered: data.hovered == Some(HitId::SmartAdvancedView), pressed: data.pressed == Some(HitId::SmartAdvancedView), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Standard, dpi: ctx.dpi, font: ctx.f_small, pal: ctx.pal });
         data.hits.push((rec_rc, HitId::SmartAdvancedView));
 
-        let cp_pages = data.state.adaptive.custom_rules.len().div_ceil(2).max(1);
+        let cp_pages = data.state.adaptive.custom_rules.len().div_ceil(cust_page_size).max(1);
+        if data.state.custom_page >= cp_pages {
+            data.state.custom_page = cp_pages - 1;
+        }
         if cp_pages > 1 {
             let next_rc = pt(rec_rc.left - s(30, ctx.dpi), cust_y + s(7, ctx.dpi), s(24, ctx.dpi), s(24, ctx.dpi));
             let prev_rc = pt(next_rc.left - s(28, ctx.dpi), cust_y + s(7, ctx.dpi), s(24, ctx.dpi), s(24, ctx.dpi));
@@ -965,9 +969,9 @@ match data.state.smart_view {
                 0,
             );
         } else {
-            let start = data.state.custom_page * 2;
-            for (slot, (idx, rule)) in data.state.adaptive.custom_rules.iter().enumerate().skip(start).take(2).enumerate() {
-                let ry = cust_y + s(38, ctx.dpi) + (slot as i32) * s(32, ctx.dpi);
+            let start = data.state.custom_page * cust_page_size;
+            for (slot, (idx, rule)) in data.state.adaptive.custom_rules.iter().enumerate().skip(start).take(cust_page_size).enumerate() {
+                let ry = cust_y + s(38, ctx.dpi) + (slot as i32) * cust_row_h;
                 cv.text_line(pt(cust_rc.left + s(14, ctx.dpi), ry, ctx.pane_w - s(228, ctx.dpi), s(26, ctx.dpi)), &rule.pattern, ctx.pal.text, ctx.f_body, 0);
                 let lbl = rule.plane_label();
                 let ldot = match rule.plane {
@@ -1007,7 +1011,14 @@ match data.state.smart_view {
         );
         data.visible_apps = visible;
 
-        let total_pages = data.visible_apps.len().div_ceil(APPS_PAGE_SIZE).max(1);
+        let card_y = ctx.top_y + s(144, ctx.dpi);
+        let hdr_h = s(32, ctx.dpi);
+        let col_h = s(20, ctx.dpi);
+        let row_h = s(42, ctx.dpi);
+        let avail_rows_h = ctx.ch - ctx.foot_h - s(48, ctx.dpi) - (card_y + hdr_h + col_h);
+        let apps_page_size = dynamic_rows_for_space(avail_rows_h, row_h, APPS_PAGE_SIZE);
+
+        let total_pages = data.visible_apps.len().div_ceil(apps_page_size).max(1);
         if data.state.apps_page >= total_pages {
             data.state.apps_page = total_pages - 1;
         }
@@ -1040,14 +1051,14 @@ match data.state.smart_view {
         );
         draw_info_after(cv, data, ctx, "Full-Device App Routing (sing-box TUN)", ctx.f_card, (eng_rc.left + s(29, ctx.dpi), eng_y + s(15, ctx.dpi), eng_rc.right - s(128, ctx.dpi)), InfoTopic::TunEngine);
         let eng_sub = if !data.state.singbox_ready {
-            "Optional plugin · 0 MB when off, ~30 MB when active · routes any TCP/UDP app"
+            "Optional plugin · 0 MB off, ~30 MB on · routes TCP/UDP apps"
         } else if data.state.adaptive.tun_mode {
-            "Active · Routes any app via Wintun TUN (0 MB off)"
+            "Active · routes any TCP/UDP app via Wintun TUN (0 MB off)"
         } else {
-            "Installed · toggle on to route non-browser apps (games, Discord, torrents)"
+            "Installed · turn on to route games, Discord, torrents & CLI"
         };
         cv.text_line(
-            pt(eng_rc.left + s(29, ctx.dpi), eng_y + s(24, ctx.dpi), ctx.pane_w - s(170, ctx.dpi), s(16, ctx.dpi)),
+            pt(eng_rc.left + s(29, ctx.dpi), eng_y + s(24, ctx.dpi), ctx.pane_w - s(156, ctx.dpi), s(16, ctx.dpi)),
             eng_sub,
             ctx.pal.text_muted,
             ctx.f_small,
@@ -1123,11 +1134,7 @@ match data.state.smart_view {
         data.hits.push((browse_rc, HitId::AppBrowseExe));
 
         // 3. Installed Apps Card (with native .exe icons!)
-        let card_y = ctx.top_y + s(144, ctx.dpi);
-        let hdr_h = s(32, ctx.dpi);
-        let col_h = s(20, ctx.dpi);
-        let row_h = s(42, ctx.dpi);
-        let card_h = hdr_h + col_h + (APPS_PAGE_SIZE as i32) * row_h;
+        let card_h = hdr_h + col_h + (apps_page_size as i32) * row_h;
         let crc = pt(ctx.pane_x, card_y, ctx.pane_w, card_h);
         cv.round_box(crc, ctx.r_card, ctx.pal.card, ctx.pal.stroke, 1.0, ctx.card_sheen);
 
@@ -1194,9 +1201,9 @@ match data.state.smart_view {
                 ctx.f_body,
             );
         } else {
-            let start = data.state.apps_page * APPS_PAGE_SIZE;
+            let start = data.state.apps_page * apps_page_size;
             let icon_sz = s(22, ctx.dpi);
-            for slot in 0..APPS_PAGE_SIZE {
+            for slot in 0..apps_page_size {
                 let abs_idx = start + slot;
                 let Some((name, exe_path, route, is_locked)) = data.visible_apps.get(abs_idx).cloned() else {
                     break;
@@ -1266,21 +1273,21 @@ match data.state.smart_view {
         let (st_col, st_txt) = if needs_apply {
             (
                 ctx.pal.status_warn,
-                format!("Pending firewall update for {locked_count} locked app(s) — click Apply Lock once (1 UAC)."),
+                format!("Pending firewall update for {locked_count} locked app(s) — click Apply Lock (1 UAC)."),
             )
         } else if !tun_active && has_custom_app_routes {
             (
                 ctx.pal.status_warn,
                 if data.state.singbox_ready {
-                    "Custom app routes are saved — toggle TUN On above to route those apps.".to_string()
+                    "Custom app routes saved — toggle TUN On above to route those apps.".to_string()
                 } else {
-                    "Custom app routes need sing-box TUN — click Install (1 UAC) above to enable.".to_string()
+                    "Custom app routes need sing-box TUN — click Install (1 UAC) above.".to_string()
                 },
             )
         } else {
             (
                 ctx.pal.text_muted,
-                "Route picks Direct/WARP/VPN (requires TUN On). Lock blocks Direct ISP leaks even when TUN is Off.".to_string(),
+                "Route picks Direct/WARP/VPN (needs TUN). Lock blocks Direct leaks even with TUN Off.".to_string(),
             )
         };
         draw_status_dot(cv, st_rc.left + s(14, ctx.dpi), st_y + s(15, ctx.dpi), s(6, ctx.dpi), st_col);
@@ -1383,9 +1390,9 @@ match data.state.smart_view {
 
         let r0 = c3_y + s(8, ctx.dpi);
         let proxy_desc = match active_adaptive_proxy_port() {
-            Some(p) => format!("Local HTTP + SOCKS5 proxy live on 127.0.0.1:{p}"),
-            None if data.state.adaptive.local_proxy_port >= 1024 => format!("Local HTTP + SOCKS5 proxy set to 127.0.0.1:{}", data.state.adaptive.local_proxy_port),
-            None => "Local HTTP + SOCKS5 proxy (auto port when active)".to_string(),
+            Some(p) => format!("HTTP + SOCKS5 proxy live on 127.0.0.1:{p}"),
+            None if data.state.adaptive.local_proxy_port >= 1024 => format!("HTTP + SOCKS5 proxy set to 127.0.0.1:{}", data.state.adaptive.local_proxy_port),
+            None => "HTTP + SOCKS5 proxy (auto port when active)".to_string(),
         };
         cv.text_line(pt(c3_rc.left + s(14, ctx.dpi), r0, ctx.pane_w - s(270, ctx.dpi), s(26, ctx.dpi)), &proxy_desc, ctx.pal.text, ctx.f_small, 0);
         let copy_rc = pt(c3_rc.right - s(124, ctx.dpi), r0 + s(1, ctx.dpi), s(112, ctx.dpi), s(24, ctx.dpi));
@@ -1575,9 +1582,13 @@ data.hits.push((
 // Push info button AFTER ToggleMtu1280 hit rect so clicking ⓘ opens popover
 draw_info_after(cv, data, ctx, mtu_lbl, ctx.f_small, (card_imp.left + s(14, ctx.dpi), opt_y + s(10, ctx.dpi), card_imp.left + s(14, ctx.dpi) + mtu_limit), InfoTopic::Mtu1280);
 
-// Installed Servers List Card
+// Installed Servers List Card (grows vertically when taller)
 let srv_y = card_imp.bottom + s(10, ctx.dpi);
-let srv_card_h = s(174, ctx.dpi);
+let srv_avail = ctx.ch - ctx.foot_h - s(14, ctx.dpi) - srv_y;
+let srv_row_h = s(44, ctx.dpi);
+let srv_hdr_pad = s(42, ctx.dpi);
+let srv_page_size = dynamic_rows_for_space(srv_avail - srv_hdr_pad, srv_row_h, SRV_PAGE_SIZE);
+let srv_card_h = srv_hdr_pad + (srv_page_size as i32) * srv_row_h;
 let srv_rc = pt(ctx.pane_x, srv_y, ctx.pane_w, srv_card_h);
 cv.round_box(srv_rc, ctx.r_card, ctx.pal.card, ctx.pal.stroke, 1.0, ctx.card_sheen);
 
@@ -1589,7 +1600,10 @@ cv.text_line(
     0,
 );
 
-let total_pages = data.state.pool.len().div_ceil(SRV_PAGE_SIZE).max(1);
+let total_pages = data.state.pool.len().div_ceil(srv_page_size).max(1);
+if data.state.srv_page >= total_pages {
+    data.state.srv_page = total_pages - 1;
+}
 if total_pages > 1 {
     let page_txt = format!("Page {}/{}", data.state.srv_page + 1, total_pages);
     cv.text_line(
@@ -1621,8 +1635,8 @@ if data.state.pool.is_empty() {
     );
 } else {
     let snap = crate::snapshot_for_flyout();
-    let start = data.state.srv_page * SRV_PAGE_SIZE;
-    let row_h = s(44, ctx.dpi);
+    let start = data.state.srv_page * srv_page_size;
+    let row_h = srv_row_h;
     let row_y0 = srv_y + s(34, ctx.dpi);
     for (slot, (idx, srv)) in data
         .state
@@ -1630,7 +1644,7 @@ if data.state.pool.is_empty() {
         .iter()
         .enumerate()
         .skip(start)
-        .take(SRV_PAGE_SIZE)
+        .take(srv_page_size)
         .enumerate()
     {
         let ry = row_y0 + (slot as i32) * row_h;
@@ -1866,7 +1880,7 @@ let btn_y = foot_y + (ctx.foot_h - btn_h) / 2;
 let prim_w = s(124, ctx.dpi);
 let sec_w = s(84, ctx.dpi);
 
-let prim_rc = pt(ctx.cw - ctx.pad_x - prim_w, btn_y, prim_w, btn_h);
+let prim_rc = pt(ctx.pane_x + ctx.pane_w - prim_w, btn_y, prim_w, btn_h);
 if data.state.is_first_run {
 let prim_lbl = match data.state.step {
     WizardStep::Engines | WizardStep::Adaptive | WizardStep::Overview => "Next",
@@ -1906,7 +1920,7 @@ if let Some((message, is_error)) = &data.state.status_banner {
     cv.text_line(pt(msg_left, btn_y, msg_w, btn_h), message, status_color, ctx.f_small, 0);
 }
 } else {
-    let close_rc = pt(ctx.cw - ctx.pad_x - prim_w, btn_y, prim_w, btn_h);
+    let close_rc = pt(ctx.pane_x + ctx.pane_w - prim_w, btn_y, prim_w, btn_h);
     draw_fluent_button(cv, close_rc, "Done", crate::fluent::UiState { hovered: data.hovered == Some(HitId::BtnClose), pressed: data.pressed == Some(HitId::BtnClose), disabled: false }, crate::fluent::ButtonStyle { kind: ButtonKind::Accent, dpi: ctx.dpi, font: ctx.f_card, pal: ctx.pal });
     data.hits.push((close_rc, HitId::BtnClose));
     let refresh_rc = pt(close_rc.left - s(8, ctx.dpi) - sec_w, btn_y, sec_w, btn_h);

@@ -54,18 +54,20 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, KillTimer, LoadCursorW,
-    LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_PASSWORD,
-    GWLP_USERDATA, HICON, HMENU, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
-    MF_BYCOMMAND, MF_GRAYED, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_SHOWWINDOW,
-    SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_TOPALIGN, WM_ACTIVATE, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
-    WM_TIMER, WINDOW_EX_STYLE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic, KillTimer,
+    LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL,
+    ES_PASSWORD, GWLP_USERDATA, HICON, HMENU, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+    MF_BYCOMMAND, MF_GRAYED, MF_STRING, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE,
+    SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_RETURNCMD,
+    TPM_TOPALIGN, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 
@@ -86,9 +88,21 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_WIZ_REFRESH: u32 = WM_APP + 52;
 const WM_STAGE_MORE_FILES: u32 = WM_APP + 53;
 
-const WIZ_W_DIP: i32 = 760;
-const WIZ_H_DIP: i32 = 548;
+const WIZ_W_DIP: i32 = 820;
+const WIZ_H_DIP: i32 = 564;
+const WIZ_MIN_W_DIP: i32 = 780;
+const WIZ_MIN_H_DIP: i32 = 548;
+const MAX_PANE_W_DIP: i32 = 960;
 const RAIL_W_DIP: i32 = 188;
+const WIZ_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | WS_THICKFRAME.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0
+        | WS_CLIPCHILDREN.0,
+);
 const ID_TIMER_WIZ_REFRESH: usize = 101;
 const ID_TIMER_STEP_HINT: usize = 102;
 const SRV_PAGE_SIZE: usize = 3;
@@ -1039,17 +1053,52 @@ unsafe extern "system" fn wizard_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let dpi = if !ptr.is_null() {
+                    (*ptr).dpi
+                } else {
+                    let d = GetDpiForWindow(hwnd);
+                    if d >= 96 { d } else { 96 }
+                };
+                let (min_w, min_h) = outer_size_for_client(WIZ_MIN_W_DIP, WIZ_MIN_H_DIP, WIZ_STYLE, dpi);
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                mmi.ptMinTrackSize.x = min_w;
+                mmi.ptMinTrackSize.y = min_h;
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            if !ptr.is_null() {
+                (*ptr).active_info = None;
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             let new_dpi = ((wparam.0 >> 16) & 0xffff) as u32;
             if !ptr.is_null() && new_dpi >= 96 {
                 (*ptr).dpi = new_dpi;
-                let (w, h) = outer_size_for_client(
-                    WIZ_W_DIP,
-                    WIZ_H_DIP,
-                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                    new_dpi,
-                );
-                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, w, h, SWP_NOMOVE);
+                let (min_w, min_h) =
+                    outer_size_for_client(WIZ_MIN_W_DIP, WIZ_MIN_H_DIP, WIZ_STYLE, new_dpi);
+                if lparam.0 != 0 {
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let w = (suggested.right - suggested.left).max(min_w);
+                    let h = (suggested.bottom - suggested.top).max(min_h);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        suggested.left,
+                        suggested.top,
+                        w,
+                        h,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    );
+                } else {
+                    let (w, h) = outer_size_for_client(WIZ_W_DIP, WIZ_H_DIP, WIZ_STYLE, new_dpi);
+                    let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, w, h, SWP_NOMOVE);
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -1071,10 +1120,24 @@ unsafe extern "system" fn wizard_wnd_proc(
     }
 }
 
+pub(super) fn compute_pane_bounds(cw: i32, rail_w: i32, pad_x: i32, max_pane_w: i32) -> (i32, i32) {
+    let avail_w = (cw - (rail_w + 1) - 2 * pad_x).max(1);
+    let pane_w = avail_w.min(max_pane_w);
+    let pane_x = rail_w + 1 + pad_x + (avail_w - pane_w) / 2;
+    (pane_x, pane_w)
+}
+
+pub(super) fn dynamic_rows_for_space(avail_h: i32, row_h: i32, min_rows: usize) -> usize {
+    if row_h <= 0 {
+        return min_rows;
+    }
+    (avail_h / row_h).max(min_rows as i32) as usize
+}
+
 unsafe fn outer_size_for_client(
     client_w_dip: i32,
     client_h_dip: i32,
-    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+    style: WINDOW_STYLE,
     dpi: u32,
 ) -> (i32, i32) {
     let mut rc = RECT {
@@ -1106,7 +1169,7 @@ pub fn show_manager_tab(
                     .extend(staged_files);
                 let _ = PostMessageW(h, WM_STAGE_MORE_FILES, WPARAM(0), LPARAM(0));
             }
-            let _ = ShowWindow(h, SW_SHOWNORMAL);
+            let _ = ShowWindow(h, if IsIconic(h).as_bool() { SW_RESTORE } else { SW_SHOW });
             let _ = SetForegroundWindow(h);
         }
         return;
@@ -1134,7 +1197,7 @@ pub fn show_manager_tab(
             };
             if d >= 96 { d } else { 96 }
         };
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        let style = WIZ_STYLE;
         let (win_w, win_h) = outer_size_for_client(WIZ_W_DIP, WIZ_H_DIP, style, dpi);
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
@@ -1500,5 +1563,101 @@ mod tests {
             &["C:\\App\\Foo.exe".into()],
             &["C:\\App\\Bar.exe".into()],
         ));
+    }
+
+    #[test]
+    fn computes_centered_pane_bounds_and_dynamic_row_counts() {
+        let (x_def, w_def) = compute_pane_bounds(WIZ_W_DIP, RAIL_W_DIP, 26, MAX_PANE_W_DIP);
+        assert_eq!(w_def, 579);
+        assert_eq!(x_def, 215);
+
+        let (x_min, w_min) = compute_pane_bounds(WIZ_MIN_W_DIP, RAIL_W_DIP, 26, MAX_PANE_W_DIP);
+        assert_eq!(w_min, 539);
+        assert_eq!(x_min, 215);
+
+        let (x_max, w_max) = compute_pane_bounds(1920, RAIL_W_DIP, 26, MAX_PANE_W_DIP);
+        assert_eq!(w_max, MAX_PANE_W_DIP);
+        let right_margin = 1920 - (x_max + w_max);
+        let left_margin = x_max - (RAIL_W_DIP + 1);
+        assert!((left_margin - right_margin).abs() <= 1);
+
+        assert_eq!(dynamic_rows_for_space(100, 42, 5), 5);
+        assert_eq!(dynamic_rows_for_space(0, 42, 3), 3);
+        assert_eq!(dynamic_rows_for_space(42, 0, 2), 2);
+        // Maximized 1080p client height (~1000px minus headers/footer) should fit >10 app rows
+        assert!(dynamic_rows_for_space(1000 - 54 - 48 - (20 + 144 + 32 + 20), 42, 5) > 10);
+    }
+
+    #[test]
+    fn static_helper_strings_fit_at_min_and_default_widths_across_dpi() {
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+
+        for dpi in [96u32, 144u32] {
+            let (_px, pane_w) =
+                compute_pane_bounds(s(WIZ_MIN_W_DIP, dpi), s(RAIL_W_DIP, dpi), s(26, dpi), s(MAX_PANE_W_DIP, dpi));
+            unsafe {
+                let hdc = GetDC(None);
+                let cv = DibCanvas::new(hdc, 64, 64).expect("canvas");
+                let f_small = make_font(s(11, dpi), 400, "Segoe UI Variable Small");
+
+                let cases: &[(&str, i32)] = &[
+                    (
+                        "Legacy WireGuard — upgrade for Smart Routing & lower RAM.",
+                        pane_w - s(136, dpi) - s(48, dpi),
+                    ),
+                    (
+                        "Optional plugin · 0 MB off, ~30 MB on · routes TCP/UDP apps",
+                        pane_w - s(156, dpi),
+                    ),
+                    (
+                        "Active · routes any TCP/UDP app via Wintun TUN (0 MB off)",
+                        pane_w - s(156, dpi),
+                    ),
+                    (
+                        "Installed · turn on to route games, Discord, torrents & CLI",
+                        pane_w - s(156, dpi),
+                    ),
+                    (
+                        "Pending firewall update for 99 locked app(s) — click Apply Lock (1 UAC).",
+                        pane_w - s(36, dpi),
+                    ),
+                    (
+                        "Custom app routes saved — toggle TUN On above to route those apps.",
+                        pane_w - s(36, dpi),
+                    ),
+                    (
+                        "Custom app routes need sing-box TUN — click Install (1 UAC) above.",
+                        pane_w - s(36, dpi),
+                    ),
+                    (
+                        "Route picks Direct/WARP/VPN (needs TUN). Lock blocks Direct leaks even with TUN Off.",
+                        pane_w - s(36, dpi),
+                    ),
+                    (
+                        "HTTP + SOCKS5 proxy live on 127.0.0.1:65535",
+                        pane_w - s(270, dpi),
+                    ),
+                    (
+                        "HTTP + SOCKS5 proxy set to 127.0.0.1:65535",
+                        pane_w - s(270, dpi),
+                    ),
+                    (
+                        "HTTP + SOCKS5 proxy (auto port when active)",
+                        pane_w - s(270, dpi),
+                    ),
+                ];
+
+                for &(text, box_w) in cases {
+                    let measured_w = cv.measure_text_w(text, f_small);
+                    assert!(
+                        measured_w <= box_w,
+                        "text truncated at {dpi} DPI: measured={measured_w}px > box={box_w}px for {text:?}"
+                    );
+                }
+
+                let _ = DeleteObject(f_small);
+                let _ = ReleaseDC(None, hdc);
+            }
+        }
     }
 }
