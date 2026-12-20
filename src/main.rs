@@ -208,6 +208,7 @@ pub(crate) struct SharedState {
     paused_resume_mode: Option<Mode>,
     pending_startup_target: Option<Mode>,
     startup_retry_count: u8,
+    adaptive_ip_conflict: bool,
 }
 
 pub(crate) struct AppContext {
@@ -231,6 +232,7 @@ pub(crate) struct AppContext {
     vpn_stall_recovered: AtomicBool,
     portal_checks: AtomicU32,
     switch_gen: AtomicU64,
+    net_change_pending: AtomicBool,
 }
 
 pub(crate) static APP: OnceLock<Arc<AppContext>> = OnceLock::new();
@@ -637,13 +639,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = ctx.tx.send(WorkerCmd::WifiChanged);
             }
             if !switched_off_adaptive && !warp_retrigger {
-                let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
-                let command = if was_adaptive && acfg.enabled {
-                    WorkerCmd::UpdateAdaptive(cur_gen)
+                if was_adaptive && acfg.enabled {
+                    let _ = KillTimer(hwnd, ID_TIMER_ADAPTIVE_RETRY);
+                    let next_gen = ctx.switch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = ctx.tx.send(WorkerCmd::UpdateAdaptive(next_gen));
                 } else {
-                    WorkerCmd::Verify(1, cur_gen)
-                };
-                let _ = ctx.tx.send(command);
+                    let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
+                    let _ = ctx.tx.send(WorkerCmd::Verify(1, cur_gen));
+                }
             }
         }
         return LRESULT(0);
@@ -880,7 +883,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_NET_CHANGED => {
             if let Some(ctx) = APP.get() {
-                let _ = ctx.tx.send(WorkerCmd::NetworkChanged);
+                if !ctx.net_change_pending.swap(true, Ordering::SeqCst) {
+                    let _ = ctx.tx.send(WorkerCmd::NetworkChanged);
+                }
             }
             LRESULT(0)
         }
@@ -1404,6 +1409,7 @@ fn main() {
                 paused_resume_mode: None,
                 pending_startup_target: None,
                 startup_retry_count: 0,
+                adaptive_ip_conflict: false,
             }),
             tx: tx.clone(),
             icons: Mutex::new(icons),
@@ -1423,6 +1429,7 @@ fn main() {
             vpn_stall_recovered: AtomicBool::new(false),
             portal_checks: AtomicU32::new(0),
             switch_gen: AtomicU64::new(1),
+            net_change_pending: AtomicBool::new(false),
         });
         let _ = APP.set(Arc::clone(&ctx));
         log_line(&format!(
@@ -1593,6 +1600,24 @@ mod tests {
         assert!(should_skip_net_verify_cooldown(false, 5));
         assert!(!should_skip_net_verify_cooldown(false, 15));
         assert!(!should_skip_net_verify_cooldown(true, 1));
+    }
+
+    #[test]
+    fn classifies_duplicate_tunnel_ip_error_and_stops_retry_storm() {
+        assert!(is_duplicate_tunnel_ip_error(
+            "LarpWgTunnel$larp_jpfree12_sec exited with error code 5010"
+        ));
+        assert!(!is_duplicate_tunnel_ip_error(
+            "LarpWgTunnel$larp_jpfree12_sec exited with error code 5"
+        ));
+        assert!(!is_duplicate_tunnel_ip_error(
+            "Timed out waiting for service to start"
+        ));
+
+        let is_error = true;
+        let ip_conflict = true;
+        let transient_error = is_error && !ip_conflict;
+        assert!(should_skip_net_verify_cooldown(transient_error, 3));
     }
 
     #[test]

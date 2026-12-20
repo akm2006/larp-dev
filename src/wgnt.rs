@@ -590,7 +590,7 @@ fn configure_luid_ip_and_routes(
     cfg: &NativeWgConfig,
     endpoint: SocketAddr,
     secondary: bool,
-) -> Result<Option<MIB_IPFORWARD_ROW2>, String> {
+) -> Result<Option<MIB_IPFORWARD_ROW2>, (u32, String)> {
     unsafe {
         let mut has_v4 = false;
         let mut has_v6 = false;
@@ -617,7 +617,7 @@ fn configure_luid_ip_and_routes(
             }
             let status = CreateUnicastIpAddressEntry(&row);
             if status != NO_ERROR {
-                return Err(format!("Tunnel address setup failed: Windows error {}", status.0));
+                return Err((status.0, format!("Tunnel address setup failed: Windows error {}", status.0)));
             }
         }
 
@@ -709,7 +709,7 @@ fn configure_luid_ip_and_routes(
                 if let Some(bypass) = bypass_row.as_ref() {
                     let _ = DeleteIpForwardEntry2(bypass);
                 }
-                return Err(format!("Tunnel route setup failed: Windows error {}", status.0));
+                return Err((status.0, format!("Tunnel route setup failed: Windows error {}", status.0)));
             }
         }
 
@@ -1002,13 +1002,14 @@ unsafe extern "system" fn wg_service_main(_argc: u32, _argv: *mut PWSTR) {
 
     let bypass_row = match configure_luid_ip_and_routes(luid, &cfg, endpoint, secondary) {
         Ok(b) => b,
-        Err(e) => {
+        Err((code, e)) => {
             append_wg_log(&format!("IP/route setup failed: {e}"));
             let _ = (api.set_adapter_state)(adapter, WIREGUARD_ADAPTER_STATE_DOWN);
             (api.close_adapter)(adapter);
             WG_STOP_EVENT.store(0, Ordering::SeqCst);
             let _ = CloseHandle(ev);
-            set_wg_status(SERVICE_STOPPED, 0, 5);
+            let exit_code = if code != 0 { code } else { 5 };
+            set_wg_status(SERVICE_STOPPED, 0, exit_code);
             return;
         }
     };

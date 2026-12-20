@@ -407,6 +407,10 @@ pub(crate) fn should_skip_net_verify_cooldown(is_error: bool, elapsed_secs: u64)
     !is_error && elapsed_secs < 15
 }
 
+pub(crate) fn is_duplicate_tunnel_ip_error(err: &str) -> bool {
+    err.contains("error code 5010")
+}
+
 fn arm_self_heal_if_eligible(ctx: &AppContext) {
     let (desired, active_vpn_id, pool) = {
         let st = lock_or_recover(&ctx.state);
@@ -585,8 +589,10 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
         let any_pinned_running = pinned_servers.iter().any(|(_, srv)| {
             srv.is_some_and(|s| query_state(&format!("{}_sec", s.service_name)) == SvcState::Running)
         });
+        let ip_conflict = lock_or_recover(&ctx.state).adaptive_ip_conflict;
         let retryable = routing.as_ref().is_some_and(|(owns_pac, lanes)| {
             *owns_pac
+                && !ip_conflict
                 && (!needs_warp || lanes.warp_if.is_some() || query_state(SVC_NATIVE_WARP_SEC) == SvcState::Running)
                 && (!needs_default_vpn
                     || lanes.vpn_if.is_some()
@@ -647,7 +653,9 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
                 if needs_warp && lanes.warp_if.is_none() {
                     Err("WARP lane offline")
                 } else if needs_default_vpn && lanes.vpn_if.is_none() {
-                    Err(if vpn_service.is_some() {
+                    Err(if ip_conflict {
+                        "VPN shares tunnel IP · use TUN"
+                    } else if vpn_service.is_some() {
                         "VPN lane offline"
                     } else {
                         "VPN lane needs a native profile"
@@ -655,7 +663,11 @@ fn verify_mode(ctx: &AppContext, expected: Mode, retries: usize, my_gen: u64) {
                 } else if missing_pinned_profile {
                     Err("Pinned region needs matching VPN profile")
                 } else if missing_pinned_binding {
-                    Err("Pinned VPN lane offline")
+                    Err(if ip_conflict {
+                        "Pinned VPN shares IP · use TUN"
+                    } else {
+                        "Pinned VPN lane offline"
+                    })
                 } else if needs_warp && !warp.as_ref().is_some_and(|t| matches!(t.warp.as_str(), "on" | "plus")) {
                     Err("WARP lane could not be verified")
                 } else if needs_default_vpn && vpn.as_ref().is_none_or(|t| check_vpn_trace_ok(direct_ip.as_deref(), &t.ip, &t.warp).is_err()) {
@@ -1485,6 +1497,7 @@ fn prepare_adaptive_adapters(
     };
 
     let mut started_bindings: HashMap<String, Option<wgnt::AdapterBinding>> = HashMap::new();
+    let mut ip_conflict = false;
     let mut start_vpn = |entry: &VpnServer| -> Option<wgnt::AdapterBinding> {
         if let Some(cached) = started_bindings.get(&entry.id) {
             return *cached;
@@ -1503,7 +1516,14 @@ fn prepare_adaptive_adapters(
             Duration::from_secs(8)
         };
         if let Err(error) = start_service_and_wait(&service, timeout) {
-            log_line(&format!("Adaptive start failed for {service}: {error}"));
+            if is_duplicate_tunnel_ip_error(&error) {
+                ip_conflict = true;
+                log_line(&format!(
+                    "Adaptive start failed for {service}: duplicate tunnel IP (5010); enable Full-Device TUN for simultaneous same-provider VPN regions"
+                ));
+            } else {
+                log_line(&format!("Adaptive start failed for {service}: {error}"));
+            }
             started_bindings.insert(entry.id.clone(), None);
             return None;
         }
@@ -1534,7 +1554,9 @@ fn prepare_adaptive_adapters(
     }
 
     if !is_cancelled(ctx, gen) {
-        lock_or_recover(&ctx.state).active_vpn_id = picked_vpn.map(|s| s.id.clone());
+        let mut st = lock_or_recover(&ctx.state);
+        st.active_vpn_id = picked_vpn.map(|s| s.id.clone());
+        st.adaptive_ip_conflict = ip_conflict;
     }
     adaptive::AdaptiveAdapters {
         warp_if,
@@ -1674,6 +1696,7 @@ fn execute_switch(ctx: &AppContext, target: Mode, my_gen: u64) {
         st.switching = true;
         st.last_verified_ip = None;
         st.active_vpn_id = None;
+        st.adaptive_ip_conflict = false;
         st.connected_since = None;
         st.ipv6_leak_warning = false;
         st.icon_state = IconState::Switching;
@@ -2051,6 +2074,7 @@ pub(crate) fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) 
                     let cfg = AdaptiveConfig::load();
                     if !cfg.enabled {
                         execute_switch(&ctx, Mode::Normal, gen);
+                        last_switch_done = Some(Instant::now());
                         continue;
                     }
                     let use_tun = cfg.tun_mode && is_singbox_ready();
@@ -2059,10 +2083,12 @@ pub(crate) fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) 
                     if use_tun || tun_running {
                         // Cleanly switch between PAC and TUN, or restart LarpSingBox with fresh rules
                         execute_switch(&ctx, Mode::Adaptive, gen);
+                        last_switch_done = Some(Instant::now());
                         continue;
                     }
                     if !pac_running {
                         execute_switch(&ctx, Mode::Adaptive, gen);
+                        last_switch_done = Some(Instant::now());
                         continue;
                     }
                     let bindings = prepare_adaptive_adapters(&ctx, &cfg, &pool, &selection, gen);
@@ -2087,6 +2113,7 @@ pub(crate) fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) 
                         router.refresh_bindings(bindings);
                     }
                     verify_mode(&ctx, target, 1, gen);
+                    last_switch_done = Some(Instant::now());
                 }
                 WorkerCmd::ScmEvent(tag, new_state) => {
                     if is_maintenance_active(&ctx) {
@@ -2218,20 +2245,28 @@ pub(crate) fn spawn_worker(ctx: Arc<AppContext>, rx: mpsc::Receiver<WorkerCmd>) 
                 }
                 WorkerCmd::NetworkChanged => {
                     if is_maintenance_active(&ctx) {
+                        ctx.net_change_pending.store(false, Ordering::SeqCst);
                         continue;
                     }
                     if let Some(t) = last_switch_done {
                         if t.elapsed() < Duration::from_secs(4) {
+                            ctx.net_change_pending.store(false, Ordering::SeqCst);
                             continue;
                         }
                     }
-                    let is_error = lock_or_recover(&ctx.state).icon_state == IconState::Error;
+                    let (is_error, ip_conflict) = {
+                        let st = lock_or_recover(&ctx.state);
+                        (st.icon_state == IconState::Error, st.adaptive_ip_conflict)
+                    };
+                    let transient_error = is_error && !ip_conflict;
                     if let Some(t) = last_net_verify {
-                        if should_skip_net_verify_cooldown(is_error, t.elapsed().as_secs()) {
+                        if should_skip_net_verify_cooldown(transient_error, t.elapsed().as_secs()) {
+                            ctx.net_change_pending.store(false, Ordering::SeqCst);
                             continue;
                         }
                     }
                     std::thread::sleep(Duration::from_secs(2));
+                    ctx.net_change_pending.store(false, Ordering::SeqCst);
                     let cur_gen = ctx.switch_gen.load(Ordering::SeqCst);
                     if let Some(t) = last_switch_done {
                         if t.elapsed() < Duration::from_secs(5) {
